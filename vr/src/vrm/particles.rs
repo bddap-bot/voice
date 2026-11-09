@@ -868,6 +868,8 @@ pub struct Particles {
     /// The time a step's births may take, and when this step's first began: births alone spend it.
     births: std::time::Duration,
     births_from: Option<std::time::Instant>,
+    /// The system that births first this step.
+    first: usize,
 }
 
 impl Particles {
@@ -904,7 +906,7 @@ impl Particles {
             }
             effects = menu.particle_effects().filter(|(_, effect)| effect.system < count).collect();
         }
-        Particles { systems, effects, last: Vec::new(), bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None }
+        Particles { systems, effects, last: Vec::new(), bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None, first: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -994,11 +996,16 @@ impl Particles {
                 }
             }
         }
+        // Each step a different system births first, so one that births every step cannot spend the budget of the rest.
+        let count = self.systems.len();
+        self.first = (self.first + 1) % count.max(1);
+        let order = (0..count).map(|k| (self.first + k) % count).collect::<Vec<_>>();
         // Particles that died this step give their death bursts before births take their slots.
-        for at in 0..self.systems.len() {
+        for &at in &order {
             self.follow(at, delta);
         }
-        for (at, moved) in moved.into_iter().enumerate() {
+        for &at in &order {
+            let moved = moved[at];
             let run = &self.systems[at];
             if run.active && run.playing && !run.definition.sub {
                 self.run(at, delta, moved);

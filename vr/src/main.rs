@@ -323,6 +323,7 @@ impl Puppet {
         }
         self.values.clone_from(&values);
         self.drawn.hidden = menu.apply(&values, pose);
+        self.drawn.hidden.extend(self.model.hidden_at_rest());
         self.drawn.seconds += steps as f64 * delta as f64;
         self.particles.apply(&values);
         self.skinned.surface_values(menu, &values);

@@ -36,7 +36,7 @@ opentelemetry-appender-tracing = "0.33"
 tracing-opentelemetry = "0.34"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 naga = { version = "26", features = ["wgsl-in", "spv-out"] }
-avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "002cdb4bfa6b38be708f9da94550c742a998653d" }
+avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "b0730473125807f56c22e98af0fd7a9e13995a7c" }
 
 [dev-dependencies]
 wat = "1"

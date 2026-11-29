@@ -1094,7 +1094,7 @@ impl Renderer {
             looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             untinted_cells: upload(gpu, bytes_of(&untinted_cells), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             drawn: Vec::new(),
-            hidden: Default::default(),
+            hidden: model.hidden_at_rest(),
             seconds: 0.0,
             drawing: Default::default(),
             particles: None,

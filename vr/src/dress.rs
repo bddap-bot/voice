@@ -436,29 +436,32 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     }
     let camera: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(recording.join("camera.json")).map_err(|error| format!("camera.json: {error}"))?).map_err(|error| format!("camera.json: {error}"))?;
     let Camera { view, lights, width, height, background } = reference_camera(&camera)?;
-    let mut humanoid = HashMap::new();
-    for row in table("drivers.tsv")?.iter().skip(1) {
-        let [path, roles, ..] = &row[..] else { continue };
-        for role in roles.split(',').filter_map(|role| role.strip_prefix("humanoid:")) {
-            let mut letters = role.chars();
-            let first = letters.next().map(|letter| letter.to_ascii_lowercase()).into_iter();
-            humanoid.insert(path.clone(), crate::vrm::bone_one(&first.chain(letters).collect::<String>()));
-        }
-    }
-    let mut moves: Vec<(i64, String, glam::Mat4)> = Vec::new();
-    for row in table("poses.tsv")? {
-        let [frame, space, path, values, ..] = &row[..] else { continue };
-        let Some(bone) = humanoid.get(path).filter(|_| space == "root") else { continue };
-        let values = values.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
-        let &[x, y, z, qx, qy, qz, qw, ..] = &values[..] else { return Err(format!("poses.tsv: {values:?} is not a position and rotation")) };
-        moves.push((frame_of(frame)?, bone.clone(), from_unity(Vec3::new(x, y, z), glam::Quat::from_xyzw(qx, qy, qz, qw))));
-    }
-    moves.sort_by_key(|&(frame, ..)| frame);
-    let posed: std::collections::HashSet<&str> = moves.iter().map(|(_, bone, _)| bone.as_str()).collect();
-    meta["notes"].as_array_mut().unwrap().push(format!("humanoid bones placed as recorded: {}", posed.len()).into());
-
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
     let model = crate::vrm::Model::parse(&bytes)?;
+    let mut core = if model.exporter { Some(Core::new(&bytes, recording)?) } else { None };
+    let mut moves: Vec<(i64, String, glam::Mat4)> = Vec::new();
+    if core.is_none() {
+        let mut humanoid = HashMap::new();
+        for row in table("drivers.tsv")?.iter().skip(1) {
+            let [path, roles, ..] = &row[..] else { continue };
+            for role in roles.split(',').filter_map(|role| role.strip_prefix("humanoid:")) {
+                let mut letters = role.chars();
+                let first = letters.next().map(|letter| letter.to_ascii_lowercase()).into_iter();
+                humanoid.insert(path.clone(), crate::vrm::bone_one(&first.chain(letters).collect::<String>()));
+            }
+        }
+        for row in table("poses.tsv")? {
+            let [frame, space, path, values, ..] = &row[..] else { continue };
+            let Some(bone) = humanoid.get(path).filter(|_| space == "root") else { continue };
+            let values = values.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
+            let &[x, y, z, qx, qy, qz, qw, ..] = &values[..] else { return Err(format!("poses.tsv: {values:?} is not a position and rotation")) };
+            moves.push((frame_of(frame)?, bone.clone(), from_unity(Vec3::new(x, y, z), glam::Quat::from_xyzw(qx, qy, qz, qw))));
+        }
+        moves.sort_by_key(|&(frame, ..)| frame);
+        let posed: std::collections::HashSet<&str> = moves.iter().map(|(_, bone, _)| bone.as_str()).collect();
+        meta["notes"].as_array_mut().unwrap().push(format!("humanoid bones placed as recorded: {}", posed.len()).into());
+    }
+
     let side = height.max(width);
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
@@ -475,11 +478,14 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             children.next().filter(|_| children.next().is_none())
         };
         let named = || names.get(&normalized(leaf)).copied();
-        let tip = if leaf == LEAF_TIP { only_child().or_else(named) } else { named() };
-        match tip.as_ref() {
-            Some(&node) => {
+        let tip = match &core {
+            Some(core) => core.tips.iter().find(|tip| tip.name == avatar_core::replay::canonical(&id)).map(|tip| (tip.node, Vec3::from_array(tip.at.to_array()))),
+            None => if leaf == LEAF_TIP { only_child().or_else(named) } else { named() }.map(|node| (node, Vec3::ZERO)),
+        };
+        match tip {
+            Some(tip) => {
                 meta["matched"].as_array_mut().unwrap().push(id.as_str().into());
-                tips.push((id, node));
+                tips.push((id, tip));
             }
             None => meta["unmatched"].as_array_mut().unwrap().push(id.into()),
         }
@@ -491,6 +497,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let path = out.join("menu.tsv");
     std::fs::write(&path, listing).map_err(|error| format!("{}: {error}", path.display()))?;
     match &puppet.model.menu {
+        _ if core.is_some() => meta["notes"].as_array_mut().unwrap().push("driven by avatar-core's evaluator".into()),
         Some(menu) => {
             let defined: Vec<&str> = menu.parameters.iter().map(|parameter| parameter.name.as_str()).collect();
             let renamed = own_build_numbers(&defined, steps.values().flatten().map(|(name, _)| name.as_str()));
@@ -514,24 +521,35 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut held: HashMap<String, glam::Mat4> = HashMap::new();
     let mut moved = moves.into_iter().peekable();
     let mut written = String::new();
-    for (frame, root) in track {
-        if let Some(controller) = puppet.controller.as_mut() {
-            for (name, value) in steps.get(&frame).into_iter().flatten() {
-                controller.set(name, *value);
+    let mut track = track.into_iter();
+    loop {
+        let (frame, pose) = match core.as_mut() {
+            Some(core) => match core.step(&puppet.model, &mut puppet.drawn.hidden)? {
+                Some(posed) => posed,
+                None => break,
+            },
+            None => {
+                let Some((frame, root)) = track.next() else { break };
+                if let Some(controller) = puppet.controller.as_mut() {
+                    for (name, value) in steps.get(&frame).into_iter().flatten() {
+                        controller.set(name, *value);
+                    }
+                }
+                while let Some((_, bone, at)) = moved.next_if(|&(at, ..)| at <= frame) {
+                    held.insert(bone, at);
+                }
+                let bones: Vec<(&str, glam::Mat4)> = held.iter().map(|(bone, at)| (bone.as_str(), *at)).collect();
+                let mut pose = puppet.model.pose(&puppet.standing);
+                let idle = puppet.express(&mut pose, 1, RECORDED_DELTA);
+                place_recorded(&puppet.model, &mut pose, &bones);
+                puppet.settle(&mut pose, root * to_root, &[], RECORDED_DELTA, &idle);
+                (frame, pose)
             }
-        }
-        while let Some((_, bone, at)) = moved.next_if(|&(at, ..)| at <= frame) {
-            held.insert(bone, at);
-        }
-        let bones: Vec<(&str, glam::Mat4)> = held.iter().map(|(bone, at)| (bone.as_str(), *at)).collect();
-        let mut pose = puppet.model.pose(&puppet.standing);
-        let idle = puppet.express(&mut pose, 1, RECORDED_DELTA);
-        place_recorded(&puppet.model, &mut pose, &bones);
-        puppet.settle(&mut pose, root * to_root, &[], RECORDED_DELTA, &idle);
+        };
         let worlds = puppet.model.worlds(&pose);
         if (window.0..window.1).contains(&frame) {
-            for (id, node) in &tips {
-                let at = to_root.transform_point3(worlds[*node].w_axis.truncate());
+            for (id, (node, offset)) in &tips {
+                let at = to_root.transform_point3(worlds[*node].transform_point3(*offset));
                 written.push_str(&format!("{frame}\t{id}\t{}\t{}\t{}\n", -at.x, at.y, at.z));
             }
         }
@@ -567,6 +585,54 @@ fn own_build_numbers<'a>(defined: &[&str], stepped: impl Iterator<Item = &'a str
         }
     }
     stepped.filter(|name| !defined.contains(name)).filter_map(|name| Some((name.to_owned(), by_rest.get(&rest(name)?).copied().flatten()?.to_owned()))).collect()
+}
+
+/// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it.
+struct Core {
+    avatar: avatar_core::Avatar,
+    replay: avatar_core::replay::Replay,
+    shapes: HashMap<(u32, String), (usize, usize)>,
+    tips: Vec<avatar_core::replay::Tip>,
+}
+
+impl Core {
+    fn new(bytes: &[u8], recording: &Path) -> Result<Core, String> {
+        Core::with(bytes, |name| std::fs::read_to_string(recording.join(name)).map_err(|error| format!("{name}: {error}")))
+    }
+
+    fn with(bytes: &[u8], file: impl Fn(&str) -> Result<String, String>) -> Result<Core, String> {
+        let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
+        let replay = avatar_core::replay::Replay::new(&avatar, file)?;
+        let nodes = avatar_core::physbones::Nodes::read(&avatar).map_err(|error| format!("{error:?}"))?;
+        let tips = avatar_core::replay::tips(&avatar, &nodes, &avatar_core::replay::paths(&avatar, &nodes), replay.evaluator());
+        let mut shapes = HashMap::new();
+        for (node, entry) in avatar.gltf["nodes"].as_array().into_iter().flatten().enumerate() {
+            let Some(mesh) = entry["mesh"].as_u64() else { continue };
+            for (target, name) in avatar.gltf["meshes"][mesh as usize]["extras"]["targetNames"].as_array().into_iter().flatten().enumerate() {
+                if let Some(name) = name.as_str() {
+                    shapes.insert((node as u32, name.to_owned()), (mesh as usize, target));
+                }
+            }
+        }
+        Ok(Core { avatar, replay, shapes, tips })
+    }
+
+    /// None once the script has ended.
+    fn step(&mut self, model: &crate::vrm::Model, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose)>, String> {
+        let Some((frame, evaluator)) = self.replay.step()? else { return Ok(None) };
+        let output = evaluator.output();
+        let mut pose = model.rest();
+        for (node, local) in output.locals.iter().enumerate() {
+            pose.place(node, Vec3::from_array(local.translation.to_array()), glam::Quat::from_array(local.rotation.to_array()), Vec3::from_array(local.scale.to_array()));
+        }
+        for (node, name, weight) in &output.blendshapes {
+            if let Some(&(mesh, target)) = self.shapes.get(&(*node, name.clone())) {
+                pose.weights[mesh][target] = weight / 100.0;
+            }
+        }
+        *hidden = self.avatar.model.renderers.iter().enumerate().filter(|&(at, _)| !evaluator.shown(at)).map(|(_, renderer)| renderer.node.0 as usize).collect();
+        Ok(Some((frame as i64, pose)))
+    }
 }
 
 struct Camera {
@@ -715,5 +781,41 @@ mod tests {
                 assert!(replayed.distance(unity) < 0.05, "{version:?}: a point {offset} on the head drawn at {replayed}, Unity drew it at {unity}");
             }
         }
+    }
+
+    #[test]
+    fn an_exporter_file_replays_as_the_core_evaluates_it() {
+        let fixture = PathBuf::from(std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it"));
+        let fixtures = fixture.parent().unwrap();
+        let bytes = std::fs::read(fixtures.join("unity-synthetic.glb")).unwrap();
+        let recording = fixtures.join("reference/fixture-animator");
+        let file = |name: &str| -> Result<String, String> {
+            let gz = std::fs::File::open(recording.join(format!("{name}.gz"))).map_err(|error| format!("{name}: {error}"))?;
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gz), &mut text).map_err(|error| format!("{name}: {error}"))?;
+            Ok(text)
+        };
+        let model = Model::parse(&bytes).unwrap();
+        let mut core = Core::with(&bytes, file).unwrap();
+        let mut hidden = model.hidden_at_rest();
+        let (mut frames, mut first, mut moved) = (0, None, false);
+        while frames < 1200 {
+            let Some((_, pose)) = core.step(&model, &mut hidden).unwrap() else { break };
+            frames += 1;
+            let worlds = model.worlds(&pose);
+            let output = core.replay.evaluator().output();
+            for (node, space) in output.space.iter().enumerate() {
+                let at = Vec3::from_array(space.translation.to_array());
+                assert!((worlds[node].w_axis.truncate() - at).length() < 1e-4, "frame {frames}: node {node} is drawn at {} where the evaluator holds it at {at}", worlds[node].w_axis);
+            }
+            for (at, renderer) in core.avatar.model.renderers.iter().enumerate() {
+                assert_eq!(hidden.contains(&(renderer.node.0 as usize)), !core.replay.evaluator().shown(at), "frame {frames}: renderer {at}");
+            }
+            assert!(output.blendshapes.iter().all(|(node, name, _)| core.shapes.contains_key(&(*node, name.clone()))), "every blendshape the animator binds reaches a morph target");
+            let first = first.get_or_insert_with(|| worlds.clone());
+            moved |= first.iter().zip(&worlds).any(|(a, b)| (a.w_axis - b.w_axis).length() > 1e-3);
+        }
+        assert_eq!(frames, 1200);
+        assert!(moved, "the evaluator moves the drawn nodes");
     }
 }

@@ -168,7 +168,7 @@ fn samples(triangles: &[[u32; 3]], rest: &[Vec3]) -> Vec<Sample> {
 impl Clearance {
     pub fn new(model: &Model, skinned: &Skinned) -> Result<Clearance, String> {
         let mut pose = model.rest();
-        let hidden = model.menu.as_ref().map_or_else(HashSet::new, |menu| menu.apply(&menu.targets.iter().map(|target| target.default).collect::<Vec<_>>(), &mut pose));
+        let hidden = model.hidden_by_default(&mut pose);
         let mut drawn = vec![true; skinned.vertices.len()];
         for span in hidden.iter().filter_map(|node| skinned.spans.get(node)) {
             drawn[span.clone()].fill(false);

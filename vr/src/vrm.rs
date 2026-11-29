@@ -210,6 +210,8 @@ pub struct Model {
     /// Whether the object's parts spread apart when the pointer pushes deep into it.
     pub spreads: bool,
     pub menu: Option<Expressions>,
+    /// An exporter file, whose renderers the core's evaluator shows and hides: every one is drawn switchable.
+    pub exporter: bool,
     /// The arm spread the file carries, or why it carries none this host may wear: the overlay refuses the figure then.
     pub arms: Result<arms::Spread, String>,
 }
@@ -889,7 +891,7 @@ impl Model {
             })
             .collect::<Result<Vec<_>, String>>()?;
 
-        let meshes = list("meshes")
+        let mut meshes = list("meshes")
             .iter()
             .map(|mesh| {
                 let primitives = mesh["primitives"]
@@ -950,6 +952,20 @@ impl Model {
                 Ok(Mesh { primitives, weights })
             })
             .collect::<Result<Vec<_>, String>>()?;
+        if exporter.is_some() {
+            let mut drawn = HashSet::new();
+            if let Some(mesh) = list("nodes").iter().filter_map(|node| index(&node["mesh"])).find(|&mesh| !drawn.insert(mesh) && meshes.get(mesh).is_some_and(|mesh| !mesh.weights.is_empty())) {
+                return Err(format!("mesh {mesh} with blendshapes is drawn by more than one renderer, whose weights the overlay holds per mesh"));
+            }
+            // An exporter file holds each renderer's blendshape weights on its node, as Unity holds them per renderer.
+            for node in list("nodes") {
+                if let (Some(mesh), Some(weights)) = (index(&node["mesh"]).and_then(|mesh| meshes.get_mut(mesh)), node["weights"].as_array()) {
+                    for (at, weight) in mesh.weights.iter_mut().zip(weights) {
+                        *at = number(weight, 0.0);
+                    }
+                }
+            }
+        }
 
         let properties = &extensions["VRM"]["materialProperties"];
         let mut materials: Vec<Material> = list("materials")
@@ -1100,7 +1116,7 @@ impl Model {
             }
         }
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
-        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, arms };
+        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, exporter: exporter.is_some(), arms };
         model.rest_turns = model.worlds(&model.rest()).iter().map(rotation).collect();
         Ok(model)
     }
@@ -1325,6 +1341,27 @@ impl Model {
         names.iter().filter_map(|&name| Some((name, worlds[*self.humanoid.get(name)?].w_axis.truncate()))).collect()
     }
 
+    fn hidden_in_file(&self, node: usize) -> bool {
+        std::iter::successors(Some(node), |&node| self.nodes[node].parent).any(|node| self.nodes[node].hidden)
+    }
+
+    /// An exporter file's renderers it holds inactive or disabled.
+    pub fn hidden_at_rest(&self) -> HashSet<usize> {
+        if !self.exporter {
+            return HashSet::new();
+        }
+        self.nodes.iter().enumerate().filter(|&(at, node)| node.mesh.is_some() && (node.undrawn || self.hidden_in_file(at))).map(|(at, _)| at).collect()
+    }
+
+    /// The switched renderers hidden before anything moves the menu: those its defaults hide, and those the file holds hidden.
+    pub fn hidden_by_default(&self, pose: &mut Pose) -> HashSet<usize> {
+        let mut hidden = self.hidden_at_rest();
+        if let Some(menu) = &self.menu {
+            hidden.extend(menu.apply(&menu.targets.iter().map(|target| target.default).collect::<Vec<_>>(), pose));
+        }
+        hidden
+    }
+
     pub fn skinned(&self) -> Result<Skinned, String> {
         let palette_index = |index: usize| u16::try_from(index).map_err(|_| "the model has 65536 or more joints".to_owned());
         let mut vertices = Vec::new();
@@ -1333,22 +1370,12 @@ impl Model {
         let mut draws = Vec::new();
         let mut joints = Vec::new();
         let mut morphs = Vec::new();
-        let switched: std::collections::HashSet<usize> = self.menu.iter().flat_map(Expressions::switched).collect();
+        let switched: std::collections::HashSet<usize> = if self.exporter { self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some()).map(|(at, _)| at).collect() } else { self.menu.iter().flat_map(Expressions::switched).collect() };
         let mut spans = HashMap::new();
         let mut skinned_at = HashMap::new();
-        // The menu decides what it switches; the file's default visibility decides the rest, inherited from ancestors.
-        let hidden = |mut node: usize| loop {
-            if self.nodes[node].hidden {
-                break true;
-            }
-            match self.nodes[node].parent {
-                Some(parent) => node = parent,
-                None => break false,
-            }
-        };
         for (node, entry) in self.nodes.iter().enumerate() {
             let Some(mesh_index) = entry.mesh else { continue };
-            if entry.undrawn || !switched.contains(&node) && hidden(node) {
+            if !switched.contains(&node) && (entry.undrawn || self.hidden_in_file(node)) {
                 continue;
             }
             let mesh = &self.meshes[mesh_index];
@@ -1772,7 +1799,7 @@ pub struct Fit {
 impl Fit {
     pub fn new(model: &Model, skinned: &Skinned, height: f32) -> Fit {
         let mut pose = model.rest();
-        let hidden = model.menu.as_ref().map_or_else(HashSet::new, |menu| menu.apply(&menu.targets.iter().map(|target| target.default).collect::<Vec<_>>(), &mut pose));
+        let hidden = model.hidden_by_default(&mut pose);
         let worlds = model.worlds(&pose);
         let points = skinned.positions(&skinned.palette(&worlds, Mat4::IDENTITY), &hidden);
         let (_, high) = bounds(&points);
@@ -2602,7 +2629,7 @@ pub mod tests {
         assert_ne!(skinned.surfaces[surface].animated[bit / 32] & (1 << (bit % 32)), 0, "an animated offset x replaces the material's");
     }
 
-    fn exporter_fixture() -> Vec<u8> {
+    pub fn exporter_fixture() -> Vec<u8> {
         let path = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
         std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
     }
@@ -2650,8 +2677,28 @@ pub mod tests {
     }
 
     #[test]
+    fn an_exporter_file_whose_renderers_share_a_mesh_with_blendshapes_is_refused() {
+        let (json, binary) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
+        let mut json = Value::Object(json);
+        let body = json["nodes"].as_array().unwrap().iter().position(|node| node["mesh"] == 0).unwrap();
+        let twin = json["nodes"].as_array().unwrap().len();
+        let node = serde_json::json!({ "name": "twin", "mesh": 0 });
+        json["nodes"].as_array_mut().unwrap().push(node);
+        let record = json["extensions"][EXPORTER]["nodes"][body].clone();
+        json["extensions"][EXPORTER]["nodes"].as_array_mut().unwrap().push(record);
+        let root = json["scenes"][0]["nodes"][0].as_u64().unwrap() as usize;
+        json["nodes"][root]["children"].as_array_mut().unwrap().push(twin.into());
+        let error = Model::parse(&Builder { json, binary }.glb()).err().unwrap();
+        assert!(error.contains("more than one renderer"), "{error}");
+    }
+
+    #[test]
     fn an_exporter_file_leaves_inactive_nodes_and_disabled_renderers_undrawn() {
-        let drawn = |bytes: Vec<u8>| Model::parse(&bytes).unwrap().skinned().unwrap().draws.len();
+        let drawn = |bytes: Vec<u8>| {
+            let model = Model::parse(&bytes).unwrap();
+            let hidden = model.hidden_at_rest();
+            model.skinned().unwrap().draws.iter().filter(|draw| draw.switched.is_none_or(|node| !hidden.contains(&node))).count()
+        };
         assert!(drawn(exporter_fixture()) > 0);
         assert_eq!(drawn(exporter_edited(|avatar| avatar["renderers"][0]["enabled"] = false.into())), 0, "a disabled renderer");
         let model = Model::parse(&exporter_fixture()).unwrap();

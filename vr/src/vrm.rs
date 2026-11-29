@@ -403,6 +403,12 @@ const OBJECT_SHADE: f32 = 0.15;
 const OBJECT_TOONY: f32 = 0.2;
 
 fn chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
+    let (text, binary) = glb(bytes)?;
+    Ok((serde_json::from_slice(text).map_err(|error| error.to_string())?, binary))
+}
+
+/// A binary glTF file's JSON text and binary chunk.
+fn glb(bytes: &[u8]) -> Result<(&[u8], &[u8]), String> {
     let word = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).ok_or("truncated glTF binary");
     if bytes.get(..4) != Some(b"glTF") || word(4)? != 2 || word(8)? != bytes.len() {
         return Err("not a binary glTF 2 file".into());
@@ -411,7 +417,7 @@ fn chunks(bytes: &[u8]) -> Result<(Value, &[u8]), String> {
     if bytes.get(16..20) != Some(b"JSON") {
         return Err("glTF binary has no JSON chunk".into());
     }
-    let json = serde_json::from_slice(bytes.get(20..20 + json_length).ok_or("truncated JSON chunk")?).map_err(|error| error.to_string())?;
+    let json = bytes.get(20..20 + json_length).ok_or("truncated JSON chunk")?;
     let at = 20 + json_length;
     if at == bytes.len() {
         return Ok((json, &[]));
@@ -810,7 +816,8 @@ impl Model {
     }
 
     fn read(bytes: &[u8], object: bool) -> Result<Model, String> {
-        let (json, binary) = chunks(bytes)?;
+        let (text, binary) = glb(bytes)?;
+        let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
         let exporter = match json["extensions"].get(EXPORTER) {
             Some(_) if !object => Some(avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?.model),
             _ => None,
@@ -1092,7 +1099,7 @@ impl Model {
                 }
             }
         }
-        let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, document.binary) };
+        let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
         let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, arms };
         model.rest_turns = model.worlds(&model.rest()).iter().map(rotation).collect();
         Ok(model)

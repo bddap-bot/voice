@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Quat, Vec3};
+use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -9,7 +10,7 @@ use crate::motion::Clip;
 
 pub const EXTENSION: &str = "VOICE_arms";
 /// The measurement's revision: a spread found by another measurement is refused rather than worn.
-pub const REVISION: u64 = 1;
+pub const REVISION: u64 = 2;
 /// The widest spread the search reaches, radians; past it an arm reads as held out on purpose.
 const WIDEST: f32 = 25.0 * std::f32::consts::PI / 180.0;
 /// How deep skin may meet skin before it counts as clipping, metres: two surfaces resting on each other.
@@ -39,13 +40,19 @@ impl Spread {
     }
 }
 
-/// The digest of what a spread is measured on: the skeleton, skins, meshes, humanoid and menu the file's JSON names, and the
-/// binary its accessors read. Images are left out: they cost most of the reading and move no arm.
-pub fn body_digest(json: &Value, binary: &[u8]) -> String {
+/// The digest of what a spread is measured on: the skeleton, skins, meshes, humanoid and menu the file's JSON names, as
+/// it spells them, and the binary its accessors read. Images are left out: they cost most of the reading and move no arm.
+/// The spelling and not the parsed value, since how a number parses turns on the JSON reader's build features.
+pub fn body_digest(text: &[u8], json: &Value, binary: &[u8]) -> Result<String, String> {
+    fn parts(text: &str) -> Result<HashMap<String, &RawValue>, String> {
+        serde_json::from_str(text).map_err(|error| error.to_string())
+    }
+    let top = parts(std::str::from_utf8(text).map_err(|error| error.to_string())?)?;
+    let extensions = top.get("extensions").map_or(Ok(HashMap::new()), |raw| parts(raw.get()))?;
+    let humanoid = |name: &str| -> Result<Option<&RawValue>, String> { extensions.get(name).map_or(Ok(None), |raw| Ok(parts(raw.get())?.get("humanoid").copied())) };
     let mut hasher = Sha256::new();
-    let extensions = &json["extensions"];
-    for part in [&json["nodes"], &json["skins"], &json["meshes"], &json["accessors"], &json["bufferViews"], &extensions["VRMC_vrm"]["humanoid"], &extensions["VRM"]["humanoid"], &extensions[super::expressions::EXTENSION]] {
-        hasher.update(serde_json::to_vec(part).unwrap_or_default());
+    for part in [top.get("nodes").copied(), top.get("skins").copied(), top.get("meshes").copied(), top.get("accessors").copied(), top.get("bufferViews").copied(), humanoid("VRMC_vrm")?, humanoid("VRM")?, extensions.get(super::expressions::EXTENSION).copied()] {
+        hasher.update(part.map_or("", RawValue::get));
         hasher.update([0]);
     }
     let views = json["bufferViews"].as_array();
@@ -64,7 +71,7 @@ pub fn body_digest(json: &Value, binary: &[u8]) -> String {
         let end = start + view["byteLength"].as_u64().unwrap_or(0) as usize;
         hasher.update(binary.get(start..end).unwrap_or_default());
     }
-    hex(&hasher.finalize())
+    Ok(hex(&hasher.finalize()))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -97,8 +104,8 @@ pub fn walk_source() -> String {
 
 pub const WALK: &[u8] = include_bytes!("../../motions/walk.json");
 
-/// The extension as the file carries it, against the digest of the file's own binary chunk.
-pub fn parse(json: &Value, binary: &[u8]) -> Result<Spread, String> {
+/// The extension as the file carries it, against the digest of the file's own JSON `text`, parsed as `json`, and binary chunk.
+pub fn parse(json: &Value, text: &[u8], binary: &[u8]) -> Result<Spread, String> {
     let value = json["extensions"].get(EXTENSION).ok_or(format!("no {EXTENSION}: publish the figure through publish-avatar, which measures its arm spread"))?;
     let spread = Spread {
         angle: value["angle"].as_f64().filter(|angle| angle.is_finite() && (0.0..=WIDEST as f64 + 1e-6).contains(angle)).ok_or(format!("{EXTENSION} angle is missing or out of range"))? as f32,
@@ -109,7 +116,7 @@ pub fn parse(json: &Value, binary: &[u8]) -> Result<Spread, String> {
     if spread.revision != REVISION {
         return Err(format!("{EXTENSION} was measured by revision {}, this host measures {REVISION}: republish the figure", spread.revision));
     }
-    if spread.body != body_digest(json, binary) {
+    if spread.body != body_digest(text, json, binary)? {
         return Err(format!("{EXTENSION} was measured on another body than this file's: republish the figure"));
     }
     Ok(spread)
@@ -295,10 +302,10 @@ pub fn spread(needs: &[Option<f32>]) -> f32 {
     needs.iter().flatten().copied().fold(0.0, f32::max)
 }
 
-/// The digest of a figure file's binary chunk, which a spread is measured on.
+/// The digest of the body in a figure file, which a spread is measured on.
 pub fn body_of(bytes: &[u8]) -> Result<String, String> {
-    let (json, binary) = super::chunks(bytes)?;
-    Ok(body_digest(&json, binary))
+    let (text, binary) = super::glb(bytes)?;
+    body_digest(text, &serde_json::from_slice(text).map_err(|error| error.to_string())?, binary)
 }
 
 /// Thigh skin samples binned in `REACH`-wide cells, for the nearest within `REACH` of a point.
@@ -368,7 +375,7 @@ impl Grid {
 #[cfg(test)]
 pub fn measured(bytes: &[u8], angle: f32, clips: &str) -> Vec<u8> {
     let (json, binary) = super::chunks(bytes).unwrap();
-    let spread = Spread { angle, body: body_digest(&json, binary), clips: clips.to_owned(), revision: REVISION };
+    let spread = Spread { angle, body: body_digest(&serde_json::to_vec(&json).unwrap(), &json, binary).unwrap(), clips: clips.to_owned(), revision: REVISION };
     rewritten(bytes, |json| json["extensions"][EXTENSION] = spread.json())
 }
 
@@ -422,15 +429,24 @@ mod tests {
     }
 
     #[test]
+    fn a_body_digests_its_numbers_as_the_file_spells_them() {
+        let digest = |text: &str| body_digest(text.as_bytes(), &serde_json::from_str(text).unwrap(), &[]).unwrap();
+        let body = r#"{"nodes":[{"translation":[0,0.3,0]}],"images":[{"uri":"a.png"}]}"#;
+        assert_eq!(digest(body), digest(&body.replace("a.png", "b.png")), "an image is no part of the body");
+        assert_ne!(digest(body), digest(&body.replace("0.3", "0.30")), "two spellings of one number are two bodies, whichever double a reader parses them to");
+    }
+
+    #[test]
     fn a_spread_is_worn_only_as_measured_on_this_body_by_this_revision() {
         let binary = [1u8, 2, 3, 4, 5, 6, 7, 8];
         let body = serde_json::json!({ "nodes": [{ "translation": [0.0, 1.0, 0.0] }], "accessors": [{ "bufferView": 0 }], "bufferViews": [{ "byteOffset": 0, "byteLength": 4 }, { "byteOffset": 4, "byteLength": 4 }], "images": [{ "bufferView": 1 }] });
-        let spread = Spread { angle: 0.1, body: body_digest(&body, &binary), clips: "c".into(), revision: REVISION };
+        let spread = Spread { angle: 0.1, body: body_digest(&serde_json::to_vec(&body).unwrap(), &body, &binary).unwrap(), clips: "c".into(), revision: REVISION };
         let carrying = |spread: &Spread, body: &Value| { let mut json = body.clone(); json["extensions"][EXTENSION] = spread.json(); json };
-        assert_eq!(parse(&carrying(&spread, &body), &binary).unwrap(), spread);
-        assert_eq!(parse(&carrying(&spread, &body), &[1, 2, 3, 4, 0, 0, 0, 0]).unwrap(), spread, "an image is no part of the body");
-        assert!(parse(&body, &binary).unwrap_err().contains("publish-avatar"));
-        assert!(parse(&carrying(&spread, &body), &[0, 2, 3, 4, 5, 6, 7, 8]).unwrap_err().contains("another body"));
+        let parsed = |json: &Value, binary: &[u8]| parse(json, &serde_json::to_vec(json).unwrap(), binary);
+        assert_eq!(parsed(&carrying(&spread, &body), &binary).unwrap(), spread);
+        assert_eq!(parsed(&carrying(&spread, &body), &[1, 2, 3, 4, 0, 0, 0, 0]).unwrap(), spread, "an image is no part of the body");
+        assert!(parsed(&body, &binary).unwrap_err().contains("publish-avatar"));
+        assert!(parsed(&carrying(&spread, &body), &[0, 2, 3, 4, 5, 6, 7, 8]).unwrap_err().contains("another body"));
         for edit in [
             (|json: &mut Value| json["nodes"][0]["translation"][1] = 1.1.into()) as fn(&mut Value),
             |json| json["bufferViews"][0]["byteStride"] = 4.into(),
@@ -438,10 +454,10 @@ mod tests {
         ] {
             let mut moved = body.clone();
             edit(&mut moved);
-            assert!(parse(&carrying(&spread, &moved), &binary).unwrap_err().contains("another body"), "{moved}");
+            assert!(parsed(&carrying(&spread, &moved), &binary).unwrap_err().contains("another body"), "{moved}");
         }
-        assert!(parse(&carrying(&Spread { revision: REVISION + 1, ..spread.clone() }, &body), &binary).unwrap_err().contains("revision"));
-        assert!(parse(&carrying(&Spread { angle: 1.0, ..spread.clone() }, &body), &binary).is_err());
+        assert!(parsed(&carrying(&Spread { revision: REVISION + 1, ..spread.clone() }, &body), &binary).unwrap_err().contains("revision"));
+        assert!(parsed(&carrying(&Spread { angle: 1.0, ..spread.clone() }, &body), &binary).is_err());
     }
 
     #[test]

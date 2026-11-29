@@ -39,7 +39,8 @@ pub struct Outline {
 }
 
 /// The avatar's material records with the values its animator holds their properties at on its first frame, for
-/// the renderers that draw them: Unity draws a material at rest as its default animation state sets it.
+/// the renderers that draw them and the shaders that declare them: Unity draws a material at rest as its default
+/// animation state sets it.
 pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
     use avatar_core::evaluate::{Evaluator, Input};
     let mut records = avatar.model.materials.clone();
@@ -59,17 +60,17 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
         for renderer in avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node) {
             for material in &renderer.materials {
                 let Some(record) = records.get_mut(material.0 as usize) else { continue };
-                for properties in [&mut record.properties, &mut record.declared] {
-                    match (properties.get_mut(name), component) {
-                        (Some(MaterialProperty::Color(vector) | MaterialProperty::Vector(vector)), Some(at)) => vector[at] = *value,
-                        (Some(MaterialProperty::Int(held)), None) => *held = value.round() as i32,
-                        (Some(MaterialProperty::Float(held)), None) => *held = *value,
-                        (None, None) => {
-                            properties.insert(name.to_owned(), MaterialProperty::Float(*value));
-                        }
-                        _ => {}
-                    }
+                // A locked shader holds what it does not declare as a constant, which no animated value reaches.
+                let Some(declared) = record.declared.get(name).cloned() else { continue };
+                let mut set = declared;
+                match (&mut set, component) {
+                    (MaterialProperty::Color(vector) | MaterialProperty::Vector(vector), Some(at)) => vector[at] = *value,
+                    (MaterialProperty::Int(held), None) => *held = value.round() as i32,
+                    (MaterialProperty::Float(held), None) => *held = *value,
+                    _ => continue,
                 }
+                record.properties.insert(name.to_owned(), set.clone());
+                record.declared.insert(name.to_owned(), set);
             }
         }
     }

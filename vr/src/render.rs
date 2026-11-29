@@ -1028,7 +1028,7 @@ impl Renderer {
     }
 
     pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let looks = model.looks.as_ref().or_else(|| model.menu.as_ref().and_then(|menu| menu.looks.as_ref()));
+        let looks = model.looks();
         let decals = looks.map(|looks| &looks.decals[..]).unwrap_or_default();
         let (pages, places) = decal_pages(decals);
         if pages.len() > *DECAL_PAGES {

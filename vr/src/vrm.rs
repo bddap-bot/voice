@@ -1204,6 +1204,11 @@ impl Model {
         Ok(model)
     }
 
+    /// The looks its materials draw: an exporter file's own, else those the menu lays over the atlas.
+    pub fn looks(&self) -> Option<&expressions::Looks> {
+        self.looks.as_ref().or_else(|| self.menu.as_ref()?.looks.as_ref())
+    }
+
     pub fn worlds(&self, pose: &Pose) -> Vec<Mat4> {
         let mut worlds: Vec<Option<Mat4>> = vec![None; self.nodes.len()];
         fn resolve(model: &Model, pose: &Pose, worlds: &mut [Option<Mat4>], node: usize) -> Mat4 {
@@ -1523,7 +1528,7 @@ impl Model {
             }
             joins
         });
-        let looks = self.menu.iter().filter_map(|menu| menu.looks.as_ref()).next();
+        let looks = self.looks();
         let moves: Vec<(std::ops::Range<usize>, &[[f32; 4]])> = self.menu.iter().flat_map(|menu| &menu.targets).filter_map(|target| match &target.effect {
             expressions::Effect::Material { node, choices } => spans.get(node).map(|span: &std::ops::Range<usize>| (span.clone(), &choices[..])),
             _ => None,

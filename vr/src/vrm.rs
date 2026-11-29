@@ -76,11 +76,17 @@ pub struct Material {
     pub equalization: f32,
     pub queue: i32,
     pub outline: Option<Outline>,
-    /// One plus its entry in the model's own looks, where it draws one from its record; zero reads the atlas index.
-    pub look: u32,
-    /// Its own emission map and matcap masks over its UV, in place of the atlas's.
-    pub emission_image: Option<usize>,
-    pub matcap_mask_image: Option<usize>,
+    /// The look it draws from its record, in place of the one the atlas index names.
+    pub own: Option<OwnLook>,
+}
+
+/// A material's own look: its entry in the model's looks and, over the material's UV, its emission map (white where
+/// none) and its matcap masks (white where none), each an image of the model.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OwnLook {
+    pub look: usize,
+    pub emission: Option<usize>,
+    pub matcap_mask: Option<usize>,
 }
 
 struct Node {
@@ -526,6 +532,10 @@ pub fn bone_one(name: &str) -> String {
     name.replace("ThumbProximal", "ThumbMetacarpal").replace("ThumbIntermediate", "ThumbProximal")
 }
 
+pub fn linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+}
+
 pub fn srgb_to_linear(value: f32) -> f32 {
     if value <= 0.04045 {
         value / 12.92
@@ -727,9 +737,7 @@ fn material_zero(document: &Document, material: &Value, properties: &Value) -> M
             lighting_mix: if float("_OutlineColorMode", 0.0) as i32 == 1 { float("_OutlineLightingMix", 1.0) } else { 0.0 },
             layered: false,
         }),
-        look: 0,
-        emission_image: None,
-        matcap_mask_image: None,
+        own: None,
     }
 }
 
@@ -782,9 +790,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
             lighting_mix: number(&toon["outlineLightingMixFactor"], 1.0),
             layered: false,
         }),
-        look: 0,
-        emission_image: None,
-        matcap_mask_image: None,
+        own: None,
     }
 }
 
@@ -1169,17 +1175,18 @@ impl Model {
                         (material.base_image, material.shade_image) = (Some(base), Some(base));
                         material.base = [1.0, 1.0, 1.0, material.base[3]];
                     }
-                    material.emission_image = layers.emission.map(&mut add);
-                    material.matcap_mask_image = layers.matcap_mask.map(&mut add);
-                    material.outline = layers.outline.map(|outline| Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
-                    material.look = layers.look;
+                    if let Some(outline) = layers.outline {
+                        material.outline = Some(Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
+                    }
+                    material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add) });
                 }
                 // A main texture a baked albedo replaced is drawn by no material, and would only hold memory.
                 let mut kept: Vec<Option<usize>> = vec![None; images.len()];
                 let mut drawn = Vec::new();
                 for material in &mut materials {
                     let outline = material.outline.as_mut().and_then(|outline| outline.width_image.as_mut());
-                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), material.emission_image.as_mut(), material.matcap_mask_image.as_mut(), outline].into_iter().flatten() {
+                    let (emission, matcap_mask) = material.own.as_mut().map_or((None, None), |own| (own.emission.as_mut(), own.matcap_mask.as_mut()));
+                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), emission, matcap_mask, outline].into_iter().flatten() {
                         *image = *kept[*image].get_or_insert_with(|| {
                             drawn.push(std::mem::replace(&mut images[*image], Image { width: 0, height: 0, rgba: Vec::new() }));
                             drawn.len() - 1
@@ -1551,8 +1558,8 @@ impl Model {
         }
         if let Some(looks) = &self.looks {
             for draw in &mut draws {
-                if let Some(look) = self.materials[draw.material].look.checked_sub(1).and_then(|look| looks.materials.get(look as usize)) {
-                    draw.features = Features::of(look);
+                if let Some(own) = self.materials[draw.material].own {
+                    draw.features = Features::of(&looks.materials[own.look]);
                 }
             }
         }
@@ -2804,7 +2811,7 @@ pub mod tests {
         let looks = model.looks.as_ref().unwrap();
         let look_of = |shader: &str| {
             let at = avatar.materials.iter().position(|record| record.shader_name == shader).unwrap();
-            model.materials[at].look.checked_sub(1).map(|look| &looks.materials[look as usize])
+            model.materials[at].own.map(|own| &looks.materials[own.look])
         };
         let poiyomi = look_of(".poiyomi/Poiyomi Toon").unwrap();
         assert_eq!(poiyomi.lighting, Lighting::Flat { cap: Some(1.0), shadow: None }, "Poiyomi's Flat lighting, capped at its default Max Brightness");

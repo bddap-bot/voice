@@ -54,12 +54,16 @@ const GROUNDED_VIEW: f32 = 1.43;
 /// Standing at each stance's size before its first view, so what the change of size set swinging settles first.
 const GROUNDED_SETTLE: Duration = Duration::from_secs(2);
 
-/// Wears each named appearance of the catalog, or all of it, as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
+/// Wears each named appearance of the catalog, or all of it (with `--exporter`, each from its exporter file), as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
 /// Writes the revealed appearance library, a picture of each phase and a 30 frames a second clip of the hand-held run per appearance under the out directory, and reports each appearance's per-frame work and, where the kernel counts it, its GPU time, the hand-held run's and each grounded view's apart.
 /// Each of those views' pictures is the left eye as the display shows it: the window's image resampled to the display's density there.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
-    let usage = "usage: voice-vr wear <out-dir> [--speech <audio.f32>] [<catalog id>...]";
+    let usage = "usage: voice-vr wear <out-dir> [--exporter] [--speech <audio.f32>] [<catalog id>...]";
     let (out, mut ids) = args.split_first().ok_or(usage)?;
+    let exporter = ids.first().is_some_and(|flag| flag == "--exporter");
+    if exporter {
+        ids = &ids[1..];
+    }
     let speech = match ids {
         [flag, path, rest @ ..] if flag == "--speech" => {
             ids = rest;
@@ -87,7 +91,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let pictures = out.join(&avatar.id);
         let clip = pictures.join("clip");
         std::fs::create_dir_all(&clip).map_err(|error| format!("{}: {error}", clip.display()))?;
-        let mut puppet = load(&mut relay, &avatar.id, &mut renderer, &Default::default())?;
+        let mut puppet = if exporter { crate::load_exporter(&mut relay, avatar, &mut renderer)? } else { load(&mut relay, &avatar.id, &mut renderer, &Default::default())? };
         puppet.animator.reseed(crate::motion::Random(SEED));
         let mut pointing = Pointing::default();
         let mut work = Vec::new();

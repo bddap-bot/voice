@@ -23,7 +23,7 @@ struct Material {
     outline_width: f32,
     outline_screen: f32,
     outline_layered: f32,
-    // One plus the material's own look, zero where the atlas index names it.
+    // One plus the material's own look in `looks`; zero reads the atlas index.
     look: u32,
 }
 

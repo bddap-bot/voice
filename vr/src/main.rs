@@ -245,6 +245,13 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
     dressed(fetched.model, fetched.clips, id, renderer, remembered)
 }
 
+/// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
+fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
+    let model = Model::parse(&relay.exporter(avatar)?).map_err(|error| format!("{}: {error}", avatar.id))?;
+    let (clips, _, _) = served(relay, &model)?;
+    dressed(model, clips, &avatar.id, renderer, &Default::default())
+}
+
 /// A puppet of `model` with its played `clips`, as `id`.
 fn dressed(model: Model, mut clips: HashMap<String, Clip>, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
     let standing = model.standing();

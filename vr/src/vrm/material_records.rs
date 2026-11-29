@@ -3,7 +3,7 @@
 //! place of the atlas regions a converter laid them in.
 
 use super::expressions::{Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Theme};
-use super::{srgb_to_linear, Image};
+use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -19,8 +19,8 @@ const RAMP: usize = 16;
 /// What a material draws beyond its base colour, texture, alpha and render state.
 #[derive(Default)]
 pub struct Layers {
-    /// One plus its entry in `Looks::materials`; zero for a material lit by angle with no look.
-    pub look: u32,
+    /// Its entry in `Looks::materials`; none for a material lit by angle with no look.
+    pub look: Option<usize>,
     /// Its emission map times its masks, sRGB, over the material's UV; white where it has neither.
     pub emission: Option<Image>,
     /// Each matcap slot's mask in its own channel, over the material's UV; white where none masks it.
@@ -53,8 +53,8 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
     let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[] });
     for (node, bound, value) in &output.materials {
         let (name, component) = match bound.rsplit_once('.') {
-            Some((name, axis)) => (name, "xrygzbwa".find(axis).filter(|_| axis.len() == 1).map(|at| at / 2)),
-            None => (bound.as_str(), None),
+            Some((name, axis)) if axis.len() == 1 && "xrygzbwa".contains(axis) => (name, "xrygzbwa".find(axis).map(|at| at / 2)),
+            _ => (bound.as_str(), None),
         };
         for renderer in avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node) {
             for material in &renderer.materials {
@@ -111,7 +111,7 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                 matcap.texture = image.map(|slot| {
                     let at = matcaps.iter().position(|&known| known == slot.texture).unwrap_or_else(|| {
                         matcaps.push(slot.texture);
-                        looks.matcaps.push(resized(&slot.image, MATCAP, MATCAP));
+                        looks.matcaps.push(resized(&slot.image, MATCAP));
                         matcaps.len() - 1
                     });
                     at as u32
@@ -124,7 +124,7 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                 emission
             });
             looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None });
-            layers.look = looks.materials.len() as u32;
+            layers.look = Some(looks.materials.len() - 1);
             layers
         })
         .collect();
@@ -201,7 +201,7 @@ impl<'a> Properties<'a> {
 
     fn slot(&self, name: &str) -> Option<Slot> {
         match self.property(name)? {
-            MaterialProperty::Texture(texture) => Some(Slot { texture: texture.texture?.0, image: self.image(texture.texture?.0)?, tiling: texture.tiling, offset: texture.offset }),
+            MaterialProperty::Texture(texture) => Some(Slot { texture: texture.texture?.0, image: self.image(texture.texture?.0).filter(|image| image.width > 0 && image.height > 0)?, tiling: texture.tiling, offset: texture.offset }),
             _ => None,
         }
     }
@@ -426,7 +426,7 @@ impl<'a> Properties<'a> {
             .flat_map(|(texel, covered)| {
                 let mut rgb = [texel[0] * tint[0], texel[1] * tint[1], texel[2] * tint[2]].map(|channel| channel.min(1.0));
                 if let Some(shift) = &shift {
-                    let linear = hue_shift(rgb.map(srgb_to_linear), shift);
+                    let linear = hue(rgb.map(srgb_to_linear), [shift.shift, shift.space, shift.select, 1.0]);
                     rgb = linear.map(|channel| linear_to_srgb(channel.clamp(0.0, 1.0)));
                 }
                 let alpha = (texel[3] * tint[3] * covered[channel]).min(1.0);
@@ -574,15 +574,11 @@ impl<'a> Properties<'a> {
             if shift != 0.0 {
                 let mask = over(size, self.slot("_HueShiftMask").as_ref());
                 let channel = (self.float("_HueShiftMaskChannel", 1.0) as usize).min(3);
-                let (sine, cosine) = shift.sin_cos();
-                let axis = 1.0 / 3f32.sqrt();
                 for (at, texel) in c.iter_mut().enumerate() {
                     // A blended detail lies over the shifted albedo, so it keeps its own hue.
                     let spared = detail.as_ref().filter(|_| !multiply).map_or(1.0, |detail| 1.0 - detail[at].1);
                     let cover = mask[at][channel] * spared;
-                    let along = axis * (texel[0] + texel[1] + texel[2]);
-                    let cross = [axis * (texel[2] - texel[1]), axis * (texel[0] - texel[2]), axis * (texel[1] - texel[0])];
-                    let turned = [0, 1, 2].map(|k| texel[k] * cosine + cross[k] * sine + axis * along * (1.0 - cosine));
+                    let turned = hue(*texel, [shift, 2.0, 0.0, 1.0]);
                     *texel = [0, 1, 2].map(|k| texel[k] + (turned[k] - texel[k]) * cover);
                 }
             }
@@ -606,10 +602,10 @@ impl<'a> Properties<'a> {
             .map(|(mut c, mask)| {
                 if shifted {
                     c = if replace {
-                        let turned = hue_shift(c, &turn);
+                        let turned = hue(c, [turn.shift, turn.space, turn.select, 1.0]);
                         [0, 1, 2].map(|at| c[at] + (turned[at] - c[at]) * mask[0])
                     } else {
-                        hue_shift(c, &HueShift { shift: (turn.shift - (1.0 - mask[0])).rem_euclid(1.0), ..turn })
+                        hue(c, [(turn.shift - (1.0 - mask[0])).rem_euclid(1.0), turn.space, turn.select, 1.0])
                     };
                 }
                 c = [0, 1, 2].map(|at| c[at] + (c[at].abs().powf(gamma) - c[at]) * mask[3]);
@@ -684,10 +680,6 @@ fn mask_blend(mask: f32, value: f32, kind: usize) -> f32 {
     blended.clamp(0.0, 1.0)
 }
 
-pub fn linear_to_srgb(value: f32) -> f32 {
-    if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
-}
-
 fn hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
     let max = r.max(g).max(b);
     let delta = max - r.min(g).min(b);
@@ -701,44 +693,6 @@ fn hsv([r, g, b]: [f32; 3]) -> [f32; 3] {
         ((r - g) / delta + 4.0) / 6.0
     };
     [hue, if max == 0.0 { 0.0 } else { delta / max }, max]
-}
-
-fn from_hsv([h, s, v]: [f32; 3]) -> [f32; 3] {
-    let h = h.rem_euclid(1.0) * 6.0;
-    let c = v * s;
-    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
-    let [r, g, b] = match h as u32 {
-        0 => [c, x, 0.0],
-        1 => [x, c, 0.0],
-        2 => [0.0, c, x],
-        3 => [0.0, x, c],
-        4 => [x, 0.0, c],
-        _ => [c, 0.0, x],
-    };
-    [r + v - c, g + v - c, b + v - c]
-}
-
-/// Poiyomi's `hueShift` of a linear colour: rotated in OKLab, or in HSV as `space` nears 1, the hue kept (`select`
-/// 1) or replaced by the shift alone (0).
-fn hue_shift(c: [f32; 3], turn: &HueShift) -> [f32; 3] {
-    let l = (0.4122214708 * c[0] + 0.5363325363 * c[1] + 0.0514459929 * c[2]).max(0.0).cbrt();
-    let m = (0.2119034982 * c[0] + 0.6806995451 * c[1] + 0.1073969566 * c[2]).max(0.0).cbrt();
-    let s = (0.0883024619 * c[0] + 0.2817188376 * c[1] + 0.6299787005 * c[2]).max(0.0).cbrt();
-    let lightness = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
-    let (mut a, mut b) = (1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s, 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s);
-    if turn.select <= 0.5 {
-        (a, b) = ((a * a + b * b).sqrt(), 0.0);
-    }
-    let (sin, cos) = (turn.shift * std::f32::consts::TAU).sin_cos();
-    (a, b) = (a * cos - b * sin, a * sin + b * cos);
-    let l3 = (lightness + 0.3963377774 * a + 0.2158037573 * b).powi(3);
-    let m3 = (lightness - 0.1055613458 * a - 0.0638541728 * b).powi(3);
-    let s3 = (lightness - 0.0894841775 * a - 1.2914855480 * b).powi(3);
-    let oklab = [4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3, -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3, -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3];
-    let [h, sat, v] = hsv(c);
-    let turned = from_hsv([h * turn.select + turn.shift, sat, v]);
-    let space = turn.space.clamp(0.0, 1.0);
-    [0, 1, 2].map(|at| oklab[at] + (turned[at] - oklab[at]) * space)
 }
 
 /// `slot` (white where none) as it lies over the material's UV at `size` texels, read through its tiling and offset
@@ -775,11 +729,8 @@ fn sample(image: &Image, [u, v]: [f32; 2]) -> [f32; 4] {
     [0, 1, 2, 3].map(|at| (a[at] + (b[at] - a[at]) * fx) + ((c[at] + (d[at] - c[at]) * fx) - (a[at] + (b[at] - a[at]) * fx)) * fy)
 }
 
-/// `image` at `width` x `height`, bilinear over its area.
-fn resized(image: &Image, width: u32, height: u32) -> Image {
-    let rgba = (0..height)
-        .flat_map(|y| (0..width).map(move |x| [(x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32]))
-        .flat_map(|uv| sample(image, uv).map(|channel| (channel * 255.0).round() as u8))
-        .collect();
-    Image { width, height, rgba }
+/// `image` at `side` texels square, filtered over the area each texel covers.
+fn resized(image: &Image, side: u32) -> Image {
+    let source = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone()).expect("an image holds its pixels");
+    Image { width: side, height: side, rgba: image::imageops::resize(&source, side, side, image::imageops::FilterType::Triangle).into_raw() }
 }

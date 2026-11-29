@@ -1,7 +1,7 @@
 use ash::vk;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::vrm::expressions::{FALLBACK_LEVEL_HEIGHT, FALLBACK_LEVELS, FALLBACK_RANGE, FALLBACK_WIDTH};
@@ -1028,7 +1028,7 @@ impl Renderer {
     }
 
     pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let looks = model.menu.as_ref().and_then(|menu| menu.looks.as_ref()).or(model.looks.as_ref());
+        let looks = model.looks.as_ref().or_else(|| model.menu.as_ref().and_then(|menu| menu.looks.as_ref()));
         let decals = looks.map(|looks| &looks.decals[..]).unwrap_or_default();
         let (pages, places) = decal_pages(decals);
         if pages.len() > *DECAL_PAGES {
@@ -1099,8 +1099,9 @@ impl Renderer {
             drawing: Default::default(),
             particles: None,
         };
-        for image in &model.images {
-            appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, FORMAT)?);
+        let masks: HashSet<usize> = model.materials.iter().filter_map(|material| material.own?.matcap_mask).collect();
+        for (at, image) in model.images.iter().enumerate() {
+            appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, if masks.contains(&at) { vk::Format::R8G8B8A8_UNORM } else { FORMAT })?);
         }
         let hue_mask = if let Some(mask) = model.menu.as_ref().and_then(|menu| menu.hue_mask.as_ref()) {
             let index = appearance.textures.len();
@@ -1174,7 +1175,11 @@ impl Renderer {
             let mask = image(hue_mask);
             let untinted = image(untinted);
             let decal: Vec<_> = decal_textures.iter().map(|&texture| vk::DescriptorImageInfo::default().image_view(appearance.textures[texture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
-            let (index, matcap, masks, glow, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(material.matcap_mask_image.or(matcap_masks)), image(Some(material.emission_image.or(emission).unwrap_or(black))), image(Some(coat_maps)), image(Some(toon_layers)));
+            let (masks, glow) = match material.own {
+                Some(own) => (image(own.matcap_mask), image(own.emission)),
+                None => (image(matcap_masks), image(Some(emission.unwrap_or(black)))),
+            };
+            let (index, matcap, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(Some(coat_maps)), image(Some(toon_layers)));
             let fallbacks = image(Some(coat_fallbacks));
             let surfaces = [vk::DescriptorBufferInfo::default().buffer(appearance.surfaces.0).range(vk::WHOLE_SIZE)];
             let looks = [vk::DescriptorBufferInfo::default().buffer(appearance.looks.0).range(vk::WHOLE_SIZE)];
@@ -1607,7 +1612,7 @@ fn material_data(material: &crate::vrm::Material) -> MaterialData {
         outline_width: outline.map_or(0.0, |outline| outline.factor),
         outline_screen: outline.is_some_and(|outline| outline.width == OutlineWidth::Screen) as u8 as f32,
         outline_layered: outline.is_some_and(|outline| outline.layered) as u8 as f32,
-        look: material.look,
+        look: material.own.map_or(0, |own| own.look as u32 + 1),
     }
 }
 
@@ -2153,10 +2158,9 @@ mod tests {
         }
     }
 
-    /// A material naming its own look draws it, and its own emission map, with no atlas index; one naming none draws
-    /// lit as before.
-    #[test]
-    fn a_material_draws_its_own_look_and_emission_map_without_an_atlas() {
+    /// Two quads side by side, the left one's material drawing `look` as its own with `emission` and `matcap_mask`
+    /// among the model's images, the right one's none, both grey; the middle pixel of each.
+    fn own_look_drawn(look: crate::vrm::expressions::Look, emission: Option<crate::vrm::Image>, matcap_mask: Option<crate::vrm::Image>) -> ([u8; 4], [u8; 4]) {
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| [x, y, 0.0]).collect::<Vec<_>>());
@@ -2169,24 +2173,51 @@ mod tests {
         builder.set("materials", serde_json::json!([{"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}, {"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]));
         let mut model = Model::parse(&builder.glb()).unwrap();
         model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: vec![64, 64, 64, 255] });
-        model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: vec![255; 4] });
         for material in &mut model.materials[..2] {
             (material.base_image, material.shade_image) = (Some(0), Some(0));
         }
-        (model.materials[0].look, model.materials[0].emission_image) = (1, Some(1));
-        let mut look = looks_test::look();
-        look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue: 0.0, shifts_hue: false, theme: None });
+        let mut add = |image: Option<crate::vrm::Image>| image.map(|image| {
+            model.images.push(image);
+            model.images.len() - 1
+        });
+        let own = crate::vrm::OwnLook { look: 0, emission: add(emission), matcap_mask: add(matcap_mask) };
+        model.materials[0].own = Some(own);
         model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None });
         let skinned = model.skinned().unwrap();
-        assert_eq!(skinned.draws.iter().map(|draw| (draw.material, draw.features.emission)).collect::<Vec<_>>(), [(0, true), (1, false)]);
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT));
         appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 32).unwrap();
         let image = renderer.read().unwrap();
-        let (glowing, plain) = (pixel(&image, 64, 8, 16), pixel(&image, 64, 24, 16));
-        assert!(glowing[0] >= plain[0].saturating_add(100) && glowing[1] == plain[1] && glowing[2] == plain[2], "{glowing:?} glows red over {plain:?}");
+        (pixel(&image, 64, 8, 16), pixel(&image, 64, 24, 16))
+    }
+
+    /// A material naming its own look draws it with no atlas index, its emission through its own map or, with none,
+    /// whole; one naming none draws lit as before, and only the first compiles emission.
+    #[test]
+    fn a_material_draws_its_own_look_and_emission_map_without_an_atlas() {
+        let mut look = looks_test::look();
+        look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue: 0.0, shifts_hue: false, theme: None });
+        for map in [Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![255; 4] }), None] {
+            let (glowing, plain) = own_look_drawn(look.clone(), map.clone(), None);
+            assert!(glowing[0] >= plain[0].saturating_add(100) && glowing[1] == plain[1] && glowing[2] == plain[2], "{glowing:?} glows red over {plain:?} with map {map:?}");
+        }
+        let (dark, _) = own_look_drawn(look, Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] }), None);
+        let (_, plain) = own_look_drawn(looks_test::look(), None, None);
+        assert_eq!(dark, plain, "a black emission map holds the glow back");
+    }
+
+    /// A material's own matcap mask is read as the coverage its bytes hold, not decoded as colour.
+    #[test]
+    fn a_materials_own_matcap_mask_covers_by_its_bytes() {
+        let mut look = looks_test::look();
+        look.matcaps[0] = Some(crate::vrm::expressions::Matcap { texture: None, mode: crate::vrm::expressions::Mapping::Normal, border: 0.43, color: [1.0; 4], intensity: 1.0, base_mix: 0.0, replace: 1.0, multiply: 0.0, add: 0.0, screen: 0.0, mixed: 0.0, light_add: 0.0, emission: 0.0, light_mask: 0.0, hue: None, circle: None, theme: None });
+        let mask = |value: u8| Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![value, 255, 255, 255] });
+        let ((whole, plain), (half, _)) = (own_look_drawn(look.clone(), None, mask(255)), own_look_drawn(look, None, mask(128)));
+        let linear = |pixel: [u8; 4]| crate::vrm::srgb_to_linear(pixel[0] as f32 / 255.0);
+        let share = (linear(half) - linear(plain)) / (linear(whole) - linear(plain));
+        assert!((share - 128.0 / 255.0).abs() < 0.05, "a mask of 128 replaces {share} of the way to white, from {plain:?} to {whole:?}");
     }
 
     /// How long after its first capture `look_drawn` takes its second: a third of the twenty seconds a theme colour's
@@ -2763,7 +2794,7 @@ mod tests {
         let lit = || crate::vrm::expressions::Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None };
         let flat = || crate::vrm::expressions::Lighting::Flat { cap: Some(10.0), shadow: None };
         let decode = |byte: u8| { let value = byte as f32 / 255.0; if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) } };
-        let encode = |value: f32| { let value = value.clamp(0.0, 1.0); 255.0 * if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 } };
+        let encode = |value: f32| 255.0 * crate::vrm::linear_to_srgb(value.clamp(0.0, 1.0));
         // The flat look's light, the key light's colour and the mean of sky and ground in avatar.wgsl.
         let flat_light = [0.987 + 0.5 * (0.596 + 0.0064), 0.685 + 0.5 * (0.681 + 0.0048), 0.514 + 0.5 * (0.859 + 0.0106)];
         let facing: Normal = |_| Vec3::Z;

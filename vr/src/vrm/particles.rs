@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use glam::{FloatExt, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::Value;
 
@@ -12,8 +14,8 @@ const MAX_SLOT_INDICES: usize = 375000;
 const MAX_SAMPLES: usize = 64;
 const MAX_BURSTS: usize = 8;
 const MAX_SUB_EMITTERS: usize = 16;
-const MAX_VERTICES: usize = 4096;
-const MAX_INDICES: usize = 12288;
+pub const MAX_VERTICES: usize = 4096;
+pub const MAX_INDICES: usize = 12288;
 const QUAD_INDICES: usize = 6;
 /// The longest a particle lives, in seconds, the fastest it starts, in metres a second, and the brightest a linear
 /// colour channel is: past them the products the CPU and GPU form would leave f32's range.
@@ -57,6 +59,7 @@ pub const COLOUR_BY_SPEED: u32 = 32;
 pub const COLOUR_OVER_LIFE: u32 = 64;
 pub const SPIN: u32 = 128;
 pub const WORLD: u32 = 256;
+pub const UNTINTED: u32 = 512;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Curve {
@@ -216,6 +219,10 @@ pub struct Material {
     pub image: Option<usize>,
     /// Unity's `[scale x, scale y, offset x, offset y]`.
     pub uv: [f32; 4],
+    /// Drawn without the particle's own colour, as a shader that reads no vertex colour draws it.
+    pub untinted: bool,
+    /// A legacy particle shader's, which doubles its tint in linear light.
+    pub legacy_tint: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -279,6 +286,48 @@ pub struct Definition {
     pub meshes: Vec<Mesh>,
     /// The images the materials name, each once.
     pub images: Vec<Image>,
+    /// An exporter file's: how the core's evaluator switches and sets each system.
+    pub bindings: Bindings,
+}
+
+/// How an evaluated value reaches a system's field: times what import multiplied the field by.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bound {
+    pub effect: ParticleEffect,
+    pub by: f32,
+    /// The materials a tint or emission reaches, by their place among the system's; every one where empty.
+    pub materials: Vec<usize>,
+    last: Option<f32>,
+}
+
+impl Bound {
+    pub fn new(effect: ParticleEffect, by: f32, materials: Vec<usize>) -> Bound {
+        Bound { effect, by, materials, last: None }
+    }
+}
+
+/// A renderer's first slot that clips swap, and the materials it chooses among, its own first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Slot {
+    pub system: usize,
+    pub choices: Vec<u32>,
+    chosen: Option<usize>,
+}
+
+impl Slot {
+    pub fn new(system: usize, choices: Vec<u32>) -> Slot {
+        Slot { system, choices, chosen: None }
+    }
+}
+
+/// An exporter file's systems as the core's evaluator drives them, by Unity node.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Bindings {
+    /// Whether each system's node is active in the hierarchy and its renderer enabled, as the file holds them.
+    pub rest: Vec<(bool, bool)>,
+    /// The ParticleSystem and renderer material properties clips animate, by node and the name they bind.
+    pub properties: HashMap<u32, HashMap<String, Bound>>,
+    pub slots: HashMap<u32, Slot>,
 }
 
 fn finite(value: &Value) -> Option<f32> {
@@ -347,6 +396,11 @@ fn vector<const N: usize>(value: &Value) -> Option<[f32; N]> {
     Some(out)
 }
 
+/// A linear tint as a legacy particle shader draws it, if `legacy`.
+fn doubled(c: Vec4, legacy: bool) -> Vec4 {
+    if legacy { (c.truncate() * 2.0).min(Vec3::splat(MAX_LINEAR)).extend((c.w * 2.0).min(1.0)) } else { c }
+}
+
 fn colour(value: &Value, fallback: Vec4) -> Vec4 {
     vector::<4>(value).map(Vec4::from).or_else(|| vector::<3>(value).map(|c| Vec3::from(c).extend(1.0))).map_or(fallback, linear)
 }
@@ -405,7 +459,7 @@ pub fn parse(value: Option<&Value>, nodes: usize, images: usize, image: impl Fn(
         system.max = (system.max as f64 * share) as usize;
     }
     let images = named.iter().map(|&at| image(at)).collect::<Result<Vec<_>, _>>()?;
-    Ok(Definition { systems: parsed, meshes, images })
+    Ok(Definition { systems: parsed, meshes, images, bindings: Bindings::default() })
 }
 
 /// Whether system `from`, or a sub-emitter it names however far down, is system `to`.
@@ -525,13 +579,16 @@ fn system(s: &Value, nodes: usize, meshes: usize, systems: usize, images: usize,
                 }))
             }
         };
+        let legacy_tint = flag(&m["legacyTint"], false);
         materials.push(Material {
-            color: colour(&m["color"], Vec4::ONE),
+            color: doubled(colour(&m["color"], Vec4::ONE), legacy_tint),
             emission: colour(&m["emission"], Vec4::W).truncate(),
             blend,
             cutoff: number(&m["cutoff"], 0.5).clamp(0.0, 1.0),
             image,
             uv: vector::<4>(&m["uv"]).unwrap_or([1.0, 1.0, 0.0, 0.0]),
+            untinted: flag(&m["untinted"], false),
+            legacy_tint,
         });
     }
     draw &= !materials.is_empty();
@@ -695,6 +752,8 @@ struct Run {
     definition: System,
     when: Vec<(usize, f32)>,
     on: bool,
+    /// Whether its renderer is enabled: a disabled one's particles run unseen.
+    enabled: bool,
     chosen: usize,
     active: bool,
     playing: bool,
@@ -716,6 +775,52 @@ struct Run {
 }
 
 impl Run {
+    /// A tint or emission is set on every material a clip may choose among `only` (all where empty), as Unity's animator
+    /// sets whichever its renderer draws.
+    fn set(&mut self, effect: &ParticleEffect, value: f32, only: &[usize]) {
+        let d = &mut self.definition;
+        let channel = effect.channel;
+        let colour = if channel == 3 { value } else { linear_channel(value) };
+        match effect.field {
+            ParticleField::Material => self.chosen = (value.round().max(0.0) as usize).min(d.renderer.materials.len().saturating_sub(1)),
+            ParticleField::Tint => {
+                let doubled = (colour * 2.0).min(if channel == 3 { 1.0 } else { MAX_LINEAR });
+                for (_, m) in d.renderer.materials.iter_mut().enumerate().filter(|(at, _)| only.is_empty() || only.contains(at)) {
+                    m.color[channel] = if m.legacy_tint { doubled } else { colour };
+                }
+            }
+            ParticleField::Emission => {
+                for (_, m) in d.renderer.materials.iter_mut().enumerate().filter(|(at, _)| only.is_empty() || only.contains(at)) {
+                    m.emission[channel] = colour;
+                }
+            }
+            ParticleField::Color => {
+                for (end, samples) in [(End::Min, &mut d.color.min), (End::Max, &mut d.color.max)] {
+                    if effect.end == end || effect.end == End::Both {
+                        samples.iter_mut().for_each(|sample| sample[channel] = colour);
+                    }
+                }
+            }
+            field => {
+                let curves = match field {
+                    ParticleField::Rate => std::slice::from_mut(&mut d.rate),
+                    ParticleField::Distance => std::slice::from_mut(&mut d.distance),
+                    ParticleField::Speed => std::slice::from_mut(&mut d.speed),
+                    ParticleField::Size => &mut d.size[..],
+                    ParticleField::Lifetime => std::slice::from_mut(&mut d.lifetime),
+                    _ => std::slice::from_mut(&mut d.gravity),
+                };
+                for c in curves {
+                    match effect.end {
+                        End::Min => c.scale[0] = value,
+                        End::Max => c.scale[1] = value,
+                        End::Both => c.scale = [value, value],
+                    }
+                }
+            }
+        }
+    }
+
     fn stop(&mut self) {
         self.playing = false;
         self.following.clear();
@@ -756,6 +861,7 @@ pub struct Particles {
     systems: Vec<Run>,
     effects: Vec<(usize, ParticleEffect)>,
     last: Vec<f32>,
+    bindings: Bindings,
     random: fastrand::Rng,
     /// The map from this world into the avatar's model space at the last step.
     to_model: Mat4,
@@ -770,6 +876,7 @@ impl Particles {
             definition: d.clone(),
             when: Vec::new(),
             on: true,
+            enabled: true,
             chosen: 0,
             active: false,
             playing: false,
@@ -786,6 +893,9 @@ impl Particles {
             written: Vec::new(),
             until: 0.0,
         }).collect();
+        for (run, &(on, enabled)) in systems.iter_mut().zip(&definition.bindings.rest) {
+            (run.on, run.enabled) = (on, enabled);
+        }
         let mut effects = Vec::new();
         if let Some(menu) = menu {
             let count = systems.len();
@@ -794,7 +904,7 @@ impl Particles {
             }
             effects = menu.particle_effects().filter(|(_, effect)| effect.system < count).collect();
         }
-        Particles { systems, effects, last: Vec::new(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None }
+        Particles { systems, effects, last: Vec::new(), bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None }
     }
 
     pub fn len(&self) -> usize {
@@ -818,8 +928,7 @@ impl Particles {
         }
     }
 
-    /// Takes the menu's `values`: which systems its switches run, and each particle effect's value where it changed. A
-    /// tint or emission is set on every material a clip may choose, as Unity's animator sets whichever its renderer draws.
+    /// Takes the menu's `values`: which systems its switches run, and each particle effect's value where it changed.
     pub fn apply(&mut self, values: &[f32]) {
         self.last.resize(values.len(), f32::NAN);
         for (target, effect) in &self.effects {
@@ -827,43 +936,35 @@ impl Particles {
             if self.last[*target] == value {
                 continue;
             }
-            let run = &mut self.systems[effect.system];
-            let d = &mut run.definition;
-            let channel = effect.channel;
-            let colour = if channel == 3 { value } else { linear_channel(value) };
-            match effect.field {
-                ParticleField::Material => run.chosen = (value.round().max(0.0) as usize).min(d.renderer.materials.len().saturating_sub(1)),
-                ParticleField::Tint => d.renderer.materials.iter_mut().for_each(|m| m.color[channel] = colour),
-                ParticleField::Emission => d.renderer.materials.iter_mut().for_each(|m| m.emission[channel] = colour),
-                ParticleField::Color => {
-                    for (end, samples) in [(End::Min, &mut d.color.min), (End::Max, &mut d.color.max)] {
-                        if effect.end == end || effect.end == End::Both {
-                            samples.iter_mut().for_each(|sample| sample[channel] = colour);
-                        }
-                    }
-                }
-                field => {
-                    let curves = match field {
-                        ParticleField::Rate => std::slice::from_mut(&mut d.rate),
-                        ParticleField::Distance => std::slice::from_mut(&mut d.distance),
-                        ParticleField::Speed => std::slice::from_mut(&mut d.speed),
-                        ParticleField::Size => &mut d.size[..],
-                        ParticleField::Lifetime => std::slice::from_mut(&mut d.lifetime),
-                        _ => std::slice::from_mut(&mut d.gravity),
-                    };
-                    for c in curves {
-                        match effect.end {
-                            End::Min => c.scale[0] = value,
-                            End::Max => c.scale[1] = value,
-                            End::Both => c.scale = [value, value],
-                        }
-                    }
-                }
-            }
+            self.systems[effect.system].set(effect, value, &[]);
         }
         self.last.copy_from_slice(values);
         for run in &mut self.systems {
             run.on = !super::expressions::off(&run.when, values);
+        }
+    }
+
+    /// Takes an exporter file's frame as the core's evaluator leaves it: the ParticleSystem `properties`, renderer
+    /// `materials` properties and `slots` its clips set, by node; which systems' nodes are `active` in the hierarchy,
+    /// and which renderers `enabled`. A value reaches a system only where it changed.
+    pub fn apply_evaluated(&mut self, properties: &[(u32, String, f32)], materials: &[(u32, String, f32)], slots: &[(u32, u32, u32)], active: impl Fn(u32) -> bool, enabled: impl Fn(u32) -> bool) {
+        for (node, property, value) in properties.iter().chain(materials) {
+            let Some(bound) = self.bindings.properties.get_mut(node).and_then(|bound| bound.get_mut(property.as_str())) else { continue };
+            let value = value * bound.by;
+            if bound.last.replace(value) != Some(value) {
+                self.systems[bound.effect.system].set(&bound.effect, value, &bound.materials);
+            }
+        }
+        for (node, _, material) in slots.iter().filter(|(_, slot, _)| *slot == 0) {
+            let Some(slot) = self.bindings.slots.get_mut(node) else { continue };
+            let Some(chosen) = slot.choices.iter().position(|choice| choice == material) else { continue };
+            if slot.chosen.replace(chosen) != Some(chosen) {
+                self.systems[slot.system].chosen = chosen;
+            }
+        }
+        for run in &mut self.systems {
+            let node = run.definition.node as u32;
+            (run.on, run.enabled) = (active(node), enabled(node));
         }
     }
 
@@ -1104,7 +1205,7 @@ impl Particles {
     /// Whether system `at` has a particle to draw.
     pub fn shown(&self, at: usize) -> bool {
         let run = &self.systems[at];
-        run.active && run.definition.renderer.draw && run.now < run.until
+        run.active && run.enabled && run.definition.renderer.draw && run.now < run.until
     }
 
     pub fn emitter(&self, at: usize) -> Mat4 {
@@ -1590,5 +1691,88 @@ mod tests {
         assert!((at(ROW_PATH, SAMPLES - 1)[0] - 2.0).abs() < 1e-4 && (at(ROW_PATH + 1, SAMPLES - 1)[0] - 4.0).abs() < 1e-4, "a constant velocity's path over a whole life");
         assert_eq!((at(ROW_COLOUR, 0)[3], at(ROW_COLOUR, SAMPLES - 1)[3]), (1.0, 0.0));
         assert_eq!(definition.systems[0].flags(), VELOCITY | COLOUR_OVER_LIFE);
+    }
+
+    #[test]
+    fn an_exporter_files_systems_draw_from_their_records_as_the_evaluator_sets_them() {
+        let model = crate::vrm::Model::parse(&crate::vrm::tests::exporter_fixture()).unwrap();
+        let definition = &model.particles;
+        assert_eq!(definition.systems.len(), 1, "the fixture's one system");
+        let renderer = &definition.systems[0].renderer;
+        assert!(renderer.draw && matches!(renderer.mode, Mode::Mesh(_)) && !renderer.materials.is_empty(), "it draws its mesh with its material");
+        let node = definition.systems[0].node as u32;
+        let (rate, tint) = ("EmissionModule.rateOverTime.scalar", "_TintColor.a");
+        let bound = &definition.bindings.properties[&node];
+        assert!(bound.contains_key(rate), "its clip's curve reaches it");
+        assert!(!bound.contains_key(tint), "a material property its shader does not declare is not animated");
+        let by = bound[rate].by;
+        let declared = crate::vrm::tests::exporter_edited(|avatar| {
+            avatar["materials"][1]["declared"]["_TintColor"] = json!({"color": [1.0, 1.0, 1.0, 0.5]});
+            avatar["clips"][0]["slotCurves"].as_array_mut().unwrap().push(json!({"renderer": node, "slot": 0, "keys": [{"time": 0.0, "material": 2}]}));
+        });
+        let model = crate::vrm::Model::parse(&declared).unwrap();
+        let definition = &model.particles;
+        assert!(definition.systems[0].renderer.materials[0].legacy_tint, "a material tinting by _TintColor alone is a legacy one");
+        assert_eq!(definition.bindings.properties[&node][tint].materials, vec![0], "a declared tint is animated on the material declaring it");
+        assert_eq!(definition.systems[0].renderer.materials[0].color.w, 1.0, "a legacy shader doubles its tint");
+        let mut particles = Particles::new(definition, None);
+        particles.births = std::time::Duration::MAX;
+        let worlds = model.worlds(&model.rest());
+        particles.apply_evaluated(&[(node, rate.to_owned(), 40.0)], &[(node, tint.to_owned(), 0.25)], &[], |_| true, |_| true);
+        assert_eq!(particles.system(0).rate.scale, [40.0 * by; 2]);
+        assert_eq!(particles.material(0).color.w, 0.5, "and doubles each value a clip gives it");
+        let swapped = &particles.systems[0].definition.renderer.materials;
+        assert!(swapped.len() > 1 && swapped[1..].iter().all(|m| m.color.w == 1.0), "a material a clip swaps in that declares no tint keeps its own");
+        for _ in 0..30 {
+            particles.step(&worlds, Mat4::IDENTITY, 1.0 / 30.0);
+        }
+        assert!(particles.alive(0) > 0 && particles.shown(0), "an active system emits and shows");
+        particles.apply_evaluated(&[], &[], &[], |_| true, |_| false);
+        particles.step(&worlds, Mat4::IDENTITY, 1.0 / 30.0);
+        assert!(particles.alive(0) > 0 && !particles.shown(0), "a disabled renderer's particles run unseen");
+        particles.apply_evaluated(&[], &[], &[], |_| false, |_| true);
+        particles.step(&worlds, Mat4::IDENTITY, 1.0 / 30.0);
+        assert_eq!(particles.alive(0), 0, "an inactive node stops its system and clears its particles");
+    }
+
+    #[test]
+    fn an_exporter_records_values_reach_the_overlay_mirrored_and_scaled_as_unity_holds_them() {
+        let bytes = crate::vrm::tests::exporter_gltf_edited(|json| {
+            let avatar = &mut json["extensions"][crate::vrm::EXPORTER];
+            let node = avatar["particleSystems"][0]["node"].as_u64().unwrap() as usize;
+            let system = &mut avatar["particleSystems"][0];
+            system["system"]["simulationSpeed"] = json!({"float": 2.0});
+            system["system"]["scalingMode"] = json!({"int": 1});
+            system["system"]["InitialModule"]["struct"]["startRotation"] = json!({"struct": {"minMaxState": {"int": 0}, "scalar": {"float": 0.5}}});
+            system["system"]["InitialModule"]["struct"]["startSize"] = json!({"struct": {"minMaxState": {"int": 3}, "scalar": {"float": 0.2}, "minScalar": {"float": 0.1}}});
+            system["system"]["ShapeModule"]["struct"]["m_Position"] = json!({"vector3": [0.1, 0.0, 0.0]});
+            system["renderer"]["m_Pivot"] = json!({"vector3": [0.3, 0.0, 0.0]});
+            for renderer in avatar["renderers"].as_array_mut().unwrap().iter_mut().filter(|renderer| renderer["node"] == node) {
+                renderer["enabled"] = false.into();
+            }
+            json["nodes"][node]["scale"] = json!([2.0, 2.0, 2.0]);
+        });
+        let model = crate::vrm::Model::parse(&bytes).unwrap();
+        let definition = &model.particles;
+        let s = &definition.systems[0];
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-5;
+        assert!(close(s.rotation[0].scale[0], -0.5), "a start rotation turns the other way in mirrored axes: {:?}", s.rotation);
+        assert!(close(s.size[0].scale[0], 0.2) && close(s.size[0].scale[1], 0.4), "two constants' ends at the node's scale: {:?}", s.size);
+        assert!(close(s.shape.matrix.w_axis.x, -0.2), "a shape's place mirrored and scaled: {}", s.shape.matrix);
+        assert!(close(s.renderer.pivot.x, -0.3), "a pivot mirrored: {}", s.renderer.pivot);
+        assert!(s.renderer.materials[0].untinted, "a toon material draws without the particle's colour");
+        let node = s.node as u32;
+        assert_eq!(definition.bindings.properties[&node]["EmissionModule.rateOverTime.scalar"].by, 2.0, "a rate runs at the simulation speed");
+        let mut particles = Particles::new(definition, None);
+        particles.births = std::time::Duration::MAX;
+        particles.apply_evaluated(&[(node, "EmissionModule.rateOverTime.scalar".to_owned(), 40.0)], &[], &[], |_| true, |_| false);
+        assert_eq!(particles.system(0).rate.scale, [80.0; 2]);
+        let mut rest = Particles::new(definition, None);
+        rest.births = std::time::Duration::MAX;
+        let worlds = model.worlds(&model.rest());
+        for _ in 0..30 {
+            rest.step(&worlds, Mat4::IDENTITY, 1.0 / 30.0);
+        }
+        assert!(rest.alive(0) > 0 && !rest.shown(0), "a renderer the file disables runs its particles unseen until something enables it");
     }
 }

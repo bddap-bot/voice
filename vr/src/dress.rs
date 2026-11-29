@@ -522,10 +522,17 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut moved = moves.into_iter().peekable();
     let mut written = String::new();
     let mut track = track.into_iter();
+    let mut drew = vec![false; puppet.particles.len()];
     loop {
         let (frame, pose) = match core.as_mut() {
             Some(core) => match core.step(&puppet.model, &mut puppet.drawn.hidden)? {
-                Some(posed) => posed,
+                Some((frame, pose)) => {
+                    if !puppet.particles.is_empty() {
+                        core.drive(&mut puppet.particles);
+                        puppet.particles.step(&puppet.model.worlds(&pose), to_root, RECORDED_DELTA);
+                    }
+                    (frame, pose)
+                }
                 None => break,
             },
             None => {
@@ -546,6 +553,9 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
                 (frame, pose)
             }
         };
+        for (at, drew) in drew.iter_mut().enumerate() {
+            *drew |= puppet.particles.shown(at);
+        }
         let worlds = puppet.model.worlds(&pose);
         if (window.0..window.1).contains(&frame) {
             for (id, (node, offset)) in &tips {
@@ -569,6 +579,8 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             image.save(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         }
     }
+    let drawn: Vec<&str> = drew.iter().enumerate().filter(|&(_, &drew)| drew).map(|(at, _)| puppet.model.name(puppet.particles.system(at).node).unwrap_or_default()).collect();
+    meta["particles"] = serde_json::json!({"systems": drew.len(), "drawn": drawn});
     let path = out.join("tips.tsv");
     std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))
 }
@@ -632,6 +644,18 @@ impl Core {
         }
         *hidden = self.avatar.model.renderers.iter().enumerate().filter(|&(at, _)| !evaluator.shown(at)).map(|(_, renderer)| renderer.node.0 as usize).collect();
         Ok(Some((frame as i64, pose)))
+    }
+}
+
+impl Core {
+    /// Switches and sets `particles` as the evaluator's last frame leaves the file's particle systems.
+    fn drive(&self, particles: &mut crate::vrm::particles::Particles) {
+        let evaluator = self.replay.evaluator();
+        let output = evaluator.output();
+        let parents = evaluator.parents();
+        let enabled: HashMap<u32, bool> = evaluator.renderer_nodes().iter().copied().zip(output.renderers.iter().copied()).collect();
+        let active = |node: u32| std::iter::successors(Some(node as usize), |&n| parents[n]).all(|n| output.active[n]);
+        particles.apply_evaluated(&output.particles, &output.materials, &output.slots, active, |node| enabled.get(&node).copied().unwrap_or(false));
     }
 }
 

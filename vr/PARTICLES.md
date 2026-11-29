@@ -47,7 +47,10 @@ rotation and spin), `maxSize`, the share of the view's height a quad may span at
 particle's distance, and `materials`, the default first. A material has `color` and
 `emission` (sRGB, multiplied and added), `blend` (`opaque`, `cutout` at `cutoff`,
 `alpha`, `add`, `premultiplied` or `multiply`), `uv` (`[scale x, scale y, offset x,
-offset y]`) and `image`, a glTF image no texture names, packed as lossless WebP. A
+offset y]`), `image`, a glTF image no texture names, packed as lossless WebP, and
+`untinted` (true draws it without the particle's own colour, as a mesh shader that
+reads no vertex colour does) and `legacyTint` (true doubles `color`, and each tint a
+clip sets, in linear light, alpha capped at 1, as Unity's legacy particle shaders do). A
 mesh is `{"positions", "uvs", "indices"}`, flat arrays in glTF axes.
 
 Files come from other players, so every field is checked for its type and range and a
@@ -76,6 +79,32 @@ set a `channel` of every material's colour or emission (`emission` has no alpha)
 A value for a colour's red, green or blue is sRGB and made linear; one for alpha is
 linear. A `size` effect sets each of its axes. An effect naming a system the
 file lacks does nothing.
+
+## Exporter files
+
+An Avatar Workshop exporter file carries no `UNITY_particles`: each record in its
+`particleSystems` holds the ParticleSystem's serialized Unity properties, and the
+overlay reads them into the form above as it loads the file. Modules switched off
+in the record are left out. Vectors and rotations are mirrored into glTF axes, the
+size, speed and shape take the node's scale as Unity's scaling mode reads it, and
+times, rates and speeds take its simulation speed. A system's materials are its
+renderer's first slot and every material a clip swaps into it, each read from its
+material record: the first of `_Color`, `_TintColor` (a legacy shader's, so
+`legacyTint`) and `_BaseColor` it declares, `_MainTex`, `_EmissionColor` where emission
+is on, the blend from `_SrcBlend` and `_DstBlend`, and `untinted` under the Poiyomi,
+lilToon, MToon and Standard families.
+A mesh-mode renderer draws its glTF mesh's primitives together.
+
+No menu switches an exporter file's systems. During `voice-vr reference` the core's
+evaluator does, each frame: a system runs while its node is active in the hierarchy
+and shows while its renderer is enabled, and the start size, speed, lifetime, rate,
+distance, gravity and colour scalars, the tint and emission colour and the first
+slot its clips set reach it as the menu's effects would, scaled as the file was. A
+scalar sets both ends of a value unless the value is two constants, whose `scalar`
+and `minScalar` set its upper and lower ends; a start colour's `maxColor` and
+`minColor` set its ends when it is two colours, and `maxColor` all of it when it is
+one. A tint or emission reaches a material only through the property its record
+declares, emission only where it is on.
 
 ## Running and drawing
 

@@ -7,6 +7,7 @@ pub mod arms;
 pub mod constraint;
 pub mod contact;
 pub mod expressions;
+pub mod particle_records;
 pub mod particles;
 pub mod spring;
 
@@ -773,6 +774,22 @@ fn material_one(document: &Document, material: &Value) -> Material {
     }
 }
 
+/// glTF mesh `mesh` as a mesh-mode particle renderer draws it: its primitives' triangles together.
+fn particle_mesh(meshes: &[Mesh], mesh: usize) -> Option<Value> {
+    let (mut positions, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+    for primitive in &meshes.get(mesh)?.primitives {
+        let base = (positions.len() / 3) as u32;
+        positions.extend(primitive.positions.iter().flat_map(|p| p.to_array()));
+        uvs.extend(primitive.uvs.iter().flat_map(|uv| uv.to_array()));
+        indices.extend(primitive.indices.iter().map(|&i| base + i));
+    }
+    // A mesh past the particle limits leaves its own system undrawn rather than refusing the avatar's every system.
+    if positions.len() / 3 > particles::MAX_VERTICES || indices.len() > particles::MAX_INDICES {
+        return None;
+    }
+    Some(serde_json::json!({"positions": positions, "uvs": uvs, "indices": indices}))
+}
+
 /// An exporter file's material: its base colour, alpha, cull, depth and queue from its record, the glTF fallback's
 /// colour where the record's shader declares none.
 fn material_record(document: &Document, material: &Value, record: &avatar_core::model::Material) -> Material {
@@ -1082,8 +1099,17 @@ impl Model {
         };
         let rig = Rig::parse(version, extensions, &nodes, &children);
         let constraints = constraint::parse(extensions.get(constraint::EXTENSION), nodes.len())?;
-        let particles = particles::parse(extensions.get(particles::EXTENSION), nodes.len(), list("images").len(), |image| document.image(image)).unwrap_or_else(|error| {
-            tracing::warn!("{}: {error}; the avatar draws no particles", particles::EXTENSION);
+        let particles = match &exporter {
+            Some(avatar) => {
+                let locals: Vec<Mat4> = nodes.iter().map(|node| Mat4::from_scale_rotation_translation(node.scale, node.rotation, node.translation)).collect();
+                let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent).collect();
+                let (extension, bindings) = particle_records::read(avatar, &locals, &parents, &|mesh| particle_mesh(&meshes, mesh), &|texture| document.texture_image(&Value::from(texture)));
+                particles::parse(Some(&extension), nodes.len(), list("images").len(), |image| document.image(image)).map(|definition| particles::Definition { bindings, ..definition })
+            }
+            None => particles::parse(extensions.get(particles::EXTENSION), nodes.len(), list("images").len(), |image| document.image(image)),
+        }
+        .unwrap_or_else(|error| {
+            tracing::warn!("particle systems: {error}; the avatar draws none");
             particles::Definition::default()
         });
         let program = match &extensions[PROGRAM] {
@@ -2634,10 +2660,14 @@ pub mod tests {
         std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
     }
 
-    fn exporter_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    pub fn exporter_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        exporter_gltf_edited(|json| edit(&mut json["extensions"][EXPORTER]))
+    }
+
+    pub fn exporter_gltf_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
         let (json, binary) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
         let mut json = Value::Object(json);
-        edit(&mut json["extensions"][EXPORTER]);
+        edit(&mut json);
         Builder { json, binary }.glb()
     }
 

@@ -1664,7 +1664,7 @@ impl Appearance {
                 velocity_scale: renderer.velocity_scale,
                 noise_frequency: system.noise_frequency(),
                 damping: system.damping(),
-                flags: system.flags(),
+                flags: system.flags() | if material.untinted { crate::vrm::particles::UNTINTED } else { 0 },
                 mode: match renderer.mode { Mode::Billboard => 0, Mode::Stretched => 1, Mode::Horizontal => 2, Mode::Vertical => 3, Mode::Mesh(_) => 4 },
                 align: renderer.align as u32,
                 blend: material.blend as u32,

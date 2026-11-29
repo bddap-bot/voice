@@ -43,6 +43,7 @@ const COLOUR_BY_SPEED = 32u;
 const COLOUR_OVER_LIFE = 64u;
 const SPIN = 128u;
 const WORLD = 256u;
+const UNTINTED = 512u;
 
 const SAMPLES = 16u;
 const ROWS = 16u;
@@ -227,7 +228,8 @@ fn fragment(input: Varying) -> @location(0) vec4<f32> {
     let system = systems[draw.system];
     let unity = vec2<f32>(input.uv.x, 1.0 - input.uv.y) * system.uv.xy + system.uv.zw;
     let texel = textureSample(image, image_sampler, vec2<f32>(unity.x, 1.0 - unity.y));
-    let c = input.color * system.tint * texel + vec4<f32>(system.emission, 0.0);
+    let particle = select(input.color, vec4<f32>(1.0), has(system.flags, UNTINTED));
+    let c = particle * system.tint * texel + vec4<f32>(system.emission, 0.0);
     switch system.blend {
         case 0u: { return vec4<f32>(c.rgb, 1.0); }
         case 1u: {

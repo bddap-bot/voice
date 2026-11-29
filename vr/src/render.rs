@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use crate::vrm::expressions::{FALLBACK_LEVEL_HEIGHT, FALLBACK_LEVELS, FALLBACK_RANGE, FALLBACK_WIDTH};
 use crate::vrm::particles::{Blend, Instance, Mode, Particles};
-use crate::vrm::{Alpha, Features, Model, OutlineWidth, Skinned, Vertex};
+use crate::vrm::{Alpha, Cull, Features, Model, OutlineWidth, Skinned, Vertex};
 use crate::vulkan::{vk_error, Gpu};
 
 pub const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
@@ -469,13 +469,6 @@ enum Pass {
     Shade,
     /// Shades what passes the alpha test: an outline hull, or an alpha-tested surface that writes no depth.
     Cutout,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Cull {
-    None,
-    Back,
-    Front,
 }
 
 /// Texels across one eye's image of a window `width` metres wide seen from `distance` on a display of `density` pixels per radian: the compositor samples a window without mipmaps, so a denser image aliases.
@@ -1055,7 +1048,7 @@ impl Renderer {
             };
             PipelineKey {
             blend: material.alpha == Alpha::Blend,
-            cull: if outline { Cull::Front } else if material.double_sided { Cull::None } else { Cull::Back },
+            cull: if outline { Cull::Front } else { material.cull },
             depth_write: material.depth_write,
             shading,
             pass: match (outline, depth) {

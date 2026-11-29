@@ -35,6 +35,13 @@ pub enum Alpha {
     Blend,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cull {
+    None,
+    Back,
+    Front,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OutlineWidth {
     World,
@@ -61,7 +68,7 @@ pub struct Material {
     pub shade_image: Option<usize>,
     pub alpha: Alpha,
     pub depth_write: bool,
-    pub double_sided: bool,
+    pub cull: Cull,
     pub shading_shift: f32,
     pub shading_toony: f32,
     pub equalization: f32,
@@ -78,6 +85,10 @@ struct Node {
     skin: Option<usize>,
     name: Option<String>,
     hidden: bool,
+    /// A renderer the file holds disabled: its own mesh is not drawn, its children are.
+    undrawn: bool,
+    /// The renderer's material per primitive, where an exporter file names them, in place of the mesh's own.
+    slots: Vec<usize>,
 }
 
 struct Skin {
@@ -370,10 +381,14 @@ struct Document<'a> {
     json: Value,
     binary: &'a [u8],
     object: bool,
+    /// An exporter file's images are whatever its textures were: PNG or JPEG.
+    exporter: bool,
     unstored: std::cell::Cell<usize>,
 }
 
 pub const PROGRAM: &str = "VOICE_program";
+/// The extension an Avatar Workshop exporter file carries its model in.
+pub const EXPORTER: &str = "AW_avatar";
 pub const SPREAD: &str = "VOICE_spread";
 pub const OBJECT_TEXTURE: u32 = 2048;
 pub const OBJECT_IMAGES: usize = 8;
@@ -619,11 +634,11 @@ impl Document<'_> {
 
     fn image(&self, image: usize) -> Result<Image, String> {
         let entry = &self.json["images"][image];
-        if self.object {
+        if self.object || self.exporter {
             let (bytes, _) = self.view(index(&entry["bufferView"]).ok_or("image without bufferView")?)?;
             let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|error| format!("image {image}: {error}"));
             let (width, height) = reader()?.into_dimensions().map_err(|error| format!("image {image}: {error}"))?;
-            if width.max(height) > OBJECT_TEXTURE {
+            if self.object && width.max(height) > OBJECT_TEXTURE {
                 return Err(format!("image {image} is {width}x{height}, over {OBJECT_TEXTURE} on a side"));
             }
             let rgba = reader()?.decode().map_err(|error| format!("image {image}: {error}"))?.into_rgba8();
@@ -682,7 +697,7 @@ fn material_zero(document: &Document, material: &Value, properties: &Value) -> M
         shade_image: texture("_ShadeTexture"),
         alpha,
         depth_write: alpha != Alpha::Blend || float("_ZWrite", 0.0) == 1.0,
-        double_sided: float("_CullMode", 2.0) as i32 == 0,
+        cull: if float("_CullMode", 2.0) as i32 == 0 { Cull::None } else { Cull::Back },
         shading_shift: -shade_shift - (1.0 - shading_toony),
         shading_toony,
         equalization: 1.0 - float("_IndirectLightIntensity", 0.1),
@@ -734,7 +749,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
         shade_image: if lit { base_image } else { document.texture_image(&toon["shadeMultiplyTexture"]["index"]) },
         alpha,
         depth_write,
-        double_sided: material["doubleSided"].as_bool() == Some(true),
+        cull: if material["doubleSided"].as_bool() == Some(true) { Cull::None } else { Cull::Back },
         shading_shift: number(&toon["shadingShiftFactor"], shift),
         shading_toony: number(&toon["shadingToonyFactor"], toony),
         equalization: number(&toon["giEqualizationFactor"], equalization),
@@ -750,6 +765,40 @@ fn material_one(document: &Document, material: &Value) -> Material {
     }
 }
 
+/// An exporter file's material: its base colour, alpha, cull, depth and queue from its record, the glTF fallback's
+/// colour where the record's shader declares none.
+fn material_record(document: &Document, material: &Value, record: &avatar_core::model::Material) -> Material {
+    use avatar_core::model::{BlendFactor, MaterialProperty};
+    let fallback = material_one(document, material);
+    // Unity hands a shader its colour properties converted from sRGB in a linear-space project, as VRChat's are.
+    let base = match record.declared.get("_Color") {
+        Some(MaterialProperty::Color(color)) => [srgb_to_linear(color[0]), srgb_to_linear(color[1]), srgb_to_linear(color[2]), color[3]],
+        _ => fallback.base,
+    };
+    let base_image = match record.declared.get("_MainTex") {
+        Some(MaterialProperty::Texture(texture)) => texture.texture.and_then(|texture| document.texture_image(&Value::from(texture.0))),
+        _ => fallback.base_image,
+    };
+    let blends = record.blend.as_ref().is_some_and(|blend| (blend.src_color, blend.dst_color) != (BlendFactor::One, BlendFactor::Zero));
+    let cutoff = match record.declared.get("_Cutoff") {
+        Some(MaterialProperty::Float(cutoff)) => *cutoff,
+        _ => 0.5,
+    };
+    let alpha = if blends {
+        Alpha::Blend
+    } else if (2450..2500).contains(&record.render_queue) || record.keywords.iter().any(|keyword| keyword == "_ALPHATEST_ON") {
+        Alpha::Cutout(cutoff)
+    } else {
+        Alpha::Opaque
+    };
+    let cull = match record.cull {
+        avatar_core::model::Cull::Off => Cull::None,
+        avatar_core::model::Cull::Back => Cull::Back,
+        avatar_core::model::Cull::Front => Cull::Front,
+    };
+    Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback }
+}
+
 impl Model {
     pub fn parse(bytes: &[u8]) -> Result<Model, String> {
         Model::read(bytes, false)
@@ -762,10 +811,21 @@ impl Model {
 
     fn read(bytes: &[u8], object: bool) -> Result<Model, String> {
         let (json, binary) = chunks(bytes)?;
-        let document = Document { json, binary, object, unstored: Default::default() };
+        let exporter = match json["extensions"].get(EXPORTER) {
+            Some(_) if !object => Some(avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?.model),
+            _ => None,
+        };
+        let document = Document { json, binary, object, exporter: exporter.is_some(), unstored: Default::default() };
         let json = &document.json;
         let extensions = &json["extensions"];
-        let (version, humanoid): (Version, HashMap<String, usize>) = if let Some(vrm) = extensions.get("VRMC_vrm") {
+        let (version, humanoid): (Version, HashMap<String, usize>) = if let Some(avatar) = &exporter {
+            let name = |bone: &avatar_core::model::HumanBodyBone| {
+                let unity = serde_json::to_value(bone).ok()?.as_str()?.to_owned();
+                let mut letters = unity.chars();
+                Some(bone_one(&letters.next()?.to_lowercase().chain(letters).collect::<String>()))
+            };
+            (Version::One, avatar.humanoid.bones.iter().filter_map(|(bone, human)| Some((name(bone)?, human.node.0 as usize))).collect())
+        } else if let Some(vrm) = extensions.get("VRMC_vrm") {
             let bones = vrm["humanoid"]["humanBones"].as_object().ok_or("VRMC_vrm without humanBones")?;
             (Version::One, bones.iter().filter_map(|(name, bone)| Some((name.clone(), index(&bone["node"])?))).collect())
         } else if let Some(vrm) = extensions.get("VRM") {
@@ -786,9 +846,19 @@ impl Model {
                     Some(matrix) => Mat4::from_cols_array(&floats(matrix, Mat4::IDENTITY.to_cols_array())).to_scale_rotation_translation(),
                     None => (Vec3::from(floats(&node["scale"], [1.0; 3])), Quat::from_array(floats(&node["rotation"], [0.0, 0.0, 0.0, 1.0])), Vec3::from(floats(&node["translation"], [0.0; 3]))),
                 };
-                Node { parent: None, translation, rotation, scale, mesh: index(&node["mesh"]), skin: index(&node["skin"]), name: node["name"].as_str().map(str::to_owned), hidden: node["extensions"]["KHR_node_visibility"]["visible"] == false }
+                Node { parent: None, translation, rotation, scale, mesh: index(&node["mesh"]), skin: index(&node["skin"]), name: node["name"].as_str().map(str::to_owned), hidden: node["extensions"]["KHR_node_visibility"]["visible"] == false, undrawn: false, slots: Vec::new() }
             })
             .collect();
+        if let Some(avatar) = &exporter {
+            for (node, record) in nodes.iter_mut().zip(&avatar.nodes) {
+                node.hidden |= !record.active;
+            }
+            for renderer in &avatar.renderers {
+                let node = nodes.get_mut(renderer.node.0 as usize).ok_or("a renderer's node is out of range")?;
+                node.undrawn = !renderer.enabled;
+                node.slots = renderer.materials.iter().map(|material| material.0 as usize).collect();
+            }
+        }
         let mut children = vec![Vec::new(); nodes.len()];
         for (parent, node) in list("nodes").iter().enumerate() {
             for child in node["children"].as_array().unwrap_or(&empty).iter().filter_map(index) {
@@ -878,17 +948,16 @@ impl Model {
         let mut materials: Vec<Material> = list("materials")
             .iter()
             .enumerate()
-            .map(|(at, material)| match version {
-                Version::Zero => material_zero(&document, material, &properties[at]),
-                Version::One => material_one(&document, material),
+            .map(|(at, material)| match (&exporter, version) {
+                (Some(avatar), _) => avatar.materials.get(at).map_or_else(|| material_one(&document, material), |record| material_record(&document, material, record)),
+                (None, Version::Zero) => material_zero(&document, material, &properties[at]),
+                (None, Version::One) => material_one(&document, material),
             })
             .collect();
         let fallback = materials.len();
         materials.push(material_one(&document, &Value::Null));
-        for primitive in meshes.iter().flat_map(|mesh| &mesh.primitives) {
-            if primitive.material.is_some_and(|material| material >= fallback) {
-                return Err("primitive material out of range".into());
-            }
+        if meshes.iter().flat_map(|mesh| &mesh.primitives).filter_map(|primitive| primitive.material).chain(nodes.iter().flat_map(|node| node.slots.iter().copied())).any(|material| material >= fallback) {
+            return Err("primitive material out of range".into());
         }
         for skin in &skins {
             if skin.inverse_bind.len() != skin.joints.len() || skin.joints.iter().any(|&joint| joint >= nodes.len()) {
@@ -1272,7 +1341,7 @@ impl Model {
         };
         for (node, entry) in self.nodes.iter().enumerate() {
             let Some(mesh_index) = entry.mesh else { continue };
-            if !switched.contains(&node) && hidden(node) {
+            if entry.undrawn || !switched.contains(&node) && hidden(node) {
                 continue;
             }
             let mesh = &self.meshes[mesh_index];
@@ -1292,7 +1361,7 @@ impl Model {
                 }),
                 None => None,
             };
-            for primitive in &mesh.primitives {
+            for (slot, primitive) in mesh.primitives.iter().enumerate() {
                 let base = vertices.len() as u32;
                 for vertex in 0..primitive.positions.len() {
                     let (slots, weights) = match (skin, primitive.joints.get(vertex), primitive.weights.get(vertex)) {
@@ -1308,7 +1377,7 @@ impl Model {
                         morphs.push(Morph { mesh: mesh_index, target, deltas });
                     }
                 }
-                draws.push(Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material: primitive.material.unwrap_or(self.materials.len() - 1), switched: switched.contains(&node).then_some(node), features: Features::default() });
+                draws.push(Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material: entry.slots.get(slot).copied().or(primitive.material).unwrap_or(self.materials.len() - 1), switched: switched.contains(&node).then_some(node), features: Features::default() });
                 indices.extend(primitive.indices.iter().map(|&vertex| vertex + base));
             }
             spans.insert(node, start..vertices.len());
@@ -2524,5 +2593,64 @@ pub mod tests {
         skinned.surface_values(menu, &[0.75]);
         assert_eq!(skinned.surfaces[surface].look[row][2], 0.75);
         assert_ne!(skinned.surfaces[surface].animated[bit / 32] & (1 << (bit % 32)), 0, "an animated offset x replaces the material's");
+    }
+
+    fn exporter_fixture() -> Vec<u8> {
+        let path = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
+        std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+    }
+
+    fn exporter_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let (json, binary) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
+        let mut json = Value::Object(json);
+        edit(&mut json["extensions"][EXPORTER]);
+        Builder { json, binary }.glb()
+    }
+
+    #[test]
+    fn an_exporter_file_draws_each_renderer_slot_with_its_record() {
+        let bytes = exporter_fixture();
+        let avatar = avatar_core::read(&bytes).unwrap().model;
+        let model = Model::parse(&bytes).unwrap();
+        let skinned = model.skinned().unwrap();
+        let renderer = avatar.renderers.iter().find(|renderer| model.nodes[renderer.node.0 as usize].mesh.is_some()).unwrap();
+        let slots: Vec<usize> = renderer.materials.iter().map(|material| material.0 as usize).collect();
+        let mut drawn: Vec<usize> = skinned.draws.iter().map(|draw| draw.material).collect();
+        drawn.sort_unstable();
+        assert_eq!(drawn, slots, "one draw per material slot");
+        for &slot in &slots {
+            let (record, material) = (&avatar.materials[slot], &model.materials[slot]);
+            assert_eq!(material.queue, record.render_queue);
+            assert_eq!(material.depth_write, record.depth_write);
+            assert_eq!(material.alpha == Alpha::Blend, record.blend.is_some(), "material {slot}");
+            let cull = match record.cull {
+                avatar_core::model::Cull::Off => Cull::None,
+                avatar_core::model::Cull::Back => Cull::Back,
+                avatar_core::model::Cull::Front => Cull::Front,
+            };
+            assert_eq!(material.cull, cull);
+            if let Some(avatar_core::model::MaterialProperty::Color(color)) = record.declared.get("_Color") {
+                assert_eq!(material.base, [srgb_to_linear(color[0]), srgb_to_linear(color[1]), srgb_to_linear(color[2]), color[3]]);
+            }
+        }
+        assert!(slots.iter().any(|&slot| model.materials[slot].base_image.is_some()), "a record's main texture is drawn");
+        for (bone, human) in &avatar.humanoid.bones {
+            let unity = serde_json::to_value(bone).unwrap();
+            let unity = unity.as_str().unwrap();
+            let name = bone_one(&(unity[..1].to_lowercase() + &unity[1..]));
+            assert_eq!(model.humanoid.get(&name), Some(&(human.node.0 as usize)), "{unity}");
+        }
+    }
+
+    #[test]
+    fn an_exporter_file_leaves_inactive_nodes_and_disabled_renderers_undrawn() {
+        let drawn = |bytes: Vec<u8>| Model::parse(&bytes).unwrap().skinned().unwrap().draws.len();
+        assert!(drawn(exporter_fixture()) > 0);
+        assert_eq!(drawn(exporter_edited(|avatar| avatar["renderers"][0]["enabled"] = false.into())), 0, "a disabled renderer");
+        let model = Model::parse(&exporter_fixture()).unwrap();
+        let body = model.nodes.iter().position(|node| node.mesh.is_some()).unwrap();
+        let root = std::iter::successors(Some(body), |&node| model.nodes[node].parent).last().unwrap();
+        assert_ne!(root, body);
+        assert_eq!(drawn(exporter_edited(|avatar| avatar["nodes"][root]["active"] = false.into())), 0, "under an inactive ancestor");
     }
 }

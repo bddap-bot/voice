@@ -36,7 +36,10 @@ let
       version = "0.1.0";
       cargoRoot = "vr";
       buildAndTestSubdir = "vr";
-      cargoLock.lockFile = ./Cargo.lock;
+      cargoLock = {
+        lockFile = ./Cargo.lock;
+        outputHashes."avatar-core-0.1.0" = "sha256-v6K0Pcb47Kndqzk8cz8OI7vsPa8Qgk2OVQJGurH4LLE=";
+      };
       nativeBuildInputs = [ target.buildPackages.cmake target.rustPlatform.bindgenHook ] ++ pkgs.lib.optionals cross [ pkgs.cargo-zigbuild ];
       dontUseCmakeConfigure = true;
     } // pkgs.lib.optionalAttrs cross {
@@ -81,6 +84,7 @@ let
       export LD_LIBRARY_PATH=${pkgs.vulkan-loader}/lib
       export VK_ICD_FILENAMES=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json
       export VOICE_VR_SPEAKER_MODEL=${speakerModel} VOICE_VR_SPEECH=${speech} VOICE_VR_ACTION_MODEL=${actionModel} VOICE_VR_TURN_MODEL=${turnModel}
+      export VOICE_VR_EXPORTER_FIXTURE=$NIX_BUILD_TOP/cargo-vendor-dir/avatar-core-0.1.0/fixtures/synthetic.glb
     '';
   } // pkgs.lib.optionalAttrs (!cross) {
     # lavapipe takes a descriptor set its pool has no room for; SwiftShader refuses it as the headset's driver does.

@@ -7,6 +7,7 @@ pub mod arms;
 pub mod constraint;
 pub mod contact;
 pub mod expressions;
+pub mod material_records;
 pub mod particle_records;
 pub mod particles;
 pub mod spring;
@@ -75,6 +76,11 @@ pub struct Material {
     pub equalization: f32,
     pub queue: i32,
     pub outline: Option<Outline>,
+    /// One plus its entry in the model's own looks, where it draws one from its record; zero reads the atlas index.
+    pub look: u32,
+    /// Its own emission map and matcap masks over its UV, in place of the atlas's.
+    pub emission_image: Option<usize>,
+    pub matcap_mask_image: Option<usize>,
 }
 
 struct Node {
@@ -211,6 +217,8 @@ pub struct Model {
     /// Whether the object's parts spread apart when the pointer pushes deep into it.
     pub spreads: bool,
     pub menu: Option<Expressions>,
+    /// An exporter file's looks, each material's own, which its materials name by `Material::look`.
+    pub looks: Option<expressions::Looks>,
     /// An exporter file, whose renderers the core's evaluator shows and hides: every one is drawn switchable.
     pub exporter: bool,
     /// The arm spread the file carries, or why it carries none this host may wear: the overlay refuses the figure then.
@@ -719,6 +727,9 @@ fn material_zero(document: &Document, material: &Value, properties: &Value) -> M
             lighting_mix: if float("_OutlineColorMode", 0.0) as i32 == 1 { float("_OutlineLightingMix", 1.0) } else { 0.0 },
             layered: false,
         }),
+        look: 0,
+        emission_image: None,
+        matcap_mask_image: None,
     }
 }
 
@@ -771,6 +782,9 @@ fn material_one(document: &Document, material: &Value) -> Material {
             lighting_mix: number(&toon["outlineLightingMixFactor"], 1.0),
             layered: false,
         }),
+        look: 0,
+        emission_image: None,
+        matcap_mask_image: None,
     }
 }
 
@@ -837,10 +851,11 @@ impl Model {
     fn read(bytes: &[u8], object: bool) -> Result<Model, String> {
         let (text, binary) = glb(bytes)?;
         let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
-        let exporter = match json["extensions"].get(EXPORTER) {
-            Some(_) if !object => Some(avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?.model),
+        let exported = match json["extensions"].get(EXPORTER) {
+            Some(_) if !object => Some(avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?),
             _ => None,
         };
+        let exporter = exported.as_ref().map(|avatar| &avatar.model);
         let document = Document { json, binary, object, exporter: exporter.is_some(), unstored: Default::default() };
         let json = &document.json;
         let extensions = &json["extensions"];
@@ -1141,8 +1156,43 @@ impl Model {
                 }
             }
         }
+        let looks = match &exported {
+            Some(avatar) => {
+                let (looks, layers) = material_records::read(&material_records::at_rest(avatar), &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
+                for (material, layers) in materials.iter_mut().zip(layers) {
+                    let mut add = |image: Image| {
+                        images.push(image);
+                        images.len() - 1
+                    };
+                    if let Some(base) = layers.base {
+                        let base = add(base);
+                        (material.base_image, material.shade_image) = (Some(base), Some(base));
+                        material.base = [1.0, 1.0, 1.0, material.base[3]];
+                    }
+                    material.emission_image = layers.emission.map(&mut add);
+                    material.matcap_mask_image = layers.matcap_mask.map(&mut add);
+                    material.outline = layers.outline.map(|outline| Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
+                    material.look = layers.look;
+                }
+                // A main texture a baked albedo replaced is drawn by no material, and would only hold memory.
+                let mut kept: Vec<Option<usize>> = vec![None; images.len()];
+                let mut drawn = Vec::new();
+                for material in &mut materials {
+                    let outline = material.outline.as_mut().and_then(|outline| outline.width_image.as_mut());
+                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), material.emission_image.as_mut(), material.matcap_mask_image.as_mut(), outline].into_iter().flatten() {
+                        *image = *kept[*image].get_or_insert_with(|| {
+                            drawn.push(std::mem::replace(&mut images[*image], Image { width: 0, height: 0, rgba: Vec::new() }));
+                            drawn.len() - 1
+                        });
+                    }
+                }
+                images = drawn;
+                Some(looks)
+            }
+            None => None,
+        };
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
-        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, exporter: exporter.is_some(), arms };
+        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
         model.rest_turns = model.worlds(&model.rest()).iter().map(rotation).collect();
         Ok(model)
     }
@@ -1496,6 +1546,13 @@ impl Model {
                     if draw.features == every {
                         break;
                     }
+                }
+            }
+        }
+        if let Some(looks) = &self.looks {
+            for draw in &mut draws {
+                if let Some(look) = self.materials[draw.material].look.checked_sub(1).and_then(|look| looks.materials.get(look as usize)) {
+                    draw.features = Features::of(look);
                 }
             }
         }
@@ -2720,6 +2777,51 @@ pub mod tests {
         json["nodes"][root]["children"].as_array_mut().unwrap().push(twin.into());
         let error = Model::parse(&Builder { json, binary }.glb()).err().unwrap();
         assert!(error.contains("more than one renderer"), "{error}");
+    }
+
+    #[test]
+    fn an_exporter_files_looks_come_from_its_material_records() {
+        use expressions::{DecalBlend, Lighting, Mapping};
+        let bytes = exporter_edited(|avatar| {
+            let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
+            let properties = &mut avatar["materials"][poiyomi]["properties"];
+            properties["_LightingMode"] = serde_json::json!({"float": 5.0});
+            properties["_EmissionStrength"] = serde_json::json!({"float": 2.0});
+            properties["_EmissionColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
+            properties["_MatcapEnable"] = serde_json::json!({"float": 1.0});
+            properties["_MatcapUVMode"] = serde_json::json!({"float": 2.0});
+            properties["_MatcapAdd"] = serde_json::json!({"float": 0.5});
+            properties["_Matcap2Enable"] = serde_json::json!({"float": 1.0});
+            properties["_Matcap2Rotation"] = serde_json::json!({"float": 0.5});
+            properties["_DecalEnabled"] = serde_json::json!({"float": 1.0});
+            properties["_DecalBlendType"] = serde_json::json!({"float": 2.0});
+            properties["_DecalPosition"] = serde_json::json!({"vector": [0.5, 0.5, 0.0, 0.0]});
+            properties["_DecalScale"] = serde_json::json!({"vector": [1.0, 1.0, 0.0, 0.0]});
+            properties["_DecalEnabled1"] = serde_json::json!({"float": 1.0});
+        });
+        let avatar = avatar_core::read(&bytes).unwrap().model;
+        let model = Model::parse(&bytes).unwrap();
+        let looks = model.looks.as_ref().unwrap();
+        let look_of = |shader: &str| {
+            let at = avatar.materials.iter().position(|record| record.shader_name == shader).unwrap();
+            model.materials[at].look.checked_sub(1).map(|look| &looks.materials[look as usize])
+        };
+        let poiyomi = look_of(".poiyomi/Poiyomi Toon").unwrap();
+        assert_eq!(poiyomi.lighting, Lighting::Flat { cap: Some(1.0), shadow: None }, "Poiyomi's Flat lighting, capped at its default Max Brightness");
+        let emission = poiyomi.emission.as_ref().unwrap();
+        assert_eq!((emission.color, emission.strength), ([1.0, srgb_to_linear(0.5), 0.0], 2.0), "its emission colour in linear light");
+        let matcap = poiyomi.matcaps[0].as_ref().unwrap();
+        assert_eq!((matcap.mode, matcap.add, matcap.texture), (Mapping::Reflection, 0.5, None), "a matcap with no texture draws white");
+        assert!(poiyomi.matcaps[1].is_none(), "a rotated matcap is not drawn");
+        let decal = poiyomi.decals[0].as_ref().unwrap();
+        assert_eq!(decal.color_blend, DecalBlend::Multiply);
+        assert!(poiyomi.decals[1].is_none(), "a decal placed by the shader's default position, off the material's middle, is not drawn");
+        assert_eq!(look_of("VRChat/Mobile/Toon Lit").unwrap().lighting, Lighting::Flat { cap: None, shadow: None });
+        assert!(look_of("Standard").is_none(), "Standard is lit by angle with no look");
+        let skinned = model.skinned().unwrap();
+        let poiyomi_at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
+        let features = skinned.draws.iter().find(|draw| draw.material == poiyomi_at).unwrap().features;
+        assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
     }
 
     #[test]

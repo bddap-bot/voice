@@ -23,6 +23,8 @@ struct Material {
     outline_width: f32,
     outline_screen: f32,
     outline_layered: f32,
+    // One plus the material's own look, zero where the atlas index names it.
+    look: u32,
 }
 
 var<push_constant> draw: Draw;
@@ -646,7 +648,10 @@ struct Facing {
 
 fn facing(input: Varying, front: bool) -> Facing {
     let indices = vec2<f32>(textureDimensions(look_index));
-    let look = u32(round(textureLoad(look_index, vec2<i32>(clamp(input.uv * indices, vec2<f32>(0.0), indices - 1.0)), 0).r * 255.0));
+    var look = materials[draw.material].look;
+    if look == 0u {
+        look = u32(round(textureLoad(look_index, vec2<i32>(clamp(input.uv * indices, vec2<f32>(0.0), indices - 1.0)), 0).r * 255.0));
+    }
     var normal = normalize(input.normal);
     if !front {
         normal = -normal;

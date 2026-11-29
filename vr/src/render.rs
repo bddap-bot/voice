@@ -291,7 +291,7 @@ struct ThemeData {
     exposure: f32,
 }
 
-fn look_data(look: &crate::vrm::expressions::Look, menu: &crate::vrm::expressions::Expressions, places: &[Place], rim_tint_layer: i32) -> LookData {
+fn look_data(look: &crate::vrm::expressions::Look, menu: Option<&crate::vrm::expressions::Expressions>, places: &[Place], rim_tint_layer: i32) -> LookData {
     use crate::vrm::expressions::{Field, Lighting, Mapping};
     let decal = |value: fn(&crate::vrm::expressions::Decal) -> f32| look.decals.each_ref().map(|decal| decal.as_ref().map_or(0.0, value));
     let emission = look.emission.as_ref();
@@ -332,8 +332,8 @@ fn look_data(look: &crate::vrm::expressions::Look, menu: &crate::vrm::expression
             Lighting::Lit { shadow_tint, .. } => shadow_tint,
             _ => 0.0,
         },
-        light_add: menu.look_rest(look, Field::LightAdd).unwrap_or(0.0),
-        brightness: menu.look_rest(look, Field::Brightness).unwrap_or(1.0),
+        light_add: menu.and_then(|menu| menu.look_rest(look, Field::LightAdd)).unwrap_or(0.0),
+        brightness: menu.and_then(|menu| menu.look_rest(look, Field::Brightness)).unwrap_or(1.0),
         shadowed: features.shadow as u32,
         shadow_border: shadow.map_or(0.0, |shadow| shadow.border),
         shadow_blur: shadow.map_or(0.0, |shadow| shadow.blur),
@@ -444,7 +444,7 @@ struct MaterialData {
     outline_width: f32,
     outline_screen: f32,
     outline_layered: f32,
-    padding: f32,
+    look: u32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1028,7 +1028,7 @@ impl Renderer {
     }
 
     pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let looks = model.menu.as_ref().and_then(|menu| menu.looks.as_ref());
+        let looks = model.menu.as_ref().and_then(|menu| menu.looks.as_ref()).or(model.looks.as_ref());
         let decals = looks.map(|looks| &looks.decals[..]).unwrap_or_default();
         let (pages, places) = decal_pages(decals);
         if pages.len() > *DECAL_PAGES {
@@ -1072,8 +1072,8 @@ impl Renderer {
         let descriptors = self.set_layout.pool(device, set_count)?;
         let joints = skinned.joints();
         let material_data: Vec<MaterialData> = model.materials.iter().map(material_data).collect();
-        let looked = model.menu.as_ref().and_then(|menu| Some((menu, menu.looks.as_ref()?)));
-        let look_data: Vec<LookData> = std::iter::once(LookData { page: [-1; 4], rim_tint_layer: -1, brightness: 1.0, ..LookData::default() }).chain(looked.into_iter().flat_map(|(menu, looks)| looks.materials.iter().map(move |look| (menu, looks, look))).map(|(menu, looks, look)| look_data(look, menu, &places, if looks.rim_tint.is_some() { looks.shades.len() as i32 } else { -1 }))).collect();
+        let places = &places;
+        let look_data: Vec<LookData> = std::iter::once(LookData { page: [-1; 4], rim_tint_layer: -1, brightness: 1.0, ..LookData::default() }).chain(looks.into_iter().flat_map(|looks| looks.materials.iter().map(move |look| look_data(look, model.menu.as_ref(), places, if looks.rim_tint.is_some() { looks.shades.len() as i32 } else { -1 })))).collect();
         let untinted = model.menu.as_ref().and_then(|menu| menu.untinted.as_ref());
         let untinted_cells: Vec<[f32; 8]> = match untinted.map(|untinted| &untinted.cells[..]) {
             Some(cells) if !cells.is_empty() => cells.to_vec(),
@@ -1174,7 +1174,7 @@ impl Renderer {
             let mask = image(hue_mask);
             let untinted = image(untinted);
             let decal: Vec<_> = decal_textures.iter().map(|&texture| vk::DescriptorImageInfo::default().image_view(appearance.textures[texture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
-            let (index, matcap, masks, glow, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(matcap_masks), image(Some(emission.unwrap_or(black))), image(Some(coat_maps)), image(Some(toon_layers)));
+            let (index, matcap, masks, glow, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(material.matcap_mask_image.or(matcap_masks)), image(Some(material.emission_image.or(emission).unwrap_or(black))), image(Some(coat_maps)), image(Some(toon_layers)));
             let fallbacks = image(Some(coat_fallbacks));
             let surfaces = [vk::DescriptorBufferInfo::default().buffer(appearance.surfaces.0).range(vk::WHOLE_SIZE)];
             let looks = [vk::DescriptorBufferInfo::default().buffer(appearance.looks.0).range(vk::WHOLE_SIZE)];
@@ -1607,7 +1607,7 @@ fn material_data(material: &crate::vrm::Material) -> MaterialData {
         outline_width: outline.map_or(0.0, |outline| outline.factor),
         outline_screen: outline.is_some_and(|outline| outline.width == OutlineWidth::Screen) as u8 as f32,
         outline_layered: outline.is_some_and(|outline| outline.layered) as u8 as f32,
-        padding: 0.0,
+        look: material.look,
     }
 }
 
@@ -2151,6 +2151,42 @@ mod tests {
         pub fn matcap() -> Matcap {
             Matcap { texture: Some(0), mode: Mapping::Normal, border: 0.5, color: [1.0; 4], intensity: 1.0, base_mix: 0.0, replace: 1.0, multiply: 0.0, add: 0.0, screen: 0.0, mixed: 0.0, light_add: 0.0, emission: 0.0, light_mask: 0.0, hue: Some(HueShift { shift: 0.0, space: 0.0, select: 1.0 }), circle: None, theme: None }
         }
+    }
+
+    /// A material naming its own look draws it, and its own emission map, with no atlas index; one naming none draws
+    /// lit as before.
+    #[test]
+    fn a_material_draws_its_own_look_and_emission_map_without_an_atlas() {
+        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
+        let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| [x, y, 0.0]).collect::<Vec<_>>());
+        let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(8));
+        let uv = builder.accessor("VEC2", &[0.5; 16]);
+        let (left, right) = (builder.indices(&[0, 1, 2, 0, 2, 3]), builder.indices(&[4, 5, 6, 4, 6, 7]));
+        builder.set("nodes", serde_json::json!([{"mesh": 0}]));
+        let attributes = serde_json::json!({"POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv});
+        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": attributes, "indices": left, "material": 0}, {"attributes": attributes, "indices": right, "material": 1}]}]));
+        builder.set("materials", serde_json::json!([{"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}, {"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]));
+        let mut model = Model::parse(&builder.glb()).unwrap();
+        model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: vec![64, 64, 64, 255] });
+        model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: vec![255; 4] });
+        for material in &mut model.materials[..2] {
+            (material.base_image, material.shade_image) = (Some(0), Some(0));
+        }
+        (model.materials[0].look, model.materials[0].emission_image) = (1, Some(1));
+        let mut look = looks_test::look();
+        look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue: 0.0, shifts_hue: false, theme: None });
+        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None });
+        let skinned = model.skinned().unwrap();
+        assert_eq!(skinned.draws.iter().map(|draw| (draw.material, draw.features.emission)).collect::<Vec<_>>(), [(0, true), (1, false)]);
+        let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
+        let mut appearance = renderer.appearance(&model, &skinned).unwrap();
+        let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT));
+        appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
+        renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 32).unwrap();
+        let image = renderer.read().unwrap();
+        let (glowing, plain) = (pixel(&image, 64, 8, 16), pixel(&image, 64, 24, 16));
+        assert!(glowing[0] >= plain[0].saturating_add(100) && glowing[1] == plain[1] && glowing[2] == plain[2], "{glowing:?} glows red over {plain:?}");
     }
 
     /// How long after its first capture `look_drawn` takes its second: a third of the twenty seconds a theme colour's

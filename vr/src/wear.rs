@@ -54,7 +54,7 @@ const GROUNDED_VIEW: f32 = 1.43;
 /// Standing at each stance's size before its first view, so what the change of size set swinging settles first.
 const GROUNDED_SETTLE: Duration = Duration::from_secs(2);
 
-/// Wears each named appearance of the catalog, or all of it (with `--exporter`, each from its exporter file), as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
+/// Wears each named appearance of the catalog, or all of it (with `--exporter`, each from its exporter file), as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances in its standing pose, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
 /// Writes the revealed appearance library, a picture of each phase and a 30 frames a second clip of the hand-held run per appearance under the out directory, and reports each appearance's per-frame work and, where the kernel counts it, its GPU time, the hand-held run's and each grounded view's apart.
 /// Each of those views' pictures is the left eye as the display shows it: the window's image resampled to the display's density there.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
@@ -168,7 +168,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let mut contacts = Contacts::default();
         let mut clock = 0usize;
         // Held in its standing pose, so only a touch moves what it touches.
-        let acting = std::mem::replace(&mut puppet.animator, crate::motion::Animator::new(HashMap::new(), Vec::new(), crate::motion::Random::seeded()));
+        let acting = std::mem::replace(&mut puppet.animator, still());
         for (probe, &(start, toward)) in PROBES.iter().enumerate() {
             let toward = glam::Vec3::from(toward);
             let across = toward.any_orthonormal_vector();
@@ -261,6 +261,8 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
+        // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
+        puppet.animator = still();
         let mut grounded = Vec::new();
         for stance in [Stance::Held, Stance::Grounded] {
             stand(&mut puppet, &mut renderer, GROUNDED[0], GROUNDED_SETTLE, None, stance)?;
@@ -290,6 +292,11 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         std::fs::write(pictures.join("cost.txt"), report + "\n").map_err(|error| format!("{}: {error}", pictures.display()))?;
     }
     Ok(())
+}
+
+/// An animator playing nothing, so the puppet stands in its standing pose, blinking at the seed's times.
+fn still() -> crate::motion::Animator {
+    crate::motion::Animator::new(HashMap::new(), Vec::new(), crate::motion::Random(SEED))
 }
 
 #[derive(Clone, Copy, PartialEq)]

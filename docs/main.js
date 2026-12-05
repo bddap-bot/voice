@@ -11,7 +11,7 @@ import { PuppetRuntime } from './puppet.js';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, UNDELEGATED_REPLY, WAKE_PHRASE, WOKEN } from './identity.js';
 import { loadHead, startWakeSpotter } from './wake.js';
 import { MODEL, learnVoice, prepareSpeaker, startSpeakerGate } from './speaker.js';
-import { HandOffHold, judgeTurn, listenForTurns, prepareTurn } from './turn.js';
+import { HandOffHold, listenForTurns, prepareTurn } from './turn.js';
 import { disposeRenderer, renderChart, renderMath, renderMermaid } from './lib/render.js';
 
 import config, { configuredToken } from './config.js';
@@ -75,14 +75,9 @@ let modelTurnOpen = false;
 let nudgeOwner = null;
 const startSpotter = globalThis.__voiceStartSpotter ?? startWakeSpotter;
 const speaker = globalThis.__voiceSpeaker ?? { learnVoice, prepareSpeaker, startSpeakerGate };
-const turns = globalThis.__voiceTurn ?? { judgeTurn, listenForTurns, prepareTurn };
+const turns = globalThis.__voiceTurn ?? { listenForTurns, prepareTurn };
 const hold = new HandOffHold({
   handOff: (id) => handOff(id),
-  judge: (verdict) => turns.judgeTurn(({ probability, ms, error }) => {
-    if (error) recordPageError(new Error(error));
-    verdict(error ? null : probability);
-    if (!error) recordSession('turn-verdict', JSON.stringify({ probability: +probability.toFixed(3), ms }));
-  }),
   log: (name, detail) => { if (name === 'released') recordSession('turn-hold-released', JSON.stringify(detail)); },
 });
 const replyWatch = new ReplyWatch({ record: (name, detail) => recordSession(name, JSON.stringify(detail)), limitMs: HUB_TURN_START_MS });
@@ -822,12 +817,20 @@ async function applyVoiceFilter(attempt) {
   if (!attempt.released) await attempt.sender?.replaceTrack((attempt.gate?.stream ?? attempt.stream).getAudioTracks()[0]);
   tapTurns(attempt);
 }
+function turnHeard({ ended, error }) {
+  if (error) {
+    hold.ended(false);
+    return recordPageError(new Error(error));
+  }
+  recordSession('turn-ended', JSON.stringify({ ended }));
+  hold.ended(ended);
+}
 function tapTurns(attempt) {
   const heard = attempt.released ? null : attempt.gate?.stream ?? attempt.stream;
   if (attempt.turnStream === heard) return;
   attempt.turnStream = heard;
   const previous = attempt.turnTap;
-  attempt.turnTap = heard && turns.listenForTurns(heard).catch((error) => { recordPageError(error, attempt.offerId ?? null); return null; });
+  attempt.turnTap = heard && turns.listenForTurns(heard, turnHeard).catch((error) => { hold.ended(false); recordPageError(error, attempt.offerId ?? null); return null; });
   previous?.then((tap) => tap?.close()).catch(recordPageError);
 }
 function speakerFilterFailed(attempt, error) {

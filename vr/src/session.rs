@@ -17,7 +17,7 @@ use crate::identity::identity;
 use crate::hub::{self, Command, Tell};
 use crate::relay::{message, split, Relay, Token};
 use crate::speaker::{Ear, Hearing};
-use crate::turn::Tail;
+use crate::turn::Tap;
 
 const FRAME: usize = RATE as usize / 50;
 const TICK: Duration = Duration::from_millis(20);
@@ -54,18 +54,16 @@ pub struct Session {
     events: mpsc::Receiver<Event>,
     commands: mpsc::Sender<Command>,
     played: Arc<Mutex<PlaybackBuffer>>,
-    heard: Arc<Mutex<Tail>>,
 }
 
 impl Session {
-    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>) -> Session {
+    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>, turns: Tap) -> Session {
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         let (event_sender, events) = mpsc::channel();
         let (commands, command_receiver) = mpsc::channel();
         let played = Arc::new(Mutex::new(PlaybackBuffer::default()));
-        let heard = Arc::new(Mutex::new(Tail::default()));
-        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), heard: heard.clone(), hearing };
+        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), turns: Mutex::new(turns), hearing };
         std::thread::spawn(move || {
             let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| link.run(wake))) {
                 Ok(Ok(reason) | Err(reason)) => reason,
@@ -73,7 +71,7 @@ impl Session {
             };
             let _ = event_sender.send(Event::Closed(reason));
         });
-        Session { stop, muted, events, commands, played, heard }
+        Session { stop, muted, events, commands, played }
     }
 
     pub fn send(&self, command: Command) {
@@ -105,10 +103,6 @@ impl Session {
         self.played.lock().unwrap().quiet((duration.as_secs_f64() * RATE as f64) as usize)
     }
 
-    /// The newest microphone audio as Live heard it, for the turn judge.
-    pub fn heard(&self) -> Vec<f32> {
-        self.heard.lock().unwrap().snapshot()
-    }
 }
 
 impl Drop for Session {
@@ -125,7 +119,7 @@ struct Link {
     events: mpsc::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     played: Arc<Mutex<PlaybackBuffer>>,
-    heard: Arc<Mutex<Tail>>,
+    turns: Mutex<Tap>,
     hearing: Arc<Mutex<Hearing>>,
 }
 
@@ -413,7 +407,7 @@ impl Link {
                 if *capturing {
                     ear.hear(&mut frame);
                 }
-                self.heard.lock().unwrap().push(&frame);
+                self.turns.lock().unwrap().push(&frame);
                 let length = encoder.encode_float(&frame, &mut packet).map_err(|error| format!("opus encode: {error}"))?;
                 rtp_time += FRAME as u64;
                 if connected {

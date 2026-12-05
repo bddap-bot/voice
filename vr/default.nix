@@ -2,9 +2,14 @@
 let
   pinned = builtins.match ".*url: '([^']+)',[[:space:]]*sha256: '([0-9a-f]+)'.*" (builtins.readFile ../docs/speaker.js);
   speakerModel = pkgs.fetchurl { url = builtins.elemAt pinned 0; sha256 = builtins.elemAt pinned 1; };
-  # Smart Turn v3.2 (BSD-2-Clause), pinned by the page. The float export: tract's int8 path disagrees with onnxruntime on the quantized one.
+  # SAVA's streaming step from the page beside the weights it reads in place, pinned by the page.
   turnPinned = builtins.match ".*url: '([^']+)',[[:space:]]*sha256: '([0-9a-f]+)'.*" (builtins.readFile ../docs/turn.js);
-  turnModel = pkgs.fetchurl { url = builtins.elemAt turnPinned 0; sha256 = builtins.elemAt turnPinned 1; };
+  # The page's `widen`: each bf16 weight becomes the top half of an f32, which the graph reads.
+  turnModel = pkgs.runCommand "voice-vr-turn-model" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+    mkdir $out
+    cp ${../docs/turn/sava.onnx} $out/sava.onnx
+    python3 -c 'import struct, sys; data = open(sys.argv[1], "rb").read(); body = data[8 + struct.unpack("<Q", data[:8])[0]:]; out = bytearray(2 * len(body)); out[2::4] = body[0::2]; out[3::4] = body[1::2]; open(sys.argv[2], "wb").write(out)' ${pkgs.fetchurl { url = builtins.elemAt turnPinned 0; sha256 = builtins.elemAt turnPinned 1; }} $out/sava.f32
+  '';
   # The page's action embedding model at a fixed revision; vr/golden/actions.json holds the page's decisions on it.
   actionModel = let
     id = builtins.elemAt (builtins.match ".*export const EMBEDDING_MODEL = '([^']+)';.*" (builtins.readFile ../docs/puppet-drivers.js)) 0;
@@ -13,11 +18,13 @@ let
     "model_quantized.onnx" = file "onnx/model_quantized.onnx" "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1";
     "tokenizer.json" = file "tokenizer.json" "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0";
   };
-  # Real recordings of three speakers from the model authors' examples (Apache-2.0), at the capture rate.
+  # Real recordings of three speakers from the model authors' examples (Apache-2.0), at the capture rate and, for the turn judge's comparison with the page, as published.
   speech = pkgs.runCommand "voice-vr-speech" { nativeBuildInputs = [ pkgs.sox ]; } (''
     mkdir $out
   '' + pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (name: { path, sha256 }: ''
-    sox ${pkgs.fetchurl { url = "https://raw.githubusercontent.com/csukuangfj/sr-data/92b4978ba6b4358e95be385e51e86ece86524d33/${path}"; inherit sha256; }} -r 48000 -e floating-point -b 32 -c 1 -t raw $out/${name}.f32
+    clip=${pkgs.fetchurl { url = "https://raw.githubusercontent.com/csukuangfj/sr-data/92b4978ba6b4358e95be385e51e86ece86524d33/${path}"; inherit sha256; }}
+    sox $clip -r 48000 -e floating-point -b 32 -c 1 -t raw $out/${name}.f32
+    sox $clip -e floating-point -b 32 -c 1 -t raw $out/${name}.16k.f32
   '') {
     leijun-sr-1 = { path = "enroll/leijun-sr-1.wav"; sha256 = "160a3d9bf5dd5038da8191b4430e1f3f751461613ae9489401b6b35a61b488ad"; };
     leijun-sr-2 = { path = "enroll/leijun-sr-2.wav"; sha256 = "37a759c036f2520d143708dfe46d45901b38a0a6e621b52d6f1aef2c000d7fe0"; };
@@ -99,7 +106,7 @@ let
     mkdir -p $out/bin $out/share
     install -m755 ${aarch64}/bin/voice-vr $out/bin/voice-vr-host
     install -m644 ${speakerModel} $out/share/speaker.onnx
-    install -m644 ${turnModel} $out/share/turn.onnx
+    install -Dm644 -t $out/share/turn ${turnModel}/sava.onnx ${turnModel}/sava.f32
     install -Dm644 -t $out/share/action ${actionModel}/model_quantized.onnx ${actionModel}/tokenizer.json
     patchelf --set-interpreter /lib/ld-linux-aarch64.so.1 --remove-rpath $out/bin/voice-vr-host
     nuke-refs $out/bin/voice-vr-host

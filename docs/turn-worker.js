@@ -1,13 +1,11 @@
 import * as ort from './lib/ort.js';
-import { FRAMES, MELS, TURN, WINDOW, features } from './turn.js';
+import { GRAPH, TURN, WEIGHTS, turnStream, widen } from './turn.js';
 
-const heard = new Float32Array(WINDOW);
-let filled = 0;
-let audio;
 let loading;
+let stream;
 let queue = Promise.resolve();
 
-async function modelBytes() {
+async function weights() {
   const cache = await caches.open('voice-turn-model');
   const response = await cache.match(TURN.url) ?? await fetch(TURN.url);
   if (!response.ok) throw new Error(`turn model download failed: ${response.status}`);
@@ -18,39 +16,43 @@ async function modelBytes() {
     throw new Error('turn model failed its integrity check');
   }
   await cache.put(TURN.url, response).catch(() => {});
-  return bytes;
+  return widen(bytes);
+}
+
+async function graph() {
+  const response = await fetch(new URL(`./turn/${GRAPH}`, import.meta.url));
+  if (!response.ok) throw new Error(`turn graph download failed: ${response.status}`);
+  return new Uint8Array(await response.arrayBuffer());
 }
 
 function session() {
-  loading ??= modelBytes().then((bytes) => ort.InferenceSession.create(bytes));
+  loading ??= Promise.all([graph(), weights()]).then(([model, data]) => ort.InferenceSession.create(model, { externalData: [{ path: WEIGHTS, data }] }));
   loading.catch(() => { loading = undefined; });
   return loading;
 }
 
-function hear(samples) {
-  if (samples.length >= WINDOW) {
-    heard.set(samples.subarray(samples.length - WINDOW));
-  } else {
-    heard.copyWithin(0, samples.length);
-    heard.set(samples, WINDOW - samples.length);
-  }
-  filled = Math.min(WINDOW, filled + samples.length);
-}
-
-async function judge(ask) {
+async function hear(listener, samples) {
   const model = await session();
-  const started = performance.now();
-  const input = new ort.Tensor('float32', features(heard.subarray(WINDOW - filled)), [1, MELS, FRAMES]);
-  const output = await model.run({ [model.inputNames[0]]: input });
-  postMessage({ ask, probability: output[model.outputNames[0]].data[0], ms: Math.round(performance.now() - started) });
+  listener.stream ??= turnStream(ort, model);
+  for (const { ended } of await listener.stream.push(samples)) {
+    if (ended === listener.ended || stream !== listener) continue;
+    listener.ended = ended;
+    postMessage({ tap: listener.tap, ended });
+  }
 }
 
 onmessage = ({ data }) => {
   if (data.load) session().catch(() => {});
   else if (data.audio) {
-    audio?.close();
-    audio = data.audio;
-    filled = 0;
-    audio.onmessage = ({ data: samples }) => hear(samples);
-  } else if (data.ask) queue = queue.then(() => judge(data.ask)).catch((error) => postMessage({ ask: data.ask, error: String(error?.stack ?? error) }));
+    stream?.port.close();
+    const listener = stream = { tap: data.tap, port: data.audio, stream: null, ended: false, failed: false };
+    postMessage({ tap: listener.tap, ended: false });
+    listener.port.onmessage = ({ data: samples }) => {
+      if (stream !== listener || listener.failed) return;
+      queue = queue.then(() => listener.failed || hear(listener, samples)).catch((error) => {
+        listener.failed = true;
+        postMessage({ tap: listener.tap, error: String(error?.stack ?? error) });
+      });
+    };
+  }
 };

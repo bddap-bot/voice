@@ -1,90 +1,80 @@
 export const TURN = {
-  url: 'https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx',
-  sha256: 'ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be',
-  complete: 0.5,
+  // SAVA (Apache-2.0): P(speech) and P(the turn has ended) every 40 ms of 16 kHz audio; docs/turn/sava.onnx is its streaming step over these weights.
+  url: 'https://huggingface.co/inworld/sava/resolve/1beae7c1dd0df6b0f92030644fc905eb087dc6a0/sava.safetensors',
+  sha256: 'aa610ee9b5d3d1be96f70581a8a3affe7cf20d06816b4ada1efdd8ab6274be34',
+  speech: 0.5,
+  ended: 0.9,
+  // Longer than the gap between two words of Live's transcript, 0.73 s at most in recorded sessions, so a hand-off carries the whole request.
+  settleMs: 1000,
   // Longer than the pause between the sentences of one spoken request.
   quietMs: 3000,
-  // Past the longest mid-thought pause measured in real sessions, 5.6 s.
-  holdMs: 6000,
 };
 export const RATE = 16000;
-export const WINDOW = 8 * RATE;
-const FFT = 400;
-const HOP = 160;
-const BINS = FFT / 2 + 1;
-export const MELS = 80;
-export const FRAMES = WINDOW / HOP;
+export const FRAME = 640;
+export const GRAPH = 'sava.onnx';
+export const WEIGHTS = 'sava.f32';
 
-const hzToMel = (hz) => (hz < 1000 ? (3 * hz) / 200 : 15 + (Math.log(hz / 1000) * 27) / Math.log(6.4));
-const melToHz = (mel) => (mel < 15 ? (200 * mel) / 3 : 1000 * Math.exp(((mel - 15) * Math.log(6.4)) / 27));
-let tables;
-
-function whisperTables() {
-  if (tables) return tables;
-  const edges = Array.from({ length: MELS + 2 }, (_, index) => melToHz((hzToMel(8000) * index) / (MELS + 1)));
-  const filters = new Float64Array(MELS * BINS);
-  for (let mel = 0; mel < MELS; mel++) {
-    const [left, center, right] = [edges[mel], edges[mel + 1], edges[mel + 2]];
-    for (let bin = 0; bin < BINS; bin++) {
-      const hz = (bin * 8000) / (BINS - 1);
-      filters[mel * BINS + bin] = (Math.max(0, Math.min((hz - left) / (center - left), (right - hz) / (right - center))) * 2) / (right - left);
-    }
+// The published weights are bf16, the top half of each f32; the graph reads them widened, which costs the runtimes nothing at load.
+export function widen(safetensors) {
+  const bytes = safetensors instanceof Uint8Array ? safetensors : new Uint8Array(safetensors);
+  const body = bytes.subarray(8 + Number(new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true)));
+  const out = new Uint8Array(body.length * 2);
+  for (let at = 0; at < body.length; at += 2) {
+    out[2 * at + 2] = body[at];
+    out[2 * at + 3] = body[at + 1];
   }
-  const angle = (at) => (-2 * Math.PI * ((Math.floor(at / FFT) * (at % FFT)) % FFT)) / FFT;
-  tables = {
-    window: Float64Array.from({ length: FFT }, (_, n) => 0.5 - 0.5 * Math.cos((2 * Math.PI * n) / FFT)),
-    cosines: Float64Array.from({ length: BINS * FFT }, (_, at) => Math.cos(angle(at))),
-    sines: Float64Array.from({ length: BINS * FFT }, (_, at) => Math.sin(angle(at))),
-    filters,
-  };
-  return tables;
+  return out;
 }
 
-export function features(samples) {
-  const { window, cosines, sines, filters } = whisperTables();
-  const newest = samples.subarray(Math.max(0, samples.length - WINDOW));
-  const padded = new Float64Array(WINDOW);
-  padded.set(newest, WINDOW - newest.length);
-  let mean = 0;
-  for (const sample of padded) mean += sample;
-  mean /= WINDOW;
-  let variance = 0;
-  for (const sample of padded) variance += (sample - mean) ** 2;
-  const deviation = Math.sqrt(variance / WINDOW + 1e-7);
-  const reflect = (at) => (padded[at < 0 ? -at : at >= WINDOW ? 2 * (WINDOW - 1) - at : at] - mean) / deviation;
-  const logMel = new Float32Array(MELS * FRAMES);
-  const frame = new Float64Array(FFT);
-  const power = new Float64Array(BINS);
-  for (let index = 0; index < FRAMES; index++) {
-    for (let n = 0; n < FFT; n++) frame[n] = reflect(index * HOP + n - FFT / 2) * window[n];
-    for (let bin = 0; bin < BINS; bin++) {
-      let re = 0;
-      let im = 0;
-      for (let n = 0, at = bin * FFT; n < FFT; n++, at++) {
-        re += frame[n] * cosines[at];
-        im += frame[n] * sines[at];
-      }
-      power[bin] = re * re + im * im;
-    }
-    for (let mel = 0; mel < MELS; mel++) {
-      let energy = 0;
-      for (let bin = 0, at = mel * BINS; bin < BINS; bin++, at++) energy += filters[at] * power[bin];
-      logMel[mel * FRAMES + index] = Math.log10(Math.max(energy, 1e-10));
-    }
+export const next = (name) => `${name}_next`;
+
+export class TurnEnd {
+  constructor() {
+    this.speaking = false;
+    this.ended = false;
   }
-  let ceiling = -Infinity;
-  for (const value of logMel) ceiling = Math.max(ceiling, value);
-  ceiling -= 8;
-  for (let at = 0; at < logMel.length; at++) logMel[at] = (Math.max(logMel[at], ceiling) + 4) / 4;
-  return logMel;
+  frame(speech, turn) {
+    if (speech >= TURN.speech) Object.assign(this, { speaking: true, ended: false });
+    else if (this.speaking && turn >= TURN.ended) Object.assign(this, { speaking: false, ended: true });
+    return this.ended;
+  }
+}
+
+export function turnStream(ort, session) {
+  const inputs = session.inputMetadata.filter(({ name }) => name !== 'pcm');
+  const zero = ({ name, type, shape }) => {
+    const size = shape.reduce((product, length) => product * length, 1);
+    return [name, type === 'int64' ? new ort.Tensor('int64', new BigInt64Array(size), shape) : new ort.Tensor(type, new Float32Array(size), shape)];
+  };
+  let state = Object.fromEntries(inputs.map(zero));
+  const end = new TurnEnd();
+  let pending = new Float32Array(0);
+  return {
+    async push(samples) {
+      const joined = new Float32Array(pending.length + samples.length);
+      joined.set(pending);
+      joined.set(samples, pending.length);
+      const frames = [];
+      let at = 0;
+      for (; at + FRAME <= joined.length; at += FRAME) {
+        const output = await session.run({ pcm: new ort.Tensor('float32', joined.slice(at, at + FRAME), [1, FRAME]), ...state });
+        state = Object.fromEntries(inputs.map(({ name }) => [name, output[next(name)]]));
+        const speech = output.speech.data[0];
+        const turn = output.turn.data[0];
+        frames.push({ speech, turn, ended: end.frame(speech, turn) });
+      }
+      pending = joined.slice(at);
+      return frames;
+    },
+  };
 }
 
 export class HandOffHold {
-  constructor({ handOff, judge, now = () => Date.now(), later = (...args) => globalThis.setTimeout(...args), cancel = (timer) => globalThis.clearTimeout(timer), log = () => {} }) {
-    Object.assign(this, { handOff, judge, now, later, cancel, log });
+  constructor({ handOff, now = () => Date.now(), later = (...args) => globalThis.setTimeout(...args), cancel = (timer) => globalThis.clearTimeout(timer), log = () => {} }) {
+    Object.assign(this, { handOff, now, later, cancel, log });
     this.held = null;
     this.heardAt = null;
-    this.asks = 0;
+    this.finished = false;
     this.timer = null;
   }
   due(id, owned) {
@@ -92,14 +82,15 @@ export class HandOffHold {
       if (owned) this.held.id = id;
       return;
     }
-    const now = this.now();
-    this.held = { id, judging: null, judgeAt: this.heardAt === null ? now : this.heardAt + TURN.quietMs, until: (this.heardAt ?? now) + TURN.holdMs };
+    this.held = { id, since: this.now() };
     this.step();
   }
   heard() {
-    const now = this.heardAt = this.now();
-    if (!this.held) return;
-    Object.assign(this.held, { judging: null, judgeAt: now + TURN.quietMs, until: now + TURN.holdMs });
+    this.heardAt = this.now();
+    this.step();
+  }
+  ended(finished) {
+    this.finished = finished;
     this.step();
   }
   take() {
@@ -117,46 +108,27 @@ export class HandOffHold {
     this.timer = null;
     const held = this.held;
     if (!held) return;
-    const now = this.now();
-    if (now >= held.until) {
-      this.log('released', { id: held.id });
-      return this.handOff(held.id);
-    }
-    if (held.judging === null && held.judgeAt !== null && now >= held.judgeAt) {
-      const number = held.judging = ++this.asks;
-      held.judgeAt = null;
-      this.judge((probability) => this.judged(number, probability));
-      if (this.held !== held) return;
-    }
-    this.timer = this.later(() => this.step(), Math.max(0, Math.min(held.judgeAt ?? Infinity, held.until) - now));
-  }
-  judged(number, probability) {
-    const held = this.held;
-    if (held?.judging !== number) return;
-    held.judging = null;
-    this.log('judged', { id: held.id, probability });
-    if (probability === null || probability >= TURN.complete) this.handOff(held.id);
+    const at = (this.heardAt ?? held.since) + (this.finished ? TURN.settleMs : TURN.quietMs);
+    this.timer = this.later(() => {
+      this.log('released', { id: held.id, ended: this.finished });
+      this.handOff(held.id);
+    }, Math.max(0, at - this.now()));
   }
 }
 
 let worker;
-let asks = 0;
-const verdicts = new Map();
+let taps = 0;
+const listeners = new Map();
 
 function turnWorker() {
   if (worker) return worker;
   const started = worker = new Worker(new URL('./turn-worker.js', import.meta.url), { type: 'module' });
-  started.onmessage = ({ data }) => {
-    const verdict = verdicts.get(data.ask);
-    verdicts.delete(data.ask);
-    verdict?.(data);
-  };
+  started.onmessage = ({ data }) => listeners.get(data.tap)?.(data);
   started.onerror = (event) => {
     if (worker !== started) return;
     started.terminate();
     worker = undefined;
-    for (const [ask, verdict] of verdicts) verdict({ ask, error: event.message || 'turn worker failed' });
-    verdicts.clear();
+    for (const heard of listeners.values()) heard({ error: event.message || 'turn worker failed' });
   };
   return started;
 }
@@ -165,19 +137,23 @@ export function prepareTurn() {
   turnWorker().postMessage({ load: true });
 }
 
-export async function listenForTurns(stream) {
+// `heard` receives `{ ended }` each time the speech so far starts or stops sounding like a finished turn, and `{ error }` when the judge fails.
+export async function listenForTurns(stream, heard) {
   const context = new AudioContext({ sampleRate: RATE });
   try {
     await context.audioWorklet.addModule(new URL('./turn-worklet.js', import.meta.url));
     const node = new AudioWorkletNode(context, 'turn-tap', { numberOfOutputs: 0, channelCount: 1, channelCountMode: 'explicit' });
     const { port1, port2 } = new MessageChannel();
-    turnWorker().postMessage({ audio: port1 }, [port1]);
+    const tap = ++taps;
+    listeners.set(tap, heard);
+    turnWorker().postMessage({ tap, audio: port1 }, [port1]);
     node.port.postMessage({ audio: port2 }, [port2]);
     const source = context.createMediaStreamSource(stream);
     source.connect(node);
     if (context.state === 'suspended') for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => { if (context.state === 'suspended') context.resume(); }, { once: true });
     return {
       close() {
+        listeners.delete(tap);
         source.disconnect();
         node.port.postMessage({ close: true });
         return context.close();
@@ -187,10 +163,4 @@ export async function listenForTurns(stream) {
     context.close();
     throw error;
   }
-}
-
-export function judgeTurn(heard) {
-  const ask = ++asks;
-  verdicts.set(ask, heard);
-  turnWorker().postMessage({ ask });
 }

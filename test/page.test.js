@@ -299,12 +299,10 @@ globalThis.__voiceSpeaker = {
   startSpeakerGate: async (stream, voiceprint, heard) => fakeSpeaker(stream, voiceprint, heard),
   learnVoice: async (stream, heard) => { const gate = fakeSpeaker(stream, null, heard); return { close: () => gate.close() }; },
 };
-globalThis.turnJudgements = [];
 globalThis.turnTaps = [];
 globalThis.__voiceTurn = {
   prepareTurn() {},
-  listenForTurns: async (stream) => { const tap = { stream, closed: 0, close() { this.closed++; } }; turnTaps.push(tap); return tap; },
-  judgeTurn: (heard) => (globalThis.heldTurns ? turnJudgements.push(heard) : setTimeout(() => heard({ probability: 1, ms: 0 }))),
+  listenForTurns: async (stream, heard) => { const tap = { stream, heard, closed: 0, close() { this.closed++; } }; turnTaps.push(tap); return tap; },
 };
 globalThis.spotterStarts = [];
 globalThis.__voiceStartSpotter = async (stream, heard, model) => {
@@ -1680,48 +1678,44 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result.spoken, ['Your flight leaves at noon.']);
 });
 
-test('a hand-off waits for the speech Live heard to sound finished, joining later speech under the newest delegation, or six seconds of quiet', async () => {
+test('a hand-off waits for the turn to sound ended and the transcript to settle, joining later speech under the newest delegation, or for the quiet', async () => {
   const { result, stderr } = await runPage(`
 globalThis.heldTurns = true;
 window.addEventListener('test-ready', async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const frames = () => (globalThis.delegateFrames ?? []).map(({ id, text }) => ({ id, text }));
+  const { TURN } = await import('/turn.js');
+  const ended = (value) => turnTaps[0].heard({ ended: value });
   const counts = [];
   hear('Okay. So');
   delegateTurn('item_so');
-  counts.push([frames().length, turnJudgements.length]);
-  await wait(3000);
-  counts.push([frames().length, turnJudgements.length]);
-  turnJudgements.shift()({ probability: 0.2, ms: 40 });
-  await wait(2000);
+  await wait(TURN.quietMs - 100);
+  counts.push(frames().length);
   hear(' I have an idea.');
   delegateTurn('item_idea');
-  await wait(2900);
-  counts.push([frames().length, turnJudgements.length]);
-  await wait(100);
-  counts.push([frames().length, turnJudgements.length]);
-  turnJudgements.shift()({ probability: 0.8, ms: 40 });
+  ended(true);
+  await wait(TURN.settleMs - 10);
+  counts.push(frames().length);
   await wait(10);
-  counts.push([frames().length, turnJudgements.length]);
+  counts.push(frames().length);
+  ended(false);
   hear('Just need to figure out');
   delegateTurn('item_figure');
-  await wait(3000);
-  turnJudgements.shift()({ probability: 0.1, ms: 40 });
-  await wait(2880);
-  counts.push([frames().length, turnJudgements.length]);
+  await wait(TURN.quietMs - 120);
+  counts.push(frames().length);
   await wait(120);
-  counts.push([frames().length, turnJudgements.length]);
+  counts.push(frames().length);
   hear('Is the printer busy? Fly, Corvus.');
   delegateTurn('item_printer');
   await wait(10);
-  counts.push([frames().length, turnJudgements.length]);
+  counts.push(frames().length);
   await wait(200);
   const tap = turnTaps[0];
   document.body.dataset.result = JSON.stringify({ counts, frames: frames(), tapped: tap?.stream.getAudioTracks()[0] === testMicrophoneOutput && tap.closed === 0 });
 });
 `, { virtualTime: true });
   assert.ok(result, stderr);
-  assert.deepEqual(result.counts, [[0, 0], [0, 1], [0, 0], [0, 1], [1, 0], [1, 0], [2, 0], [3, 0]]);
+  assert.deepEqual(result.counts, [0, 0, 1, 1, 2, 3]);
   assert.deepEqual(result.frames, [
     { id: 'item_idea', text: 'Okay. So I have an idea.' },
     { id: 'item_figure', text: 'Just need to figure out' },

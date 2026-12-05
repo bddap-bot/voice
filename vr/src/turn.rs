@@ -1,22 +1,16 @@
-use std::collections::VecDeque;
-use std::f64::consts::PI;
-use std::path::PathBuf;
-use std::sync::{mpsc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tract_onnx::prelude::*;
 
 use crate::speaker::Decimator;
 
-const RATE: usize = 16_000;
-/// Smart Turn reads the newest eight seconds, zero-padded in front.
-const WINDOW: usize = 8 * RATE;
-const FFT: usize = 400;
-const HOP: usize = 160;
-const BINS: usize = FFT / 2 + 1;
-const MELS: usize = 80;
-const FRAMES: usize = WINDOW / HOP;
+const FRAME: usize = 640;
 const SOURCE: &str = include_str!("../../docs/turn.js");
+/// A judge further behind the microphone than this hands off on a stale call.
+const LAG: Duration = Duration::from_millis(200);
 
 /// `name: …,` inside the page's `export const TURN = { … }`, so the page and the overlay hold a thought alike.
 fn constant(name: &str) -> f64 {
@@ -26,196 +20,236 @@ fn constant(name: &str) -> f64 {
     turn[start..start + turn[start..].find(',').unwrap()].trim().parse().unwrap_or_else(|_| panic!("turn.js: {name} is not a number"))
 }
 
-/// The quiet after the last word that releases a hand-off whose speech sounded unfinished.
-pub fn hold() -> Duration {
-    Duration::from_millis(constant("holdMs") as u64)
+/// `export const NAME = '…';` in the page's turn.js.
+fn name(constant: &str) -> &'static str {
+    let start = SOURCE.find(&format!("export const {constant} = '")).unwrap_or_else(|| panic!("turn.js has no {constant}")) + constant.len() + 17;
+    &SOURCE[start..start + SOURCE[start..].find('\'').unwrap()]
 }
 
-/// The quiet after the last word before a held hand-off is judged.
-pub fn judge_quiet() -> Duration {
+/// The quiet after the last word that releases a held hand-off the judge has not called ended.
+pub fn quiet() -> Duration {
     Duration::from_millis(constant("quietMs") as u64)
 }
 
-fn hz_to_mel(hz: f64) -> f64 {
-    if hz < 1000.0 { 3.0 * hz / 200.0 } else { 15.0 + (hz / 1000.0).ln() * 27.0 / 6.4f64.ln() }
+/// The quiet after the last word that releases a held hand-off once the judge calls the turn ended.
+pub fn settle() -> Duration {
+    Duration::from_millis(constant("settleMs") as u64)
 }
 
-fn mel_to_hz(mel: f64) -> f64 {
-    if mel < 15.0 { 200.0 * mel / 3.0 } else { 1000.0 * ((mel - 15.0) * 6.4f64.ln() / 27.0).exp() }
+/// The page's `TurnEnd`: a turn ends once speech was heard and the model calls the pause after it the end of a turn, and opens again on speech.
+pub struct TurnEnd {
+    speech: f32,
+    turn: f32,
+    speaking: bool,
+    ended: bool,
 }
 
-struct Tables {
-    window: Vec<f64>,
-    cosines: Vec<f32>,
-    sines: Vec<f32>,
-    filters: Vec<f32>,
-}
-
-/// Whisper's feature extractor: periodic Hann, 400-point frames every 160 samples, 80 Slaney mel filters to 8 kHz.
-fn tables() -> &'static Tables {
-    static TABLES: OnceLock<Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let edges: Vec<f64> = (0..MELS + 2).map(|index| mel_to_hz(hz_to_mel(8000.0) * index as f64 / (MELS + 1) as f64)).collect();
-        let mut filters = vec![0.0f32; MELS * BINS];
-        for mel in 0..MELS {
-            let (left, center, right) = (edges[mel], edges[mel + 1], edges[mel + 2]);
-            for bin in 0..BINS {
-                let hz = bin as f64 * 8000.0 / (BINS - 1) as f64;
-                let weight = ((hz - left) / (center - left)).min((right - hz) / (right - center)).max(0.0);
-                filters[mel * BINS + bin] = (weight * 2.0 / (right - left)) as f32;
-            }
-        }
-        let angle = |bin: usize, n: usize| -2.0 * PI * ((bin * n) % FFT) as f64 / FFT as f64;
-        Tables {
-            window: (0..FFT).map(|n| 0.5 - 0.5 * (2.0 * PI * n as f64 / FFT as f64).cos()).collect(),
-            cosines: (0..BINS * FFT).map(|at| angle(at / FFT, at % FFT).cos() as f32).collect(),
-            sines: (0..BINS * FFT).map(|at| angle(at / FFT, at % FFT).sin() as f32).collect(),
-            filters,
-        }
-    })
-}
-
-/// The `input_features` Smart Turn's reference inference makes of the newest eight seconds: `[MELS, FRAMES]`, row-major.
-pub fn features(samples: &[f32]) -> Vec<f32> {
-    let tables = tables();
-    let newest = &samples[samples.len().saturating_sub(WINDOW)..];
-    let mut padded = vec![0.0f64; WINDOW - newest.len()];
-    padded.extend(newest.iter().map(|&sample| sample as f64));
-    let mean = padded.iter().sum::<f64>() / WINDOW as f64;
-    let deviation = (padded.iter().map(|sample| (sample - mean).powi(2)).sum::<f64>() / WINDOW as f64 + 1e-7).sqrt();
-    let reflect = |at: isize| -> f32 {
-        let at = if at < 0 { -at } else if at >= WINDOW as isize { 2 * (WINDOW as isize - 1) - at } else { at };
-        ((padded[at as usize] - mean) / deviation) as f32
-    };
-    let mut log_mel = vec![0.0f32; MELS * FRAMES];
-    let mut frame = [0.0f32; FFT];
-    let mut power = [0.0f32; BINS];
-    for index in 0..FRAMES {
-        for (n, slot) in frame.iter_mut().enumerate() {
-            *slot = reflect((index * HOP + n) as isize - (FFT / 2) as isize) * tables.window[n] as f32;
-        }
-        for (bin, slot) in power.iter_mut().enumerate() {
-            let (cosines, sines) = (&tables.cosines[bin * FFT..(bin + 1) * FFT], &tables.sines[bin * FFT..(bin + 1) * FFT]);
-            let (mut re, mut im) = (0.0f32, 0.0f32);
-            for n in 0..FFT {
-                re += frame[n] * cosines[n];
-                im += frame[n] * sines[n];
-            }
-            *slot = re * re + im * im;
-        }
-        for mel in 0..MELS {
-            let energy: f32 = tables.filters[mel * BINS..(mel + 1) * BINS].iter().zip(&power).map(|(weight, power)| weight * power).sum();
-            log_mel[mel * FRAMES + index] = energy.max(1e-10).log10();
-        }
+impl Default for TurnEnd {
+    fn default() -> TurnEnd {
+        TurnEnd { speech: constant("speech") as f32, turn: constant("ended") as f32, speaking: false, ended: false }
     }
-    let ceiling = log_mel.iter().copied().fold(f32::NEG_INFINITY, f32::max) - 8.0;
-    log_mel.iter().map(|&value| (value.max(ceiling) + 4.0) / 4.0).collect()
 }
 
-/// Smart Turn v3: the probability that the speech so far ends a turn, from the audio alone.
+impl TurnEnd {
+    pub fn frame(&mut self, speech: f32, turn: f32) -> bool {
+        if speech >= self.speech {
+            (self.speaking, self.ended) = (true, false);
+        } else if self.speaking && turn >= self.turn {
+            (self.speaking, self.ended) = (false, true);
+        }
+        self.ended
+    }
+}
+
+/// SAVA's streaming step: 40 ms of 16 kHz audio and the state the step before returned, to P(speech) of the frame three back, P(the turn has ended) and the next state.
 pub struct Model {
     plan: TypedSimplePlan<TypedModel>,
+    initial: TVec<TValue>,
 }
 
 impl Model {
-    pub fn load(path: &std::path::Path) -> Result<Model, String> {
+    /// The page's graph in `directory`, beside the published weights it reads in place.
+    pub fn load(directory: &Path) -> Result<Model, String> {
         let failed = |error: TractError| format!("turn model: {error}");
-        let mut model = tract_onnx::onnx().model_for_path(path).map_err(failed)?;
-        // The export names its batch `s6` in every intermediate shape too, so the batch is fixed only once the graph is typed.
-        let batch = model.symbols.sym("s6");
-        model.set_input_fact(0, f32::fact([batch.to_dim(), MELS.to_dim(), FRAMES.to_dim()]).into()).map_err(failed)?;
-        let model = model.into_typed().map_err(failed)?.concretize_dims(&SymbolValues::default().with(&batch, 1)).map_err(failed)?;
-        Ok(Model { plan: model.into_optimized().map_err(failed)?.into_runnable().map_err(failed)? })
+        let model = tract_onnx::onnx().model_for_path(directory.join(name("GRAPH"))).map_err(failed)?.into_optimized().map_err(failed)?;
+        for input in 1..model.inputs.len() {
+            let (state, next) = (&model.node(model.inputs[input].node).name, model.outlet_label(model.outputs[input + 1]).unwrap_or_default());
+            if next != format!("{state}_next") {
+                return Err(format!("turn model: output {next} does not carry state {state}"));
+            }
+        }
+        let initial = (1..model.inputs.len())
+            .map(|input| {
+                let fact = model.input_fact(input).map_err(failed)?;
+                let shape = fact.shape.as_concrete().ok_or("turn model: a state of unknown shape")?;
+                Ok(Tensor::zero_dt(fact.datum_type, shape).map_err(failed)?.into())
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Model { plan: model.into_runnable().map_err(failed)?, initial })
     }
 
-    pub fn complete(&self, samples: &[f32]) -> Result<f32, String> {
-        let failed = |error: TractError| format!("turn model: {error}");
-        let input = Tensor::from_shape(&[1, MELS, FRAMES], &features(samples)).map_err(failed)?;
-        let output = self.plan.run(tvec!(input.into())).map_err(failed)?;
-        Ok(output[0].as_slice::<f32>().map_err(failed)?[0])
+    pub fn stream(&self) -> Stream<'_> {
+        Stream { model: self, state: self.initial.clone(), pending: Vec::new(), end: TurnEnd::default() }
     }
 }
 
-/// `voice-vr turn <audio> <seconds>...`: the judgement of a recording (mono 32-bit float at 16 kHz) cut at each time, and how long each took.
+/// One stream through the model, as the page's `turnStream`.
+pub struct Stream<'a> {
+    model: &'a Model,
+    state: TVec<TValue>,
+    pending: Vec<f32>,
+    end: TurnEnd,
+}
+
+/// One 40 ms frame's verdicts.
+pub struct Frame {
+    pub speech: f32,
+    pub turn: f32,
+    pub ended: bool,
+}
+
+impl Stream<'_> {
+    pub fn push(&mut self, samples: &[f32]) -> Result<Vec<Frame>, String> {
+        let failed = |error: TractError| format!("turn model: {error}");
+        self.pending.extend_from_slice(samples);
+        let mut frames = Vec::new();
+        let whole = self.pending.len() - self.pending.len() % FRAME;
+        for chunk in self.pending[..whole].chunks_exact(FRAME) {
+            let mut inputs: TVec<TValue> = tvec!(Tensor::from_shape(&[1, FRAME], chunk).map_err(failed)?.into());
+            inputs.extend(self.state.iter().cloned());
+            let mut outputs = self.model.plan.run(inputs).map_err(failed)?;
+            let speech = outputs[0].as_slice::<f32>().map_err(failed)?[0];
+            let turn = outputs[1].as_slice::<f32>().map_err(failed)?[0];
+            self.state = outputs.drain(2..).collect();
+            frames.push(Frame { speech, turn, ended: self.end.frame(speech, turn) });
+        }
+        self.pending.drain(..whole);
+        Ok(frames)
+    }
+}
+
+/// `voice-vr turn <audio>`: each 40 ms frame of a recording (mono 32-bit float at 16 kHz) as the judge hears it, then the time each frame took.
 pub fn replay(args: &[String]) -> Result<(), String> {
-    let [audio, cuts @ ..] = args else { return Err("usage: voice-vr turn <audio.f32> <seconds>...".into()) };
+    let [audio] = args else { return Err("usage: voice-vr turn <audio.f32>".into()) };
     let model = Model::load(&std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or("VOICE_VR_TURN_MODEL is not set")?)?;
     let bytes = std::fs::read(audio).map_err(|error| format!("{audio}: {error}"))?;
     let samples: Vec<f32> = crate::audio::floats(&bytes).collect();
-    for cut in cuts {
-        let seconds: f64 = cut.parse().map_err(|_| format!("{cut}: not a time in seconds"))?;
+    let mut stream = model.stream();
+    let mut took = Vec::new();
+    for (index, chunk) in samples.chunks_exact(FRAME).enumerate() {
         let started = Instant::now();
-        let probability = model.complete(&samples[..((seconds * RATE as f64) as usize).min(samples.len())])?;
-        println!("{seconds} {probability:.4} {} ms", started.elapsed().as_millis());
+        let frame = stream.push(chunk)?.pop().ok_or("a whole frame gave no verdict")?;
+        took.push(started.elapsed().as_secs_f64() * 1000.0);
+        println!("{index} {:.4} {:.4} {}", frame.speech, frame.turn, u8::from(frame.ended));
     }
+    took.sort_by(f64::total_cmp);
+    let at = |share: f64| took.get(((took.len() as f64 - 1.0) * share).round() as usize).copied().unwrap_or(f64::NAN);
+    println!("ms per frame: p50 {:.2} p95 {:.2} max {:.2} over {} frames", at(0.5), at(0.95), at(1.0), took.len());
     Ok(())
 }
 
-/// What Live heard of the microphone, at the model's rate, newest eight seconds.
-pub struct Tail {
+/// What a tap hears, under the number of the session it belongs to: a session that has ended may still send a frame or two.
+enum Heard {
+    Start(u64),
+    Audio(u64, Instant, Vec<f32>),
+}
+
+/// The judge's tap on one session's microphone, as Live hears it: at the model's rate.
+pub struct Tap {
     decimator: Decimator,
-    decimated: Vec<f32>,
-    samples: VecDeque<f32>,
+    heard: mpsc::Sender<Heard>,
+    session: u64,
 }
 
-impl Default for Tail {
-    fn default() -> Tail {
-        Tail { decimator: Decimator::new(), decimated: Vec::new(), samples: VecDeque::with_capacity(WINDOW) }
-    }
-}
-
-impl Tail {
+impl Tap {
     pub fn push(&mut self, frame: &[f32]) {
-        self.decimated.clear();
-        self.decimator.push(frame, &mut self.decimated);
-        self.samples.extend(&self.decimated);
-        let excess = self.samples.len().saturating_sub(WINDOW);
-        self.samples.drain(..excess);
-    }
-
-    pub fn snapshot(&self) -> Vec<f32> {
-        self.samples.iter().copied().collect()
+        let mut decimated = Vec::new();
+        self.decimator.push(frame, &mut decimated);
+        let _ = self.heard.send(Heard::Audio(self.session, Instant::now(), decimated));
     }
 }
 
-/// Smart Turn on its own thread, so a verdict never holds up a rendered frame; each verdict answers the ask with its number.
+/// SAVA on its own thread, streaming what Live hears, so a verdict never holds up a rendered frame; it reports each change of whether the turn has ended.
 pub struct Judge {
-    asks: mpsc::Sender<(u64, Vec<f32>)>,
-    verdicts: mpsc::Receiver<(u64, Result<f32, String>)>,
+    heard: mpsc::Sender<Heard>,
+    calls: mpsc::Receiver<bool>,
+    sessions: AtomicU64,
 }
 
 impl Judge {
     pub fn start() -> Judge {
-        let (asks, asked) = mpsc::channel::<(u64, Vec<f32>)>();
-        let (answer, verdicts) = mpsc::channel();
+        let (heard, hearing) = mpsc::channel::<Heard>();
+        let (call, calls) = mpsc::channel();
         std::thread::spawn(move || {
             let started = Instant::now();
-            let model = std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or_else(|| "VOICE_VR_TURN_MODEL is not set".to_owned()).and_then(|path| Model::load(&path));
-            match &model {
-                Ok(_) => tracing::info!("turn model loaded in {:.1} s", started.elapsed().as_secs_f32()),
-                Err(error) => tracing::warn!("{error}: every pause ends a thought"),
-            }
-            while let Ok((number, audio)) = asked.recv() {
-                let started = Instant::now();
-                let verdict = model.as_ref().map_err(Clone::clone).and_then(|model| model.complete(&audio));
-                if let Ok(probability) = verdict {
-                    tracing::info!("turn verdict {number}: {probability:.2} in {} ms", started.elapsed().as_millis());
-                }
-                if answer.send((number, verdict)).is_err() {
-                    return;
+            let model = match std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or_else(|| "VOICE_VR_TURN_MODEL is not set".to_owned()).and_then(|path| Model::load(&path)) {
+                Ok(model) => model,
+                Err(error) => return tracing::warn!("{error}: every hand-off waits for the quiet"),
+            };
+            tracing::info!("turn model loaded in {:.1} s", started.elapsed().as_secs_f32());
+            let mut stream = None;
+            let mut current = 0;
+            let mut ended = false;
+            let mut behind = false;
+            while let Ok(heard) = hearing.recv() {
+                let samples = match heard {
+                    Heard::Start(session) => {
+                        current = session;
+                        stream = Some(model.stream());
+                        ended = false;
+                        if call.send(false).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    Heard::Audio(session, at, samples) if session == current => {
+                        let lag = at.elapsed();
+                        if (lag > LAG) != behind {
+                            behind = lag > LAG;
+                            tracing::warn!("the turn judge {} the microphone: {} ms behind", if behind { "has fallen behind" } else { "has caught up with" }, lag.as_millis());
+                        }
+                        samples
+                    }
+                    Heard::Audio(..) => continue,
+                };
+                let Some(live) = &mut stream else { continue };
+                let frames = match live.push(&samples) {
+                    Ok(frames) => frames,
+                    Err(error) => {
+                        tracing::warn!("{error}: hand-offs wait for the quiet until the next session");
+                        stream = None;
+                        ended = false;
+                        if call.send(false).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                for frame in frames {
+                    if frame.ended == ended {
+                        continue;
+                    }
+                    ended = frame.ended;
+                    tracing::info!("turn {}", if ended { "ended" } else { "open" });
+                    if call.send(ended).is_err() {
+                        return;
+                    }
                 }
             }
         });
-        Judge { asks, verdicts }
+        Judge { heard, calls, sessions: AtomicU64::new(0) }
     }
 
-    pub fn ask(&self, number: u64, audio: Vec<f32>) {
-        let _ = self.asks.send((number, audio));
+    /// A tap on a new session's microphone: its stream starts from silence.
+    pub fn tap(&self) -> Tap {
+        let session = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.heard.send(Heard::Start(session));
+        Tap { decimator: Decimator::new(), heard: self.heard.clone(), session }
     }
 
-    /// Each answered ask: whether its speech ends a thought; a model that cannot judge lets every pause end one.
-    pub fn verdicts(&self) -> Vec<(u64, bool)> {
-        self.verdicts.try_iter().map(|(number, verdict)| (number, verdict.map_or(true, |probability| probability >= constant("complete") as f32))).collect()
+    /// Each change since the last call of whether the turn has ended.
+    pub fn calls(&self) -> Vec<bool> {
+        self.calls.try_iter().collect()
     }
 }
 
@@ -225,40 +259,43 @@ mod tests {
 
     fn speech(name: &str) -> Vec<f32> {
         let directory = std::env::var("VOICE_VR_SPEECH").expect("VOICE_VR_SPEECH names the recorded speech");
-        let bytes = std::fs::read(format!("{directory}/{name}.f32")).unwrap();
-        let captured: Vec<f32> = bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect();
-        captured.iter().step_by(crate::speaker::DECIMATION).copied().collect()
+        let bytes = std::fs::read(format!("{directory}/{name}.16k.f32")).unwrap();
+        bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect()
     }
 
-    /// The page's judgements of the same cuts of the same recordings, from `vr/golden/turn.json`.
+    /// The page's verdicts on the same recordings, from `vr/golden/turn.json`.
     #[test]
-    fn the_overlay_scores_speech_as_the_page_does() {
-        let model = Model::load(std::path::Path::new(&std::env::var("VOICE_VR_TURN_MODEL").expect("VOICE_VR_TURN_MODEL names the model"))).unwrap();
+    fn the_overlay_hears_speech_as_the_page_does() {
+        let model = Model::load(Path::new(&std::env::var("VOICE_VR_TURN_MODEL").expect("VOICE_VR_TURN_MODEL names the model"))).unwrap();
         let golden: serde_json::Value = serde_json::from_str(include_str!("../golden/turn.json")).unwrap();
-        let judgements = golden["judgements"].as_array().unwrap();
-        assert!(!judgements.is_empty());
-        for judgement in judgements {
-            let (name, seconds, page) = (judgement["name"].as_str().unwrap(), judgement["seconds"].as_f64().unwrap(), judgement["probability"].as_f64().unwrap() as f32);
-            let clip = speech(name);
-            let probability = model.complete(&clip[..(seconds * RATE as f64) as usize]).unwrap();
-            eprintln!("{name} at {seconds} s: {probability:.4}, page {page:.4}");
-            assert!((probability - page).abs() < 0.01, "{name} at {seconds} s: {probability} against the page's {page}");
+        let clips = golden["clips"].as_array().unwrap();
+        assert!(!clips.is_empty());
+        for clip in clips {
+            let name = clip["name"].as_str().unwrap();
+            let frames = model.stream().push(&speech(name)).unwrap();
+            let page = clip["frames"].as_array().unwrap();
+            assert_eq!(frames.len(), page.len(), "{name}");
+            for (index, (frame, page)) in frames.iter().zip(page).enumerate() {
+                let (speech, turn, ended) = (page[0].as_f64().unwrap() as f32, page[1].as_f64().unwrap() as f32, page[2].as_u64().unwrap() == 1);
+                assert!((frame.speech - speech).abs() < 0.01 && (frame.turn - turn).abs() < 0.01, "{name} frame {index}: {} {} against the page's {speech} {turn}", frame.speech, frame.turn);
+                assert_eq!(frame.ended, ended, "{name} frame {index}");
+            }
         }
     }
 
     #[test]
     fn the_page_constants_parse() {
-        assert_eq!((hold(), judge_quiet(), constant("complete")), (Duration::from_secs(6), Duration::from_secs(3), 0.5));
+        assert_eq!((quiet(), settle(), constant("speech"), constant("ended"), name("GRAPH")), (Duration::from_secs(3), Duration::from_secs(1), 0.5, 0.9, "sava.onnx"));
     }
 
     #[test]
-    fn the_tail_keeps_the_newest_eight_seconds_at_the_model_rate() {
-        let mut tail = Tail::default();
-        for _ in 0..500 {
-            tail.push(&[0.25; 960]);
-        }
-        let snapshot = tail.snapshot();
-        assert_eq!(snapshot.len(), WINDOW);
-        assert!((snapshot[WINDOW - 1] - 0.25).abs() < 1e-3);
+    fn a_turn_ends_once_speech_was_heard_and_opens_again_on_speech() {
+        let mut end = TurnEnd::default();
+        assert!(!end.frame(0.1, 0.99), "no turn ends before any speech");
+        assert!(!end.frame(0.9, 0.1));
+        assert!(!end.frame(0.2, 0.89));
+        assert!(end.frame(0.2, 0.9));
+        assert!(end.frame(0.2, 0.1), "an ended turn stays ended through the quiet");
+        assert!(!end.frame(0.5, 0.1));
     }
 }

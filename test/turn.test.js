@@ -1,24 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { WhisperFeatureExtractor } from '@huggingface/transformers';
-import { HandOffHold, RATE, TURN, WINDOW, features } from '../docs/turn.js';
+import { HandOffHold, TURN, TurnEnd } from '../docs/turn.js';
 
-test('features match transformers WhisperFeatureExtractor on the normalized, front-padded eight seconds', async () => {
-  const extractor = new WhisperFeatureExtractor({ feature_size: 80, sampling_rate: RATE, hop_length: 160, chunk_length: 8, n_fft: 400, n_samples: WINDOW, nb_max_frames: 800, padding_value: 0, return_attention_mask: false });
-  for (const seconds of [5, 9]) {
-    const audio = Float32Array.from({ length: seconds * RATE }, (_, index) => 0.3 * Math.sin(index * 0.05) * Math.sin(index * 0.0007) + 0.05 * Math.sin(index * 12.9898) * Math.cos(index * 78.233));
-    const padded = new Float64Array(WINDOW);
-    const newest = audio.subarray(Math.max(0, audio.length - WINDOW));
-    padded.set(newest, WINDOW - newest.length);
-    const mean = padded.reduce((sum, value) => sum + value, 0) / WINDOW;
-    const deviation = Math.sqrt(padded.reduce((sum, value) => sum + (value - mean) ** 2, 0) / WINDOW + 1e-7);
-    const reference = (await extractor(Float32Array.from(padded, (value) => (value - mean) / deviation))).input_features.data;
-    const ours = features(audio);
-    assert.equal(ours.length, reference.length);
-    let worst = 0;
-    for (let index = 0; index < ours.length; index++) worst = Math.max(worst, Math.abs(ours[index] - reference[index]));
-    assert.ok(worst < 1e-3, `${seconds} s: worst difference ${worst}`);
-  }
+test('a turn ends once speech has been heard and the model calls it ended, and opens again on speech', () => {
+  const end = new TurnEnd();
+  assert.equal(end.frame(0.1, 0.99), false, 'no turn ends before any speech');
+  assert.equal(end.frame(0.9, 0.1), false);
+  assert.equal(end.frame(0.2, TURN.ended - 0.01), false, 'a pause the model hears as unfinished keeps the turn open');
+  assert.equal(end.frame(0.2, TURN.ended), true);
+  assert.equal(end.frame(0.2, 0.1), true, 'an ended turn stays ended through the quiet');
+  assert.equal(end.frame(TURN.speech, 0.1), false);
 });
 
 function fixture() {
@@ -26,7 +17,6 @@ function fixture() {
   const f = {
     now: 0,
     sent: [],
-    asks: [],
     hold: null,
     wait(ms) {
       const end = f.now + ms;
@@ -39,11 +29,9 @@ function fixture() {
       }
       f.now = end;
     },
-    judged(probability) { f.asks.pop()(probability); },
   };
   f.hold = new HandOffHold({
     handOff: (id) => { f.hold.clear(); f.sent.push(id); },
-    judge: (verdict) => f.asks.push(verdict),
     now: () => f.now,
     later: (run, ms) => { const timer = { at: f.now + ms, run }; timers.add(timer); return timer; },
     cancel: (timer) => timers.delete(timer),
@@ -51,88 +39,69 @@ function fixture() {
   return f;
 }
 
-test('a finished thought goes once judged after the quiet', () => {
+test('an ended turn goes once the transcript settles', () => {
   const f = fixture();
   f.hold.heard();
   f.hold.due('item_size', true);
-  f.wait(TURN.quietMs - 1);
-  assert.equal(f.asks.length, 0, 'speech is judged only after a quiet');
-  f.wait(1);
+  f.hold.ended(true);
+  f.wait(TURN.settleMs - 1);
   assert.deepEqual(f.sent, []);
-  f.judged(0.9);
+  f.wait(1);
   assert.deepEqual(f.sent, ['item_size']);
 });
 
-test('a pause between sentences shorter than the quiet keeps one request', () => {
+test('a word of the transcript arriving after the turn ended pushes the hand-off back by the settle', () => {
   const f = fixture();
   f.hold.heard();
+  f.hold.ended(true);
   f.hold.due('item_check', true);
-  f.wait(TURN.quietMs - 500);
-  assert.equal(f.asks.length, 0, 'the first sentence is not judged within the pause');
+  f.wait(TURN.settleMs - 200);
   f.hold.heard();
-  f.hold.due('item_when', true);
-  f.wait(TURN.quietMs);
-  f.judged(0.9);
-  assert.deepEqual(f.sent, ['item_when']);
-});
-
-test('an unfinished thought waits for more speech and goes under the newest delegation', () => {
-  const f = fixture();
-  f.hold.heard();
-  f.hold.due('item_so', true);
-  f.wait(TURN.quietMs);
-  f.judged(0.1);
-  f.wait(TURN.holdMs - TURN.quietMs - 1000);
-  f.hold.heard();
-  f.hold.due('item_idea', true);
-  f.wait(TURN.quietMs - 1);
-  assert.equal(f.asks.length, 0, 'renewed speech is judged after a quiet');
+  f.wait(TURN.settleMs - 1);
+  assert.deepEqual(f.sent, []);
   f.wait(1);
-  f.judged(TURN.complete);
-  assert.deepEqual(f.sent, ['item_idea']);
+  assert.deepEqual(f.sent, ['item_check']);
 });
 
-test('an unfinished thought goes after the hold of quiet', () => {
+test('a turn the model never calls ended goes after the quiet', () => {
   const f = fixture();
   f.hold.heard();
   f.hold.due('item_figure', true);
-  f.wait(TURN.quietMs);
-  f.judged(0.2);
-  f.wait(TURN.holdMs - TURN.quietMs - 1);
+  f.wait(TURN.quietMs - 1);
   assert.deepEqual(f.sent, []);
   f.wait(1);
   assert.deepEqual(f.sent, ['item_figure']);
 });
 
-test('a judgement of speech that went on is dropped', () => {
+test('speech resuming before the settle keeps one request under the newest delegation', () => {
   const f = fixture();
   f.hold.heard();
-  f.hold.due('item_showing', true);
-  f.wait(TURN.quietMs);
-  const stale = f.asks.pop();
+  f.hold.due('item_so', true);
+  f.hold.ended(true);
+  f.wait(TURN.settleMs - 100);
+  f.hold.ended(false);
   f.hold.heard();
-  stale(0.9);
+  f.hold.due('item_idea', true);
+  f.wait(TURN.quietMs - 1);
   assert.deepEqual(f.sent, []);
-  f.wait(TURN.quietMs);
-  f.judged(0.9);
-  assert.deepEqual(f.sent, ['item_showing']);
+  f.hold.ended(true);
+  f.wait(0);
+  assert.deepEqual(f.sent, ['item_idea'], 'the transcript has been quiet past the settle already');
 });
 
-test('the page\'s own turn id never replaces a delegation id, and a failed judgement ends the thought', () => {
+test('the page\'s own turn id never replaces a delegation id', () => {
   const f = fixture();
   f.hold.due('item_a', true);
   f.hold.due('turn_b', false);
-  f.judged(null);
+  f.wait(TURN.quietMs);
   assert.deepEqual(f.sent, ['item_a']);
 });
 
-test('the hold counts from the last word heard before the hand-off came due', () => {
+test('the quiet counts from the last word heard before the hand-off came due', () => {
   const f = fixture();
   f.hold.heard();
-  f.wait(TURN.quietMs);
+  f.wait(TURN.quietMs - 1);
   f.hold.due('turn_late', false);
-  f.judged(0.1);
-  f.wait(TURN.holdMs - TURN.quietMs - 1);
   assert.deepEqual(f.sent, []);
   f.wait(1);
   assert.deepEqual(f.sent, ['turn_late']);

@@ -171,7 +171,7 @@ impl Voice {
     pub fn summon(&mut self) {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
-        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone());
+        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap());
         self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub: Hub::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
@@ -230,7 +230,7 @@ impl Voice {
     /// Takes the session's news into the trace, and goes dormant on the sign-off, inactivity, or a session ended from the other side.
     pub fn step(&mut self) {
         self.take_reports();
-        let verdicts = self.judge.verdicts();
+        let calls = self.judge.calls();
         let Some(awake) = &mut self.awake else { return };
         if let Some(failed) = awake.failed {
             if failed.elapsed() >= FAILED_HOLD {
@@ -238,8 +238,8 @@ impl Voice {
             }
             return;
         }
-        for (number, complete) in verdicts {
-            awake.hub.judged(number, complete, &mut self.trace, Instant::now());
+        for finished in calls {
+            awake.hub.turn_ended(finished);
         }
         let sign_off = &identity().sign_off;
         let mut ended = None;
@@ -304,7 +304,7 @@ impl Voice {
                         tracing::info!("reopening the session with the conversation");
                         awake.hub.renewing = true;
                         awake.reopened = Some(Instant::now());
-                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone());
+                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap());
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }
@@ -317,9 +317,6 @@ impl Voice {
             awake.session.listen_for_quiet();
         }
         awake.hub.step(&mut self.trace, Instant::now(), awake.session.quiet(hub::TURN_QUIET));
-        if let Some(number) = awake.hub.take_ask() {
-            self.judge.ask(number, awake.session.heard());
-        }
         for command in awake.hub.drain() {
             awake.session.send(command);
         }

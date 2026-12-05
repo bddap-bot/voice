@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -7,7 +6,7 @@ use serde_json::{json, Value};
 
 use crate::conversation::Trace;
 use crate::identity::{closes, for_hub, identity};
-use crate::turn::{hold, judge_quiet};
+use crate::turn::{quiet, settle};
 
 /// How long after a request closed with the hand-off phrase the page sends it itself, and after any quiet starts it ends with nothing held or awaiting the hub.
 const UNANSWERED: Duration = Duration::from_secs(3);
@@ -240,7 +239,8 @@ pub struct Hub {
     display: Option<Display>,
     held: Option<Held>,
     heard_at: Option<Instant>,
-    ask: Option<u64>,
+    /// Whether the turn judge hears the speech so far as a finished turn.
+    finished: bool,
     watch: ReplyWatch,
     call_quiet: Option<CallQuiet>,
     model_turn_open: bool,
@@ -269,9 +269,7 @@ struct CallQuiet {
 /// A hand-off waiting for the speech to finish its thought.
 struct Held {
     id: String,
-    judging: Option<u64>,
-    judge_at: Option<Instant>,
-    until: Instant,
+    since: Instant,
 }
 
 fn has_word(text: &str) -> bool {
@@ -320,7 +318,7 @@ impl Hub {
         }
     }
 
-    /// A hand-off is due: it waits for the speech so far to be judged, and a later one joins a hand-off already held, under Live's newest id.
+    /// A hand-off is due: it waits for the turn to end, and a later one joins a hand-off already held, under Live's newest id.
     fn due(&mut self, id: String, now: Instant) {
         match &mut self.held {
             Some(held) => {
@@ -328,39 +326,13 @@ impl Hub {
                     held.id = id;
                 }
             }
-            None => {
-                self.held = Some(Held { id, judging: None, judge_at: Some(self.heard_at.map_or(now, |at| at + judge_quiet())), until: self.heard_at.unwrap_or(now) + hold() });
-                self.judge(now);
-            }
+            None => self.held = Some(Held { id, since: now }),
         }
     }
 
-    fn judge(&mut self, now: Instant) {
-        static ASKS: AtomicU64 = AtomicU64::new(0);
-        let Some(held) = &mut self.held else { return };
-        if held.judging.is_none() && held.judge_at.is_some_and(|at| now >= at) {
-            let number = ASKS.fetch_add(1, Ordering::Relaxed);
-            held.judging = Some(number);
-            held.judge_at = None;
-            self.ask = Some(number);
-        }
-    }
-
-    /// The number of a judgement to make now of the speech Live heard, once.
-    pub fn take_ask(&mut self) -> Option<u64> {
-        self.ask.take()
-    }
-
-    /// A judgement of the held hand-off's speech: a finished thought goes now, an unfinished one waits for more speech or `hold()` of quiet.
-    pub fn judged(&mut self, number: u64, complete: bool, trace: &mut Trace, now: Instant) {
-        let Some(held) = self.held.as_mut().filter(|held| held.judging == Some(number)) else { return };
-        held.judging = None;
-        if complete {
-            let id = held.id.clone();
-            self.hand_off(&id, trace, now);
-        } else {
-            tracing::info!("holding {}: the thought sounds unfinished", held.id);
-        }
+    /// The turn judge's newest call: whether the speech so far sounds like a finished turn.
+    pub fn turn_ended(&mut self, finished: bool) {
+        self.finished = finished;
     }
 
     fn hand_off(&mut self, id: &str, trace: &mut Trace, now: Instant) {
@@ -409,11 +381,6 @@ impl Hub {
             self.watch.missed("user spoke", now, &mut self.log);
             self.nudge = false;
             self.heard_at = Some(now);
-            if let Some(held) = &mut self.held {
-                held.judging = None;
-                held.judge_at = Some(now + judge_quiet());
-                held.until = now + hold();
-            }
         }
         self.request_end = (trace.ends_request() && !self.sleeping).then_some(if self.held.is_some() { now } else { now + UNANSWERED });
         if !has_word(delta) {
@@ -701,10 +668,10 @@ impl Hub {
             let id = self.held.take().map_or_else(|| format!("turn_{}", stamp()), |held| held.id);
             self.hand_off(&id, trace, now);
         }
-        self.judge(now);
-        if let Some(held) = self.held.as_ref().filter(|held| now >= held.until) {
+        let wait = if self.finished { settle() } else { crate::turn::quiet() };
+        if let Some(held) = self.held.as_ref().filter(|held| now >= self.heard_at.unwrap_or(held.since) + wait) {
             let id = held.id.clone();
-            tracing::info!("handing off {id}: {} s of quiet after an unfinished thought", hold().as_secs());
+            tracing::info!("handing off {id}: {} ms of quiet after {}", wait.as_millis(), if self.finished { "the turn ended" } else { "the last word" });
             self.hand_off(&id, trace, now);
         }
     }
@@ -724,30 +691,22 @@ mod tests {
         now: Instant,
         out: Vec<Command>,
         listens: usize,
-        /// The judge's answer to every ask, or `None` to leave asks in `asks` for the test to answer.
-        verdict: Option<bool>,
-        asks: Vec<u64>,
+        /// Whether a delegation lets the quiet that releases a held hand-off pass.
+        waits: bool,
     }
 
     impl Fixture {
         fn new() -> Fixture {
             let mut trace = Trace::default();
             trace.opened(WINDOW, 0);
-            Fixture { hub: Hub::default(), trace, now: Instant::now(), out: Vec::new(), listens: 0, verdict: Some(true), asks: Vec::new() }
+            Fixture { hub: Hub::default(), trace, now: Instant::now(), out: Vec::new(), listens: 0, waits: true }
         }
         fn collect(&mut self) {
-            if let Some(number) = self.hub.take_ask() {
-                match self.verdict {
-                    Some(complete) => self.hub.judged(number, complete, &mut self.trace, self.now),
-                    None => self.asks.push(number),
-                }
-            }
             self.out.extend(self.hub.drain());
             self.listens += usize::from(self.hub.take_listen());
         }
-        fn judged(&mut self, complete: bool) {
-            let number = self.asks.pop().expect("an ask to answer");
-            self.hub.judged(number, complete, &mut self.trace, self.now);
+        fn ended(&mut self, finished: bool) {
+            self.hub.turn_ended(finished);
             self.collect();
         }
         fn hear(&mut self, delta: &str) {
@@ -764,12 +723,12 @@ mod tests {
             self.hub.spoke(self.now);
             self.collect();
         }
-        /// Live delegates; a fixture that answers every ask lets the quiet that precedes the judgement pass.
+        /// Live delegates; a fixture that waits lets the quiet that releases a held hand-off pass.
         fn delegate(&mut self, id: &str) {
             self.hub.delegated(id, &mut self.trace, self.now);
             self.collect();
-            if self.verdict.is_some() && self.hub.held.is_some() {
-                self.wait(judge_quiet(), false);
+            if self.waits && self.hub.held.is_some() {
+                self.wait(quiet(), false);
             }
         }
         fn reply(&mut self, value: Value) {
@@ -816,7 +775,7 @@ mod tests {
         f.speak("My labor");
         f.hear(" for now.");
         assert!(!f.hub.silenced(), "the rest of a closing after the model began its sign-off");
-        f.wait(hold(), false);
+        f.wait(quiet(), false);
         assert!(f.frames("delegate").is_empty(), "the page's own hand-off of a closing is dropped");
     }
 
@@ -829,7 +788,7 @@ mod tests {
         let mut f = Fixture::new();
         f.hub.model_turn(true);
         f.hear("I'm curious about the compression experiments.");
-        f.wait(judge_quiet(), false);
+        f.wait(quiet(), false);
         let id = f.frames("delegate")[0]["id"].as_str().unwrap().to_owned();
         f.speak("Which ones do you mean?");
         f.reply(reply(&id, "compression", &["Seventeen runs finished."]));
@@ -850,7 +809,7 @@ mod tests {
             let mut f = Fixture::new();
             f.hub.model_turn(true);
             f.hear("I'm curious about the compression experiments.");
-            f.wait(judge_quiet(), false);
+            f.wait(quiet(), false);
             let id = f.frames("delegate")[0]["id"].as_str().unwrap().to_owned();
             f.reply(reply(&id, "compression", &["Seventeen runs finished."]));
             match end {
@@ -1153,7 +1112,7 @@ mod tests {
         f.hear("What time is my flight, Corvus?");
         f.speak("Your flight leaves at noon.");
         assert!(!f.hub.silenced(), "a question that ends with the name is no hand-off, and while the hub owes a reply the model's answer is played");
-        f.wait(judge_quiet(), false);
+        f.wait(quiet(), false);
         let frames = f.frames("delegate");
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[1]["text"], "What time is my flight, Corvus?");
@@ -1360,78 +1319,59 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_thought_goes_once_judged_after_the_quiet() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
+    fn an_ended_turn_goes_once_the_transcript_settles() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
         f.hear("How big is it?");
         f.delegate("item_size");
-        f.wait(judge_quiet() - Duration::from_millis(1), false);
-        assert!(f.asks.is_empty(), "speech is judged only after a quiet");
+        f.ended(true);
+        f.wait(settle() - Duration::from_millis(1), false);
+        assert!(f.frames("delegate").is_empty());
         f.wait(Duration::from_millis(1), false);
-        assert!(f.frames("delegate").is_empty(), "nothing goes before the judgement");
-        f.judged(true);
-        assert_eq!(f.frames("delegate"), [json!({ "id": "item_size", "text": "How big is it?", "context": [], "duration_ms": judge_quiet().as_millis() as u64 })]);
+        assert_eq!(f.frames("delegate"), [json!({ "id": "item_size", "text": "How big is it?", "context": [], "duration_ms": settle().as_millis() as u64 })]);
     }
 
     #[test]
-    fn a_pause_between_sentences_shorter_than_the_quiet_keeps_one_request() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
-        f.hear("Check on the backup job.");
+    fn a_word_arriving_after_the_turn_ended_pushes_the_hand_off_back_by_the_settle() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
+        f.hear("Check on the backup");
+        f.ended(true);
         f.delegate("item_check");
-        f.wait(judge_quiet() - Duration::from_millis(500), false);
-        assert!(f.asks.is_empty(), "the first sentence is not judged within the pause");
-        f.hear(" And tell me when it last finished.");
-        f.delegate("item_when");
-        f.wait(judge_quiet(), false);
-        f.judged(true);
-        let frames = f.frames("delegate");
-        assert_eq!(frames.len(), 1);
-        assert_eq!((frames[0]["id"].as_str(), frames[0]["text"].as_str()), (Some("item_when"), Some("Check on the backup job. And tell me when it last finished.")));
+        f.wait(settle() - Duration::from_millis(200), false);
+        f.hear(" job.");
+        f.wait(settle() - Duration::from_millis(1), false);
+        assert!(f.frames("delegate").is_empty());
+        f.wait(Duration::from_millis(1), false);
+        assert_eq!(f.frames("delegate")[0]["text"], "Check on the backup job.");
     }
 
     #[test]
-    fn an_unfinished_thought_waits_and_goes_whole_under_lives_newest_id() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
+    fn speech_resuming_before_the_settle_keeps_one_request_under_lives_newest_id() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
         f.hear("Okay. So");
         f.delegate("item_so");
-        f.wait(judge_quiet(), false);
-        f.judged(false);
-        f.wait(hold() - judge_quiet() - Duration::from_secs(1), false);
+        f.ended(true);
+        f.wait(settle() - Duration::from_millis(100), false);
+        f.ended(false);
         f.hear(" I have an idea.");
         f.delegate("item_idea");
-        f.wait(judge_quiet() - Duration::from_millis(1), false);
-        assert!(f.asks.is_empty(), "renewed speech is judged after a quiet");
+        f.wait(quiet() - Duration::from_millis(1), false);
+        assert!(f.frames("delegate").is_empty());
+        f.ended(true);
         f.wait(Duration::from_millis(1), false);
-        f.judged(true);
         let frames = f.frames("delegate");
         assert_eq!(frames.len(), 1);
         assert_eq!((frames[0]["id"].as_str(), frames[0]["text"].as_str()), (Some("item_idea"), Some("Okay. So I have an idea.")));
     }
 
     #[test]
-    fn an_unfinished_thought_goes_after_the_hold_of_quiet() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
+    fn a_turn_the_judge_never_calls_ended_goes_after_the_quiet() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
         f.hear("Just need to figure out");
         f.delegate("item_figure");
-        f.wait(judge_quiet(), false);
-        f.judged(false);
-        f.wait(hold() - judge_quiet() - Duration::from_millis(1), false);
+        f.wait(quiet() - Duration::from_millis(1), false);
         assert!(f.frames("delegate").is_empty());
         f.wait(Duration::from_millis(1), false);
         assert_eq!(f.frames("delegate")[0]["text"], "Just need to figure out");
-    }
-
-    #[test]
-    fn a_judgement_of_speech_that_went_on_is_dropped() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
-        f.hear("Can you try showing");
-        f.delegate("item_showing");
-        f.wait(judge_quiet(), false);
-        f.hear(" me the doodad?");
-        f.judged(true);
-        assert!(f.frames("delegate").is_empty(), "the verdict was on speech that has since continued");
-        f.wait(judge_quiet(), false);
-        f.judged(true);
-        assert_eq!(f.frames("delegate")[0]["text"], "Can you try showing me the doodad?");
     }
 
     #[test]
@@ -1439,11 +1379,9 @@ mod tests {
         let mut f = Fixture::new();
         f.hear("Grow the trees.");
         f.delegate("item_trees");
-        f.verdict = None;
+        f.waits = false;
         f.hear(" When I pick it back up");
-        f.wait(judge_quiet(), false);
-        f.judged(false);
-        f.wait(hold() - judge_quiet() - Duration::from_millis(1), false);
+        f.wait(quiet() - Duration::from_millis(1), false);
         assert_eq!(f.frames("delegate").len(), 1);
         f.wait(Duration::from_millis(1), false);
         let frames = f.frames("delegate");
@@ -1453,10 +1391,9 @@ mod tests {
 
     #[test]
     fn the_hand_off_phrase_ends_a_thought_without_a_judgement() {
-        let mut f = Fixture { verdict: None, ..Fixture::new() };
+        let mut f = Fixture { waits: false, ..Fixture::new() };
         f.hear("Is the printer busy? Fly, Corvus.");
         f.delegate("item_printer");
-        assert!(f.asks.is_empty());
         assert_eq!(f.frames("delegate")[0]["text"], "Is the printer busy?");
     }
 

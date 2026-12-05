@@ -1,7 +1,7 @@
 import { mkdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as ort from 'onnxruntime-web';
-import { FRAMES, MELS, RATE, TURN, features } from '../docs/turn.js';
+import { GRAPH, RATE, TURN, WEIGHTS, turnStream, widen } from '../docs/turn.js';
 
 const out = new URL('../vr/golden/turn.json', import.meta.url).pathname;
 const cache = new URL('../node_modules/.cache/voice-turn/', import.meta.url).pathname;
@@ -11,7 +11,12 @@ const clip = (name) => {
   const [, path, sha256] = nix.match(new RegExp(`${name} = \\{ path = "([^"]+)"; sha256 = "([0-9a-f]+)"; \\};`));
   return { url: base + path, sha256 };
 };
-const REFERENCE = [['leijun-test-sr-1', 3.2, 0.9903], ['leijun-test-sr-1', 4.0, 0.0298], ['fangjun-test-sr-1', 2.5, 0.9881], ['fangjun-test-sr-1', 3.4, 0.0139]];
+// The published PyTorch inference's streaming session on the same clips: [clip, frame, P(speech) three frames back, P(the turn has ended)].
+const REFERENCE = [
+  ['leijun-test-sr-1', 103, 1.0, 0.0053], ['leijun-test-sr-1', 76, 0.0424, 0.9296], ['leijun-test-sr-1', 205, 0.7991, 0.8829],
+  ['fangjun-test-sr-1', 114, 1.0, 0.0022], ['fangjun-test-sr-1', 128, 0.9976, 0.5045], ['fangjun-test-sr-1', 138, 0.8611, 0.3975],
+  ['speaker2_a_en', 104, 1.0, 0.0008], ['speaker2_a_en', 176, 0.2742, 0.8404], ['speaker2_a_en', 194, 0.999, 0.0055],
+];
 
 async function pinned({ url, sha256 }) {
   const file = cache + sha256;
@@ -42,18 +47,19 @@ function samples(wav) {
   throw new Error('clip has no data');
 }
 
-const model = await ort.InferenceSession.create(await pinned(TURN));
-const judgements = [];
-for (const [name, seconds, reference] of REFERENCE) {
-  const audio = samples(await pinned(clip(name)));
-  const input = features(audio.subarray(0, Math.round(seconds * RATE)));
-  const output = await model.run({ [model.inputNames[0]]: new ort.Tensor('float32', input, [1, MELS, FRAMES]) });
-  const probability = output[model.outputNames[0]].data[0];
-  console.log(`${name} at ${seconds} s: ${probability.toFixed(4)}, reference ${reference}`);
-  if (Math.abs(probability - reference) >= 0.01) throw new Error(`${name} at ${seconds} s: ${probability} against the reference ${reference}`);
-  judgements.push({ name, seconds, probability: +probability.toFixed(4) });
+ort.env.wasm.numThreads = 1;
+const model = await ort.InferenceSession.create(readFileSync(new URL(`../docs/turn/${GRAPH}`, import.meta.url)), { externalData: [{ path: WEIGHTS, data: widen(await pinned(TURN)) }] });
+const clips = [];
+for (const name of [...new Set(REFERENCE.map(([clip]) => clip))]) {
+  const frames = await turnStream(ort, model).push(samples(await pinned(clip(name))));
+  for (const [, frame, speech, turn] of REFERENCE.filter(([clip]) => clip === name)) {
+    const ours = frames[frame];
+    console.log(`${name} frame ${frame}: ${ours.speech.toFixed(4)} ${ours.turn.toFixed(4)}, reference ${speech} ${turn}`);
+    if (Math.abs(ours.speech - speech) >= 0.01 || Math.abs(ours.turn - turn) >= 0.01) throw new Error(`${name} frame ${frame}: ${ours.speech} ${ours.turn} against the reference ${speech} ${turn}`);
+  }
+  clips.push({ name, frames: frames.map(({ speech, turn, ended }) => [+speech.toFixed(4), +turn.toFixed(4), +ended]) });
 }
 writeFileSync(out, JSON.stringify({
-  about: 'docs/turn.js with onnxruntime-web on public speech clips: written by scripts/vr-turn-golden.mjs, compared by the overlay host build',
-  judgements,
-}, null, 1) + '\n');
+  about: 'docs/turn.js with onnxruntime-web on public speech clips, each 40 ms frame as [P(speech), P(turn ended), ended]: written by scripts/vr-turn-golden.mjs, compared by the overlay host build',
+  clips,
+}) + '\n');

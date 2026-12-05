@@ -78,6 +78,15 @@
     },
     {
       "paths": [
+        "scripts/turn-graph.py"
+      ],
+      "tests": [
+        "python3 -m py_compile scripts/turn-graph.py"
+      ],
+      "why": "the script writes the turn judge's graph with the model's own PyTorch package, which no test environment here holds; the graph it wrote is checked against that package's streaming session by the turn golden and the overlay host build"
+    },
+    {
+      "paths": [
         "scripts/vr-turn-golden.mjs"
       ],
       "tests": [
@@ -85,7 +94,7 @@
         "node scripts/vr-turn-golden.mjs && git diff --exit-code vr/golden/turn.json",
         "nix-build vr/default.nix --no-out-link"
       ],
-      "why": "the script writes the page turn judge's golden on public speech clips, checked against Smart Turn's reference inference, that the overlay host's build compares its own judgements against"
+      "why": "the script writes the page turn judge's per-frame verdicts on public speech clips, checked against reference values from the model's PyTorch streaming session, that the overlay host's build compares its own verdicts against"
     },
     {
       "paths": [
@@ -209,7 +218,8 @@
     },
     {
       "paths": [
-        "docs/turn.js"
+        "docs/turn.js",
+        "docs/turn/**"
       ],
       "tests": [
         "npm run build",
@@ -221,7 +231,7 @@
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link"
       ],
-      "why": "the turn judge's features, constants and model pin are run by the page and read by the native overlay host, which parses its constants, pins its model and compares against the page's golden"
+      "why": "the turn judge's graph, constants and weights pin are run by the page and read by the native overlay host, which parses its constants, pins its model and compares against the page's golden"
     },
     {
       "paths": [

@@ -167,7 +167,7 @@ fn film(renderer: &mut Renderer, path: &str, clip: &Clip, at: f32, angle: f32, o
     let mut appearance = renderer.appearance(&model, &skinned)?;
     let sampled = clip.sample(at);
     let mut humanoid = model.standing();
-    humanoid.rotations.extend(sampled.rotations);
+    humanoid.rotations.extend(&sampled.rotations);
     humanoid.hips = sampled.hips;
     let mut panels = Vec::new();
     for (view, window, centre) in VIEWS {

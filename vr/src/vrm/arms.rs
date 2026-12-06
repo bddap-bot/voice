@@ -175,7 +175,7 @@ impl Clearance {
         }
         let palette = skinned.palette(&model.worlds(&model.rest()), Mat4::IDENTITY);
         let rest: Vec<Vec3> = (0..skinned.vertices.len()).map(|vertex| skinned.skin(&palette, vertex)).collect();
-        let bone = |name: &str| model.humanoid.get(name).copied().ok_or(format!("the humanoid has no {name}"));
+        let bone = |name: &str| model.humanoid.get(name).ok_or(format!("the humanoid has no {name}"));
         let owner: Vec<usize> = skinned.vertices.iter().map(|vertex| {
             let (joint, _) = vertex.joints.iter().zip(vertex.weights).max_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
             skinned.joint_node(*joint)
@@ -264,7 +264,7 @@ impl Clearance {
             .map(|frame| {
                 let sampled = clip.sample(frame as f32 / RATE);
                 let mut humanoid = standing.clone();
-                humanoid.rotations.extend(sampled.rotations);
+                humanoid.rotations.extend(&sampled.rotations);
                 humanoid.hips = sampled.hips;
                 self.depth(model, skinned, &humanoid, spread)
             })

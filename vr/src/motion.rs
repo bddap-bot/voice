@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use glam::{Quat, Vec3};
 use serde::Deserialize;
 
-use crate::vrm::{Humanoid, Version};
+use crate::vrm::{Bone, Bones, Humanoid, Version};
 
 /// The family of the standing idles: the overlay rotates through every clip of it.
 pub const IDLE: &str = "idle";
@@ -62,28 +62,39 @@ struct Source {
     tracks: Vec<Track>,
 }
 
+/// Values at key times, a row of them per key: one row per time, each as wide as the tracks it holds.
 struct Keys<T> {
     times: Vec<f32>,
     values: Vec<T>,
 }
 
 impl<T: Copy> Keys<T> {
-    fn sample(&self, time: f32, mix: impl Fn(T, T, f32) -> T) -> T {
-        let after = self.times.partition_point(|&at| at <= time);
-        if after == 0 {
-            return self.values[0];
-        }
-        if after == self.times.len() {
-            return self.values[after - 1];
-        }
-        let (start, end) = (self.times[after - 1], self.times[after]);
-        mix(self.values[after - 1], self.values[after], (time - start) / (end - start))
+    fn row(&self, key: usize) -> &[T] {
+        let width = self.values.len() / self.times.len();
+        &self.values[key * width..][..width]
     }
+
+    /// Each value of the rows at `time`, interpolated by `mix` between the keys around it and held past the ends.
+    fn sample<'a>(&'a self, time: f32, mix: impl Fn(T, T, f32) -> T + 'a) -> impl Iterator<Item = T> + 'a {
+        let after = self.times.partition_point(|&at| at <= time);
+        let (before, after, between) = match after {
+            0 => (0, 0, None),
+            last if last == self.times.len() => (last - 1, last - 1, None),
+            after => (after - 1, after, Some((time - self.times[after - 1]) / (self.times[after] - self.times[after - 1]))),
+        };
+        self.row(before).iter().zip(self.row(after)).map(move |(&a, &b)| between.map_or(a, |between| mix(a, b, between)))
+    }
+}
+
+/// Rotation tracks that share their key times.
+struct Tracks {
+    bones: Vec<Bone>,
+    keys: Keys<Quat>,
 }
 
 pub struct Clip {
     duration: f32,
-    rotations: Vec<(String, Keys<Quat>)>,
+    rotations: Vec<Tracks>,
     hips: Option<Keys<Vec3>>,
 }
 
@@ -94,7 +105,7 @@ impl Clip {
             return Err("invalid motion duration".into());
         }
         let mirrored = version == Version::Zero;
-        let mut rotations = Vec::new();
+        let mut tracks: Vec<(Vec<f32>, Vec<(Bone, Vec<Quat>)>)> = Vec::new();
         let mut hips = None;
         for track in source.tracks {
             let (bone, property) = track.name.split_once('.').ok_or("invalid motion track")?;
@@ -103,8 +114,15 @@ impl Clip {
                 return Err(format!("motion track {} disagrees with its times", track.name));
             }
             if width == 4 {
+                let Some(bone) = Bone::named(bone) else { continue };
                 let values = track.values.chunks_exact(4).map(|v| if mirrored { Quat::from_xyzw(-v[0], v[1], -v[2], v[3]) } else { Quat::from_xyzw(v[0], v[1], v[2], v[3]) }).collect();
-                rotations.push((bone.to_owned(), Keys { times: track.times, values }));
+                for (_, shared) in &mut tracks {
+                    shared.retain(|&(listed, _)| listed != bone);
+                }
+                match tracks.iter_mut().find(|(times, _)| *times == track.times) {
+                    Some((_, shared)) => shared.push((bone, values)),
+                    None => tracks.push((track.times, vec![(bone, values)])),
+                }
             } else {
                 let Some(rest) = rest_hips else { continue };
                 let height = source.hips_height.filter(|&height| height > 0.0).ok_or("motion has no source hips height")?;
@@ -113,9 +131,17 @@ impl Clip {
                 hips = Some(Keys { times: track.times, values });
             }
         }
-        if rotations.is_empty() {
+        if tracks.is_empty() {
             return Err("animation has no rotation tracks".into());
         }
+        let rotations = tracks
+            .into_iter()
+            .filter(|(_, shared)| !shared.is_empty())
+            .map(|(times, shared)| {
+                let values = (0..times.len()).flat_map(|key| shared.iter().map(move |(_, values)| values[key])).collect();
+                Tracks { bones: shared.iter().map(|&(bone, _)| bone).collect(), keys: Keys { times, values } }
+            })
+            .collect();
         Ok(Clip { duration: source.duration, rotations, hips })
     }
 
@@ -125,8 +151,8 @@ impl Clip {
 
     pub fn sample(&self, time: f32) -> Humanoid {
         Humanoid {
-            rotations: self.rotations.iter().map(|(name, keys)| (name.clone(), keys.sample(time, |a, b, t| a.slerp(b, t)))).collect(),
-            hips: self.hips.as_ref().map(|keys| keys.sample(time, Vec3::lerp)),
+            rotations: self.rotations.iter().flat_map(|tracks| tracks.bones.iter().copied().zip(tracks.keys.sample(time, |a, b, t| a.slerp(b, t)))).collect(),
+            hips: self.hips.as_ref().and_then(|keys| keys.sample(time, Vec3::lerp).next()),
         }
     }
 }
@@ -308,18 +334,18 @@ impl Animator {
     }
 
     pub fn humanoid(&self, standing: &Humanoid, rest_hips: Option<Vec3>) -> Humanoid {
-        let mut rotations: HashMap<String, (Quat, f32)> = HashMap::new();
+        let mut rotations: Bones<(Quat, f32)> = Bones::default();
         let mut hips: Option<(Vec3, f32)> = None;
         for action in self.actions.iter().filter(|action| action.weight > 0.0) {
             let sampled = self.clips[&action.clip].sample(action.time);
-            for (bone, value) in sampled.rotations {
-                rotations
-                    .entry(bone)
-                    .and_modify(|(sum, total)| {
-                        *total += action.weight;
-                        *sum = sum.slerp(value, action.weight / *total);
-                    })
-                    .or_insert((value, action.weight));
+            for (bone, value) in sampled.rotations.iter() {
+                rotations.set(
+                    bone,
+                    match rotations.at(bone) {
+                        Some((sum, total)) => (sum.slerp(value, action.weight / (total + action.weight)), total + action.weight),
+                        None => (value, action.weight),
+                    },
+                );
             }
             if let Some(value) = sampled.hips {
                 hips = Some(match hips {
@@ -328,10 +354,10 @@ impl Animator {
                 });
             }
         }
-        let mut humanoid = standing.clone();
-        for (bone, (value, total)) in rotations {
-            let original = standing.rotations.get(&bone).copied().unwrap_or(Quat::IDENTITY);
-            humanoid.rotations.insert(bone, if total < 1.0 { value.slerp(original, 1.0 - total) } else { value });
+        let mut humanoid = *standing;
+        for (bone, (value, total)) in rotations.iter() {
+            let original = standing.rotations.at(bone).unwrap_or(Quat::IDENTITY);
+            humanoid.rotations.set(bone, if total < 1.0 { value.slerp(original, 1.0 - total) } else { value });
         }
         humanoid.hips = match (hips, rest_hips) {
             (Some((value, total)), Some(rest)) if total < 1.0 => Some(value.lerp(rest, 1.0 - total)),
@@ -367,16 +393,28 @@ mod tests {
     #[test]
     fn a_track_interpolates_between_keys_and_holds_past_its_ends() {
         let clip = Clip::parse(&motion(&[0.0, 1.0, 0.5], None), Version::One, None).unwrap();
-        let keys = &clip.rotations[0].1;
         for (time, expected) in [(-1.0, 0.0), (0.5, 0.5), (1.5, 0.75), (2.5, 0.5)] {
-            assert!((angle(keys.sample(time, |a, b, t| a.slerp(b, t))) - expected).abs() < 1e-4, "at {time}");
+            assert!((angle(clip.sample(time).rotations["spine"]) - expected).abs() < 1e-4, "at {time}");
         }
+    }
+
+    #[test]
+    fn a_later_track_of_a_bone_replaces_an_earlier_one() {
+        let turn = |angle: f32, keys: usize| Quat::from_rotation_z(angle).to_array().repeat(keys);
+        let (first, neck, last) = (turn(0.3, 1), turn(0.1, 2), turn(0.7, 2));
+        let json = serde_json::json!({ "duration": 1.0, "tracks": [
+            { "name": "neck.quaternion", "times": [0.0, 1.0], "values": neck },
+            { "name": "spine.quaternion", "times": [0.0], "values": first },
+            { "name": "spine.quaternion", "times": [0.0, 1.0], "values": last },
+        ] });
+        let clip = Clip::parse(&serde_json::to_vec(&json).unwrap(), Version::One, None).unwrap();
+        assert!((angle(clip.sample(0.5).rotations["spine"]) - 0.7).abs() < 1e-5);
     }
 
     #[test]
     fn a_vrm_0_figure_takes_the_motion_mirrored_and_hips_scaled_to_its_own_height() {
         let clip = Clip::parse(&motion(&[0.4, 0.4], Some(&[50.0, 50.0])), Version::Zero, Some(Vec3::new(0.0, 0.9, 0.0))).unwrap();
-        let rotation = clip.rotations[0].1.values[0];
+        let rotation = clip.rotations[0].keys.values[0];
         assert!(rotation.abs_diff_eq(Quat::from_xyzw(-0.0, 0.0, -(0.2f32).sin(), (0.2f32).cos()), 1e-6));
         assert!(clip.hips.unwrap().values[0].abs_diff_eq(Vec3::new(0.0, 0.45, 0.0), 1e-6));
     }
@@ -393,7 +431,7 @@ mod tests {
     #[test]
     fn a_single_clip_keeps_its_authored_pose_instead_of_the_fallback() {
         let clip = Clip::parse(&motion(&[0.3, 0.5], Some(&[50.0, 60.0])), Version::One, Some(Vec3::Y)).unwrap();
-        let standing = Humanoid { rotations: HashMap::from([("spine".to_owned(), Quat::from_rotation_z(1.0))]), hips: None };
+        let standing = Humanoid { rotations: [(Bone::named("spine").unwrap(), Quat::from_rotation_z(1.0))].into_iter().collect(), hips: None };
         let mut animator = Animator::new(HashMap::from([("idle".to_owned(), clip)]), Vec::new(), Random(7));
         for (delta, expected) in [(0.0, 0.3), (0.5, 0.4), (0.5, 0.5)] {
             animator.update(delta);
@@ -459,7 +497,7 @@ mod tests {
         animator.play(Some("idle"), IDLE_FADE, false);
         animator.play(Some("idle-2"), IDLE_FADE, false);
         animator.update(IDLE_FADE / 2.0);
-        let standing = Humanoid { rotations: HashMap::from([("neck".to_owned(), Quat::from_rotation_x(0.2))]), hips: None };
+        let standing = Humanoid { rotations: [(Bone::named("neck").unwrap(), Quat::from_rotation_x(0.2))].into_iter().collect(), hips: None };
         let mixed = animator.humanoid(&standing, rest);
         assert!((mixed.rotations["neck"].to_axis_angle().1 - 0.4).abs() < 1e-4, "half way, the neck is half way back to standing");
         assert!(mixed.hips.unwrap().abs_diff_eq(Vec3::new(0.0, 1.1, 0.0), 1e-5), "and the hips half way back to rest");

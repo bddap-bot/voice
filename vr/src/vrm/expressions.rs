@@ -1594,7 +1594,7 @@ mod tests {
     }
 
     fn unposed(nodes: usize) -> super::super::Pose {
-        super::super::Pose { rotations: vec![Quat::IDENTITY; nodes], translations: vec![Vec3::ZERO; nodes], scales: vec![Vec3::ONE; nodes], weights: Vec::new(), constraint_weights: HashMap::new() }
+        super::super::Pose { rotations: vec![Quat::IDENTITY; nodes], translations: vec![Vec3::ZERO; nodes], scales: vec![Vec3::ONE; nodes], weights: Default::default(), constraint_weights: HashMap::new() }
     }
 
     fn euler(axes: &[usize]) -> Expressions {

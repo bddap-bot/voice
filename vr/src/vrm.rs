@@ -210,12 +210,14 @@ pub struct Model {
     skins: Vec<Skin>,
     pub materials: Vec<Material>,
     pub images: Vec<Image>,
-    humanoid: HashMap<String, usize>,
+    humanoid: Bones<usize>,
     expressions: HashMap<String, Expression>,
     /// The expressions the file names beyond the VRM presets, as it orders them.
     own: Vec<String>,
     look_at: LookAt,
     rest_turns: Vec<Quat>,
+    rest_hips: Option<Vec3>,
+    rest: Pose,
     rig: Rig,
     constraints: Vec<constraint::Constraint>,
     pub particles: particles::Definition,
@@ -372,14 +374,52 @@ pub struct Skinned {
     retextured: Vec<u32>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Pose {
     rotations: Vec<Quat>,
     translations: Vec<Vec3>,
     scales: Vec<Vec3>,
-    pub weights: Vec<Vec<f32>>,
+    pub weights: Weights,
     /// The weights clips give constraints, by constrained node, over the weights the file saves.
     constraint_weights: HashMap<usize, f32>,
+}
+
+/// Each mesh's blendshape weights, indexed by mesh, in one buffer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Weights {
+    values: Vec<f32>,
+    starts: std::sync::Arc<[usize]>,
+}
+
+impl Weights {
+    pub fn new<'a>(meshes: impl IntoIterator<Item = &'a [f32]>) -> Weights {
+        let mut values = Vec::new();
+        let mut starts = vec![0];
+        for weights in meshes {
+            values.extend_from_slice(weights);
+            starts.push(values.len());
+        }
+        Weights { values, starts: starts.into() }
+    }
+}
+
+impl Default for Weights {
+    fn default() -> Weights {
+        Weights::new([])
+    }
+}
+
+impl std::ops::Index<usize> for Weights {
+    type Output = [f32];
+    fn index(&self, mesh: usize) -> &[f32] {
+        &self.values[self.starts[mesh]..self.starts[mesh + 1]]
+    }
+}
+
+impl std::ops::IndexMut<usize> for Weights {
+    fn index_mut(&mut self, mesh: usize) -> &mut [f32] {
+        &mut self.values[self.starts[mesh]..self.starts[mesh + 1]]
+    }
 }
 
 impl Pose {
@@ -388,9 +428,90 @@ impl Pose {
     }
 }
 
-#[derive(Clone, Default)]
+/// The humanoid bones by their VRM 1.0 names, which every file's and clip's bones are read as.
+const BONES: [&str; 55] = [
+    "hips", "spine", "chest", "upperChest", "neck", "head", "leftEye", "rightEye", "jaw",
+    "leftUpperLeg", "leftLowerLeg", "leftFoot", "leftToes", "rightUpperLeg", "rightLowerLeg", "rightFoot", "rightToes",
+    "leftShoulder", "leftUpperArm", "leftLowerArm", "leftHand", "rightShoulder", "rightUpperArm", "rightLowerArm", "rightHand",
+    "leftThumbMetacarpal", "leftThumbProximal", "leftThumbDistal", "leftIndexProximal", "leftIndexIntermediate", "leftIndexDistal",
+    "leftMiddleProximal", "leftMiddleIntermediate", "leftMiddleDistal", "leftRingProximal", "leftRingIntermediate", "leftRingDistal",
+    "leftLittleProximal", "leftLittleIntermediate", "leftLittleDistal",
+    "rightThumbMetacarpal", "rightThumbProximal", "rightThumbDistal", "rightIndexProximal", "rightIndexIntermediate", "rightIndexDistal",
+    "rightMiddleProximal", "rightMiddleIntermediate", "rightMiddleDistal", "rightRingProximal", "rightRingIntermediate", "rightRingDistal",
+    "rightLittleProximal", "rightLittleIntermediate", "rightLittleDistal",
+];
+
+/// One of `BONES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bone(u8);
+
+impl Bone {
+    pub const HIPS: Bone = Bone(0);
+
+    pub fn named(name: &str) -> Option<Bone> {
+        BONES.iter().position(|&bone| bone == name).map(|at| Bone(at as u8))
+    }
+
+    pub fn name(self) -> &'static str {
+        BONES[self.0 as usize]
+    }
+}
+
+/// A value for each humanoid bone that has one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bones<T>([Option<T>; BONES.len()]);
+
+impl<T: Copy> Default for Bones<T> {
+    fn default() -> Self {
+        Bones([None; BONES.len()])
+    }
+}
+
+impl<T: Copy> Bones<T> {
+    pub fn get(&self, name: &str) -> Option<T> {
+        self.at(Bone::named(name)?)
+    }
+
+    pub fn at(&self, bone: Bone) -> Option<T> {
+        self.0[bone.0 as usize]
+    }
+
+    pub fn set(&mut self, bone: Bone, value: T) {
+        self.0[bone.0 as usize] = Some(value);
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Bone, T)> + '_ {
+        self.0.iter().enumerate().filter_map(|(at, value)| Some((Bone(at as u8), (*value)?)))
+    }
+
+    /// Takes each bone `other` has a value for from it.
+    pub fn extend(&mut self, other: &Bones<T>) {
+        for (bone, value) in other.iter() {
+            self.set(bone, value);
+        }
+    }
+}
+
+impl<T: Copy> FromIterator<(Bone, T)> for Bones<T> {
+    fn from_iter<I: IntoIterator<Item = (Bone, T)>>(values: I) -> Self {
+        let mut bones = Bones::default();
+        for (bone, value) in values {
+            bones.set(bone, value);
+        }
+        bones
+    }
+}
+
+impl<T: Copy> std::ops::Index<&str> for Bones<T> {
+    type Output = T;
+    fn index(&self, name: &str) -> &T {
+        self.0[Bone::named(name).unwrap_or_else(|| panic!("{name} is not a humanoid bone")).0 as usize].as_ref().unwrap_or_else(|| panic!("no {name}"))
+    }
+}
+
+#[derive(Clone, Copy, Default)]
 pub struct Humanoid {
-    pub rotations: HashMap<String, Quat>,
+    pub rotations: Bones<Quat>,
     pub hips: Option<Vec3>,
 }
 
@@ -865,21 +986,21 @@ impl Model {
         let document = Document { json, binary, object, exporter: exporter.is_some(), unstored: Default::default() };
         let json = &document.json;
         let extensions = &json["extensions"];
-        let (version, humanoid): (Version, HashMap<String, usize>) = if let Some(avatar) = &exporter {
+        let (version, humanoid): (Version, Bones<usize>) = if let Some(avatar) = &exporter {
             let name = |bone: &avatar_core::model::HumanBodyBone| {
                 let unity = serde_json::to_value(bone).ok()?.as_str()?.to_owned();
                 let mut letters = unity.chars();
-                Some(bone_one(&letters.next()?.to_lowercase().chain(letters).collect::<String>()))
+                Bone::named(&bone_one(&letters.next()?.to_lowercase().chain(letters).collect::<String>()))
             };
             (Version::One, avatar.humanoid.bones.iter().filter_map(|(bone, human)| Some((name(bone)?, human.node.0 as usize))).collect())
         } else if let Some(vrm) = extensions.get("VRMC_vrm") {
             let bones = vrm["humanoid"]["humanBones"].as_object().ok_or("VRMC_vrm without humanBones")?;
-            (Version::One, bones.iter().filter_map(|(name, bone)| Some((name.clone(), index(&bone["node"])?))).collect())
+            (Version::One, bones.iter().filter_map(|(name, bone)| Some((Bone::named(name)?, index(&bone["node"])?))).collect())
         } else if let Some(vrm) = extensions.get("VRM") {
             let bones = vrm["humanoid"]["humanBones"].as_array().ok_or("VRM without humanBones")?;
-            (Version::Zero, bones.iter().filter_map(|bone| Some((bone_one(bone["bone"].as_str()?), index(&bone["node"])?))).collect())
+            (Version::Zero, bones.iter().filter_map(|bone| Some((Bone::named(&bone_one(bone["bone"].as_str()?))?, index(&bone["node"])?))).collect())
         } else if object {
-            (Version::One, HashMap::new())
+            (Version::One, Bones::default())
         } else {
             return Err("file is not a VRM puppet".into());
         };
@@ -1056,7 +1177,7 @@ impl Model {
                 return Err("the node hierarchy has a cycle".into());
             }
         }
-        if nodes.iter().any(|node| node.mesh.is_some_and(|mesh| mesh >= meshes.len())) || humanoid.values().any(|&node| node >= nodes.len()) {
+        if nodes.iter().any(|node| node.mesh.is_some_and(|mesh| mesh >= meshes.len())) || humanoid.iter().any(|(_, node)| node >= nodes.len()) {
             return Err("a node or bone index is out of range".into());
         }
         if !nodes.iter().any(|node| node.mesh.is_some()) {
@@ -1116,7 +1237,7 @@ impl Model {
         look_at.moves &= if look_at.expression {
             ["lookLeft", "lookRight", "lookUp", "lookDown"].iter().any(|name| expressions.get(*name).is_some_and(|expression| !expression.binds.is_empty()))
         } else {
-            humanoid.contains_key("leftEye") || humanoid.contains_key("rightEye")
+            humanoid.get("leftEye").is_some() || humanoid.get("rightEye").is_some()
         };
         let rig = Rig::parse(version, extensions, &nodes, &children);
         let constraints = constraint::parse(extensions.get(constraint::EXTENSION), nodes.len())?;
@@ -1199,8 +1320,8 @@ impl Model {
             None => None,
         };
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
-        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
-        model.rest_turns = model.worlds(&model.rest()).iter().map(rotation).collect();
+        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
+        model.settle_rest();
         Ok(model)
     }
 
@@ -1221,6 +1342,11 @@ impl Model {
             world
         }
         (0..self.nodes.len()).map(|node| resolve(self, pose, &mut worlds, node)).collect()
+    }
+
+    /// Node `node`'s world transform at `pose`, from its own chain of parents alone.
+    fn world(&self, pose: &Pose, node: usize) -> Mat4 {
+        std::iter::successors(Some(node), |&at| self.nodes[at].parent).fold(Mat4::IDENTITY, |below, at| self.local(pose, at) * below)
     }
 
     fn local(&self, pose: &Pose, node: usize) -> Mat4 {
@@ -1250,11 +1376,11 @@ impl Model {
 
     /// Points the arm nearer `target` at it, both by `weight`: straightens the elbow, turns the spine toward a target the arm cannot reach within the shoulder's range, and swings the upper arm as far toward the target as that range allows.
     pub fn point_at(&self, pose: &mut Pose, target: Vec3, weight: f32, held: Option<Hand>) -> Option<Reach> {
-        let spine: Vec<usize> = ["spine", "chest", "upperChest"].iter().filter_map(|bone| self.humanoid.get(*bone).copied()).collect();
+        let spine: Vec<usize> = ["spine", "chest", "upperChest"].iter().filter_map(|bone| self.humanoid.get(bone)).collect();
         let worlds = self.worlds(pose);
         let at = |worlds: &[Mat4], node: usize| worlds[node].w_axis.truncate();
         let arm = |hand: Hand| {
-            let bone = |part: &str| self.humanoid.get(&format!("{}{part}", hand.side())).copied();
+            let bone = |part: &str| self.humanoid.get(&format!("{}{part}", hand.side()));
             Some((hand, [bone("UpperArm")?, bone("LowerArm")?, bone("Hand")?]))
         };
         let distance = |(hand, [upper, ..]): &(Hand, [usize; 3])| at(&worlds, *upper).distance(target) - if held == Some(*hand) { HAND_HELD } else { 0.0 };
@@ -1286,7 +1412,7 @@ impl Model {
     }
 
     pub fn rest(&self) -> Pose {
-        Pose { rotations: self.nodes.iter().map(|node| node.rotation).collect(), translations: self.nodes.iter().map(|node| node.translation).collect(), scales: self.nodes.iter().map(|node| node.scale).collect(), weights: self.meshes.iter().map(|mesh| mesh.weights.clone()).collect(), constraint_weights: HashMap::new() }
+        self.rest.clone()
     }
 
     pub fn standing(&self) -> Humanoid {
@@ -1295,21 +1421,28 @@ impl Model {
             .as_object()
             .expect("standing.json data")
             .iter()
-            .map(|(name, bone)| {
+            .filter_map(|(name, bone)| {
                 let [x, y, z, w] = floats(&bone["rotation"], [0.0, 0.0, 0.0, 1.0]);
                 let rotation = match self.version {
                     Version::Zero => Quat::from_xyzw(x, y, z, w),
                     Version::One => Quat::from_xyzw(-x, y, -z, w),
                 };
-                (bone_one(name), rotation)
+                Some((Bone::named(&bone_one(name))?, rotation))
             })
             .collect();
         Humanoid { rotations, hips: None }
     }
 
     pub fn rest_hips(&self) -> Option<Vec3> {
-        let worlds = self.worlds(&self.rest());
-        Some(worlds[*self.humanoid.get("hips")?].w_axis.truncate())
+        self.rest_hips
+    }
+
+    /// Takes what posing reads of the rest pose from the nodes as they stand.
+    fn settle_rest(&mut self) {
+        self.rest = Pose { rotations: self.nodes.iter().map(|node| node.rotation).collect(), translations: self.nodes.iter().map(|node| node.translation).collect(), scales: self.nodes.iter().map(|node| node.scale).collect(), weights: Weights::new(self.meshes.iter().map(|mesh| mesh.weights.as_slice())), constraint_weights: HashMap::new() };
+        let worlds = self.worlds(&self.rest);
+        self.rest_turns = worlds.iter().map(rotation).collect();
+        self.rest_hips = self.humanoid.at(Bone::HIPS).map(|hips| worlds[hips].w_axis.truncate());
     }
 
     pub fn pose(&self, humanoid: &Humanoid) -> Pose {
@@ -1320,17 +1453,17 @@ impl Model {
     pub fn pose_spread(&self, humanoid: &Humanoid, spread: f32) -> Pose {
         let mut pose = self.rest();
         let parent_rotation = |node: usize| self.nodes[node].parent.map_or(Quat::IDENTITY, |parent| self.rest_turns[parent]);
-        for (name, normalized) in &humanoid.rotations {
-            let Some(&node) = self.humanoid.get(name) else { continue };
+        for (bone, normalized) in humanoid.rotations.iter() {
+            let Some(node) = self.humanoid.at(bone) else { continue };
             let parent = parent_rotation(node);
-            let normalized = match name.strip_suffix("UpperArm") {
-                Some(side) if spread != 0.0 => *normalized * arms::turn(self.version, side, spread),
-                _ => *normalized,
+            let normalized = match bone.name().strip_suffix("UpperArm") {
+                Some(side) if spread != 0.0 => normalized * arms::turn(self.version, side, spread),
+                _ => normalized,
             };
             pose.rotations[node] = (parent.inverse() * normalized * parent * self.nodes[node].rotation).normalize();
         }
-        if let (Some(position), Some(&hips)) = (humanoid.hips, self.humanoid.get("hips")) {
-            let parent = self.nodes[hips].parent.map_or(Mat4::IDENTITY, |parent| self.worlds(&pose)[parent]);
+        if let (Some(position), Some(hips)) = (humanoid.hips, self.humanoid.at(Bone::HIPS)) {
+            let parent = self.nodes[hips].parent.map_or(Mat4::IDENTITY, |parent| self.world(&pose, parent));
             pose.translations[hips] = parent.inverse().transform_point3(position);
         }
         pose
@@ -1359,7 +1492,7 @@ impl Model {
 
     /// Where the eyes look from, and the head's frame (+Z ahead, +Y up, +X to the figure's left), in model space.
     pub fn face(&self, worlds: &[Mat4]) -> Option<(Vec3, Quat)> {
-        let head = *self.humanoid.get("head")?;
+        let head = self.humanoid.get("head")?;
         Some((worlds[head].transform_point3(self.look_at.offset), self.frame(worlds, head)))
     }
 
@@ -1380,7 +1513,7 @@ impl Model {
 
     /// Turns the head by `turn` (a model-space rotation), shared between the neck and the head.
     pub fn turn_head(&self, pose: &mut Pose, worlds: &[Mat4], turn: Quat) {
-        let bones: Vec<usize> = ["neck", "head"].iter().filter_map(|bone| self.humanoid.get(*bone).copied()).collect();
+        let bones: Vec<usize> = ["neck", "head"].iter().filter_map(|bone| self.humanoid.get(bone)).collect();
         let part = Quat::IDENTITY.slerp(turn, 1.0 / bones.len().max(1) as f32);
         for node in bones {
             let parent = self.nodes[node].parent.map_or(Quat::IDENTITY, |parent| rotation(&worlds[parent]));
@@ -1400,7 +1533,7 @@ impl Model {
         }
         let vertical = if pitch >= 0.0 { -look.up.map(pitch) } else { look.down.map(-pitch) };
         for (bone, leftward, rightward) in [("leftEye", look.outer, look.inner), ("rightEye", look.inner, look.outer)] {
-            let Some(&node) = self.humanoid.get(bone) else { continue };
+            let Some(node) = self.humanoid.get(bone) else { continue };
             let horizontal = if yaw >= 0.0 { leftward.map(yaw) } else { -rightward.map(-yaw) };
             let turn = Quat::from_rotation_y(horizontal.to_radians()) * Quat::from_rotation_x(vertical.to_radians());
             let normalized = self.facing() * turn * self.facing().inverse();
@@ -1410,12 +1543,12 @@ impl Model {
     }
 
     pub fn feet(&self, worlds: &[Mat4]) -> Option<[Vec3; 2]> {
-        Some([*self.humanoid.get("leftFoot")?, *self.humanoid.get("rightFoot")?].map(|node| worlds[node].w_axis.truncate()))
+        Some([self.humanoid.get("leftFoot")?, self.humanoid.get("rightFoot")?].map(|node| worlds[node].w_axis.truncate()))
     }
 
     /// A node the list leaves out keeps its own turn under the placed ones, so placing hips and head leaves the torso between as posed.
     pub fn set_bone_worlds(&self, pose: &mut Pose, placed: &[(&str, Mat4)]) {
-        let mut placed: Vec<(usize, Mat4)> = placed.iter().filter_map(|(bone, world)| Some((*self.humanoid.get(*bone)?, *world))).collect();
+        let mut placed: Vec<(usize, Mat4)> = placed.iter().filter_map(|(bone, world)| Some((self.humanoid.get(bone)?, *world))).collect();
         placed.sort_by_key(|&(node, _)| std::iter::successors(self.nodes[node].parent, |&parent| self.nodes[parent].parent).count());
         for (node, world) in placed {
             let parent = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| self.worlds(pose)[parent]);
@@ -1426,7 +1559,7 @@ impl Model {
 
     /// Where each named humanoid bone of the file stands at `worlds`, in its name's order.
     pub fn humanoid_points(&self, worlds: &[Mat4], names: &[&'static str]) -> Vec<(&'static str, Vec3)> {
-        names.iter().filter_map(|&name| Some((name, worlds[*self.humanoid.get(name)?].w_axis.truncate()))).collect()
+        names.iter().filter_map(|&name| Some((name, worlds[self.humanoid.get(name)?].w_axis.truncate()))).collect()
     }
 
     fn hidden_in_file(&self, node: usize) -> bool {
@@ -1460,7 +1593,19 @@ impl Model {
         let mut morphs = Vec::new();
         let switched: std::collections::HashSet<usize> = if self.exporter { self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some()).map(|(at, _)| at).collect() } else { self.menu.iter().flat_map(Expressions::switched).collect() };
         let mut spans = HashMap::new();
-        let mut skinned_at = HashMap::new();
+        let mut skin_slots: HashMap<usize, Vec<u16>> = HashMap::new();
+        // Skins that list the same bone with the same bind share its palette entry, since they skin by the same matrix.
+        let mut slots: HashMap<(usize, [u32; 16]), u16> = HashMap::new();
+        let mut slot = |joints: &mut Vec<(usize, Mat4)>, node: usize, inverse: Mat4| -> Result<u16, String> {
+            let key = (node, inverse.to_cols_array().map(f32::to_bits));
+            if let Some(&slot) = slots.get(&key) {
+                return Ok(slot);
+            }
+            let slot = palette_index(joints.len())?;
+            joints.push((node, inverse));
+            slots.insert(key, slot);
+            Ok(slot)
+        };
         for (node, entry) in self.nodes.iter().enumerate() {
             let Some(mesh_index) = entry.mesh else { continue };
             if !switched.contains(&node) && (entry.undrawn || self.hidden_in_file(node)) {
@@ -1468,26 +1613,17 @@ impl Model {
             }
             let mesh = &self.meshes[mesh_index];
             let start = vertices.len();
-            let own = palette_index(joints.len())?;
-            joints.push((node, Mat4::IDENTITY));
-            let skin = match entry.skin {
-                Some(skin) => Some(match skinned_at.get(&skin) {
-                    Some(&first) => first,
-                    None => {
-                        let first = palette_index(joints.len())?;
-                        joints.extend(self.skins[skin].joints.iter().copied().zip(self.skins[skin].inverse_bind.iter().copied()));
-                        palette_index(joints.len())?;
-                        skinned_at.insert(skin, first);
-                        first
-                    }
-                }),
-                None => None,
-            };
+            let own = slot(&mut joints, node, Mat4::IDENTITY)?;
+            if let Some(skin) = entry.skin.filter(|skin| !skin_slots.contains_key(skin)) {
+                let listed = self.skins[skin].joints.iter().zip(&self.skins[skin].inverse_bind).map(|(&node, &inverse)| slot(&mut joints, node, inverse)).collect::<Result<_, _>>()?;
+                skin_slots.insert(skin, listed);
+            }
+            let skin = entry.skin.map(|skin| &skin_slots[&skin]);
             for (slot, primitive) in mesh.primitives.iter().enumerate() {
                 let base = vertices.len() as u32;
                 for vertex in 0..primitive.positions.len() {
                     let (slots, weights) = match (skin, primitive.joints.get(vertex), primitive.weights.get(vertex)) {
-                        (Some(first), Some(slots), Some(weights)) if weights.iter().any(|&weight| weight > 0.0) => (slots.map(|slot| first + slot as u16), *weights),
+                        (Some(skin), Some(slots), Some(weights)) if weights.iter().any(|&weight| weight > 0.0) => (slots.map(|slot| skin[slot as usize]), *weights),
                         _ => ([own; 4], [1.0, 0.0, 0.0, 0.0]),
                     };
                     vertices.push(Vertex { position: primitive.positions[vertex].into(), normal: primitive.normals[vertex].into(), uv: primitive.uvs[vertex].into(), joints: slots, weights, surface: 0 });
@@ -1796,7 +1932,17 @@ impl Skinned {
     }
 
     pub fn palette(&self, worlds: &[Mat4], placement: Mat4) -> Vec<Mat4> {
-        self.joints.iter().map(|&(node, inverse)| placement * worlds[node] * inverse).collect()
+        let mut palette = vec![Mat4::IDENTITY; self.joints.len()];
+        self.write_palette(worlds, placement, &mut palette);
+        palette
+    }
+
+    /// Writes each joint's skinning matrix into `palette`, one per joint.
+    pub fn write_palette(&self, worlds: &[Mat4], placement: Mat4, palette: &mut [Mat4]) {
+        assert_eq!(palette.len(), self.joints.len(), "the palette has one matrix per joint");
+        for (out, &(node, inverse)) in palette.iter_mut().zip(&self.joints) {
+            *out = placement * worlds[node] * inverse;
+        }
     }
 
     /// The bounds of `positions`, skinned across the cores: the frame loop bounds every vertex of the posed figure.
@@ -1834,7 +1980,7 @@ impl Skinned {
     }
 
     /// Morphs the vertices to `weights`; the vertices that changed since the last call, a material swap's included.
-    pub fn morph(&mut self, weights: &[Vec<f32>]) -> Vec<u32> {
+    pub fn morph(&mut self, weights: &Weights) -> Vec<u32> {
         let current: Vec<f32> = self.morphs.iter().map(|morph| weights[morph.mesh][morph.target]).collect();
         self.stamp += 1;
         let mut dirty = Vec::new();
@@ -2143,7 +2289,7 @@ pub mod tests {
                 let case = format!("yaw {:.0}° pitch {:.0}°", yaw.to_degrees(), pitch.to_degrees());
                 assert!(at(&worlds, &format!("{side}UpperArm")).distance(target) <= at(&worlds, &format!("{other}UpperArm")).distance(target) + 1e-5, "{case}: the {side} hand is the nearer one");
                 for part in ["UpperArm", "LowerArm", "Hand"] {
-                    let node = model.humanoid[&format!("{other}{part}")];
+                    let node = model.humanoid[format!("{other}{part}").as_str()];
                     assert!(pose.rotations[node].abs_diff_eq(standing.rotations[node], 1e-6), "{case}: the {other} arm stays down");
                 }
                 let body = model.frame(&pointed, model.humanoid["chest"]);
@@ -2232,7 +2378,7 @@ pub mod tests {
         let turn = Quat::from_rotation_z(0.5);
         model.nodes[1].rotation = turn;
         model.nodes[0].scale = Vec3::splat(0.01);
-        model.rest_turns = model.worlds(&model.rest()).iter().map(rotation).collect();
+        model.settle_rest();
         let pose = model.pose(&model.standing());
         let preset: Value = serde_json::from_str(STANDING).unwrap();
         let normalized = Quat::from_array(floats(&preset["data"]["rightUpperArm"]["rotation"], [0.0; 4]));
@@ -2243,8 +2389,9 @@ pub mod tests {
     fn a_normalized_hips_position_moves_the_hips_in_model_space() {
         let mut model = Model::parse(&figure(Version::One)).unwrap();
         model.nodes[0].translation = Vec3::new(0.0, 0.5, 0.0);
+        model.settle_rest();
         assert_eq!(model.rest_hips(), Some(Vec3::new(0.0, 0.5, 0.0)));
-        let pose = model.pose(&Humanoid { rotations: HashMap::new(), hips: Some(Vec3::new(0.1, 0.7, 0.0)) });
+        let pose = model.pose(&Humanoid { rotations: Bones::default(), hips: Some(Vec3::new(0.1, 0.7, 0.0)) });
         assert!(pose.translations[1].abs_diff_eq(Vec3::new(0.1, 0.2, 0.0), 1e-6), "the hips' parent offset is taken out");
         assert!(positions(&model, &pose)[0].abs_diff_eq(Vec3::new(-0.1, 0.7, 0.0), 1e-5));
     }
@@ -2465,7 +2612,7 @@ pub mod tests {
         let skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, 1.0);
         assert!((fit.ankle - 0.1).abs() < 1e-6);
-        let mut lifted = model.pose(&Humanoid { rotations: HashMap::new(), hips: Some(Vec3::new(0.3, 0.8, 0.2)) });
+        let mut lifted = model.pose(&Humanoid { rotations: Bones::default(), hips: Some(Vec3::new(0.3, 0.8, 0.2)) });
         lifted.rotations[1] = Quat::from_rotation_z(0.2);
         let worlds = model.worlds(&lifted);
         let feet = model.feet(&worlds).unwrap().map(|foot| fit.placement(&model, &worlds, -0.5).transform_point3(foot));
@@ -2532,8 +2679,8 @@ pub mod tests {
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "targets": [{ "POSITION": up }, { "POSITION": right }] }] }]));
         let model = Model::parse(&builder.glb()).unwrap();
         let mut skinned = model.skinned().unwrap();
-        skinned.morph(&[vec![1.0, 0.0]]);
-        assert_eq!(skinned.morph(&[vec![1.0, 1.0]]), vec![2]);
+        skinned.morph(&Weights::new([[1.0, 0.0].as_slice()]));
+        assert_eq!(skinned.morph(&Weights::new([[1.0, 1.0].as_slice()])), vec![2]);
         assert_eq!(skinned.vertices[2].position, [0.25, 1.5, 0.0]);
     }
 
@@ -2771,7 +2918,7 @@ pub mod tests {
             let unity = serde_json::to_value(bone).unwrap();
             let unity = unity.as_str().unwrap();
             let name = bone_one(&(unity[..1].to_lowercase() + &unity[1..]));
-            assert_eq!(model.humanoid.get(&name), Some(&(human.node.0 as usize)), "{unity}");
+            assert_eq!(model.humanoid.get(&name), Some(human.node.0 as usize), "{unity}");
         }
     }
 

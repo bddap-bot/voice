@@ -1624,12 +1624,9 @@ impl Appearance {
     }
 
     pub fn update(&mut self, skinned: &Skinned, worlds: &[Mat4], placement: Mat4, changed: &[u32]) {
-        let palette = skinned.palette(worlds, placement);
-        assert_eq!(palette.len(), self.joints, "the palette has one matrix per joint");
         self.model = placement.to_scale_rotation_translation().1.inverse();
         self.settled();
-        let bytes = bytes_of(&palette);
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.palette.2, bytes.len()) };
+        skinned.write_palette(worlds, placement, unsafe { std::slice::from_raw_parts_mut(self.palette.2 as *mut Mat4, self.joints) });
         let bytes = bytes_of(&skinned.surfaces);
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.surfaces.2, bytes.len()) };
         let target = self.vertices.2 as *mut Vertex;
@@ -3169,7 +3166,7 @@ mod tests {
             let pose = model.pose(&humanoid);
             let pixels = draw_at(&model, &pose, [golden.size; 2], eyes, Vec3::ZERO, golden.height, golden.floor);
             let row = (golden.size * 8) as usize;
-            (humanoid.rotations.get("rightUpperArm").copied(), pixels.chunks_exact(row).flat_map(|line| &line[..row / 2]).copied().collect::<Vec<u8>>())
+            (humanoid.rotations.get("rightUpperArm"), pixels.chunks_exact(row).flat_map(|line| &line[..row / 2]).copied().collect::<Vec<u8>>())
         };
         let (arm, waving) = frame(true, 1.0);
         let (_, idle) = frame(false, 1.0);

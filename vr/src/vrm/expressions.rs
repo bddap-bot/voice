@@ -564,6 +564,17 @@ pub struct Look {
     #[serde(default)]
     pub themes: [Option<Theme>; 4],
     pub clearcoat: Option<ClearCoat>,
+    /// Only a material record's: the converter's looks carry none.
+    #[serde(skip)]
+    pub audio_link: Option<AudioLink>,
+}
+
+/// What a Poiyomi material does with AudioLink: its terms, and the band levels, bass to treble, it reads in their place
+/// while no world sends AudioLink, where it overrides them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AudioLink {
+    pub terms: avatar_core::audio_link::poiyomi::Terms,
+    pub overrides: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -627,6 +638,12 @@ pub struct Looks {
     pub outline: Option<OutlineLayer>,
     pub shades: Vec<Image>,
     pub rim_tint: Option<Image>,
+}
+
+impl Looks {
+    pub fn hears(&self) -> bool {
+        self.materials.iter().any(|look| look.audio_link.is_some())
+    }
 }
 
 pub const FALLBACK_WIDTH: u32 = 256;

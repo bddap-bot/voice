@@ -138,7 +138,39 @@ struct Look {
     light_add: f32,
     brightness: f32,
     coat: ClearCoat,
+    heard: Heard,
 }
+struct Term {
+    range: vec2<f32>,
+    band: u32,
+    present: u32,
+}
+struct CenterOut {
+    range: vec2<f32>,
+    size: f32,
+    duration: f32,
+    band: u32,
+    present: u32,
+}
+struct Heard {
+    bands: vec4<u32>,
+    volume: u32,
+    toggle: f32,
+    overridden: u32,
+    overrides: vec4<f32>,
+    add: Term,
+    multiply: Term,
+    center_out: CenterOut,
+    matcap_alpha: array<Term, 4>,
+    matcap_emission: array<Term, 4>,
+    matcap_intensity: array<Term, 4>,
+}
+struct AudioLinkTexture {
+    texels: array<f32, 4096>,
+    sent: u32,
+}
+const AUDIO_LINK_WIDTH = 128u;
+@group(0) @binding(20) var<storage, read> audio_link: AudioLinkTexture;
 @group(0) @binding(10) var look_index: texture_2d<f32>;
 @group(0) @binding(11) var<storage, read> looks: array<Look>;
 @group(0) @binding(12) var matcap_textures: texture_2d_array<f32>;
@@ -360,6 +392,7 @@ override second_shadow_reached: bool;
 override rim_reached: bool;
 override rim_shade_reached: bool;
 override emission_reached: bool;
+override audio_link_reached: bool;
 override flat_reached: bool;
 override ramp_reached: bool;
 override untinted_reached: bool;
@@ -433,7 +466,7 @@ fn decals(color: vec3<f32>, tint: vec3<f32>, at: u32, look: u32, samples: array<
 
 // Poiyomi's matcaps over the decalled albedo and shade, each sampled by the normal as seen from `view`; returns what
 // they add to the light.
-fn matcaps(base: ptr<function, vec3<f32>>, shade: ptr<function, vec3<f32>>, tint: vec3<f32>, at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec3<f32> {
+fn matcaps(base: ptr<function, vec3<f32>>, shade: ptr<function, vec3<f32>>, tint: vec3<f32>, at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32, levels: Levels) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if matcap_slots == 0u || (looks[look].matcaps[0].on | looks[look].matcaps[1].on | looks[look].matcaps[2].on | looks[look].matcaps[3].on) == 0u { return glow; }
     let masks = textureSampleGrad(matcap_masks, texture_sampler, uv, gradient[0], gradient[1]);
@@ -448,19 +481,28 @@ fn matcaps(base: ptr<function, vec3<f32>>, shade: ptr<function, vec3<f32>>, tint
         let multiply_at = value(at, MATCAP_MULTIPLY, slot, matcap.multiply);
         let add_at = value(at, MATCAP_ADD, slot, matcap.add);
         let mixed_at = value(at, MATCAP_MIXED, slot, matcap.mixed);
-        if replace_at == 0.0 && multiply_at == 0.0 && add_at == 0.0 && mixed_at == 0.0 && matcap.screen == 0.0 && matcap.light_add + matcap.emission == 0.0 { continue; }
+        var emission = matcap.emission;
+        var intensity = value(at, MATCAP_INTENSITY, slot, matcap.intensity);
+        var alpha = Term(vec2<f32>(0.0), 0u, 0u);
+        if audio_link_reached {
+            let heard = looks[look].heard;
+            if heard.matcap_emission[slot].present != 0u { emission += term(heard.matcap_emission[slot], levels); }
+            if heard.matcap_intensity[slot].present != 0u { intensity = max(0.0, intensity + term(heard.matcap_intensity[slot], levels)); }
+            alpha = heard.matcap_alpha[slot];
+        }
+        if replace_at == 0.0 && multiply_at == 0.0 && add_at == 0.0 && mixed_at == 0.0 && matcap.screen == 0.0 && matcap.light_add + emission == 0.0 { continue; }
         // A matcap image's first row is its top, where Unity's v of one samples it; Poiyomi reflects in Unity's axes,
         // these mirrored through X.
         let mapped = select(vec2<f32>(dot(right, normal), dot(up, normal)), vec2<f32>(-reflected.x, reflected.y), matcap.reflection != 0u) * vec2<f32>(1.0, -1.0) * matcap.border + 0.5;
         var color = matcap.color;
         if matcap.theme >= 0 { color = vec4<f32>(theme(at, look, u32(matcap.theme)), color.a); }
         let sampled = select(vec4<f32>(1.0), textureSampleLevel(matcap_textures, texture_sampler, mapped, max(matcap.texture, 0), 0.0), matcap.texture >= 0) * color;
-        let light = sampled.rgb * value(at, MATCAP_INTENSITY, slot, matcap.intensity);
+        let light = sampled.rgb * intensity;
         var mask = masks[slot] * mix(1.0, lit, matcap.light_mask);
         if matcap.circled != 0u {
             mask *= 1.0 - smoothstep(matcap.circle_border - 0.5 * matcap.circle_blur, matcap.circle_border + 0.5 * matcap.circle_blur, distance(mapped, vec2<f32>(0.5)));
         }
-        let cover = sampled.a * mask;
+        let cover = select(sampled.a, saturate(sampled.a + term(alpha, levels)), alpha.present != 0u) * mask;
         let hue_settings = vec4<f32>(value(at, MATCAP_HUE, slot, matcap.hue.x), matcap.hue.yzw);
         let replace = replace_at * cover;
         let multiply = multiply_at * cover;
@@ -470,7 +512,7 @@ fn matcaps(base: ptr<function, vec3<f32>>, shade: ptr<function, vec3<f32>>, tint
         let colored = hue(mix(light, light * *base, matcap.base_mix), hue_settings);
         *base = blend(*base, colored, vec3<f32>(1.0), strengths, mixed);
         *shade = blend(*shade, hue(mix(light, light * *shade, matcap.base_mix), hue_settings), tint, strengths, mixed);
-        glow += colored * (matcap.light_add + matcap.emission) * cover;
+        glow += colored * (matcap.light_add + emission) * cover;
     }
     return glow;
 }
@@ -497,9 +539,57 @@ fn theme(at: u32, look: u32, slot: u32) -> vec3<f32> {
     return v * mix(vec3<f32>(1.0), rgb, s) * looks[look].themes[slot].exposure;
 }
 
+// The levels a Poiyomi material reads: AudioLink's while a world sends it and its anim toggle is on, else its overrides
+// while the toggle is on. Its first emission follows them only while `on`; its matcaps read silence otherwise.
+struct Levels {
+    at: array<f32, 5>,
+    on: bool,
+}
+
+fn levels(look: u32) -> Levels {
+    var levels = Levels(array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0), false);
+    if !audio_link_reached { return levels; }
+    let heard = looks[look].heard;
+    if heard.toggle == 0.0 { return levels; }
+    if audio_link.sent != 0u {
+        levels.at = array<f32, 5>(audio_link.texels[heard.bands.x], audio_link.texels[heard.bands.y], audio_link.texels[heard.bands.z], audio_link.texels[heard.bands.w], audio_link.texels[heard.volume]);
+        levels.on = true;
+    } else if heard.overridden != 0u {
+        levels.at = array<f32, 5>(heard.overrides.x, heard.overrides.y, heard.overrides.z, heard.overrides.w, 0.0);
+        levels.on = true;
+    }
+    return levels;
+}
+
+// avatar_core's Term::value, its lerp spelled out since `mix` rounds otherwise.
+fn term(t: Term, levels: Levels) -> f32 {
+    var at = levels.at;
+    return t.range.x + (t.range.y - t.range.x) * at[t.band];
+}
+
+// avatar_core's CenterOut::value: the band's history laid across the surface by `n_dot_v`.
+fn center_out(c: CenterOut, n_dot_v: f32) -> f32 {
+    let d = c.duration;
+    let time = clamp(select(n_dot_v * n_dot_v * -d / (1.0 - d), (1.0 - n_dot_v) * d, d >= 0.0), 0.0, 1.0);
+    let history = audio_link.texels[c.band * AUDIO_LINK_WIDTH + min(u32(time * f32(AUDIO_LINK_WIDTH)), AUDIO_LINK_WIDTH - 1u)];
+    let threshold = min(c.size, 0.9999);
+    return c.range.x + (c.range.y - c.range.x) * clamp((history - threshold) / (1.0 - threshold), 0.0, 1.0);
+}
+
+// avatar_core's Terms::emission_strength over `strength`.
+fn heard_strength(look: u32, strength: f32, n_dot_v: f32, levels: Levels) -> f32 {
+    if !levels.on { return strength; }
+    let heard = looks[look].heard;
+    var heard_strength = strength;
+    if heard.add.present != 0u { heard_strength += term(heard.add, levels); }
+    if heard.multiply.present != 0u { heard_strength *= term(heard.multiply, levels); }
+    if heard.center_out.present != 0u { heard_strength += center_out(heard.center_out, n_dot_v); }
+    return heard_strength;
+}
+
 // VRChat Toon Standard's emission, turned by its hue shift under the hue mask, or Poiyomi's in its theme colour.
-fn emission(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, mask: f32) -> vec3<f32> {
-    let strength = value(at, EMISSION, 0u, looks[look].emission_strength);
+fn emission(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, mask: f32, n_dot_v: f32, levels: Levels) -> vec3<f32> {
+    let strength = heard_strength(look, value(at, EMISSION, 0u, looks[look].emission_strength), n_dot_v, levels);
     if !emission_reached || strength == 0.0 { return vec3<f32>(0.0); }
     var color = looks[look].emission_color;
     if looks[look].emission_theme >= 0 { color = theme(at, look, u32(looks[look].emission_theme)); }
@@ -731,7 +821,8 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     if rim_shade_reached {
         albedo *= mix(vec3<f32>(1.0), looks[look].rim_shade_color, fresnel_band(turned, turned_width, looks[look].rim_shade_power, looks[look].rim_shade_border, looks[look].rim_shade_blur) * looks[look].rim_shade_strength);
     }
-    let glow = matcaps(&albedo, &shade, material.shade, input.surface, look, input.uv, gradient, normal, view, light_mask);
+    let levels = levels(look);
+    let glow = matcaps(&albedo, &shade, material.shade, input.surface, look, input.uv, gradient, normal, view, light_mask, levels);
     let base = vec4<f32>(albedo, sampled.a);
     let lift = value(input.surface, LIGHT_ADD, 0u, looks[look].light_add);
     let flat_light = flat_light(look, lift);
@@ -745,7 +836,7 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
         }
         rim_light = rim_color * mix(vec3<f32>(1.0), unshadowed, looks[look].rim_main) * mix(vec3<f32>(1.0), flat_light, looks[look].rim_lit) * rim;
     }
-    var color = (light + glow + rim_light + emission(input.surface, look, input.uv, gradient, mask.r) + sheen) * max(value(input.surface, BRIGHTNESS, 0u, looks[look].brightness), 0.0);
+    var color = (light + glow + rim_light + emission(input.surface, look, input.uv, gradient, mask.r, abs(dot(normal, view)), levels) + sheen) * max(value(input.surface, BRIGHTNESS, 0u, looks[look].brightness), 0.0);
     if draw.outline != 0u {
         return outlined(input, gradient, material, color, base.a);
     }

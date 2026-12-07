@@ -274,6 +274,7 @@ pub struct Features {
     pub rim: bool,
     pub rim_shade: bool,
     pub emission: bool,
+    pub audio_link: bool,
     pub flat: bool,
     pub ramp: bool,
     pub coat: bool,
@@ -294,6 +295,7 @@ impl Features {
             rim: look.rim.is_some(),
             rim_shade: look.rim_shade.is_some(),
             emission: look.emission.is_some(),
+            audio_link: look.audio_link.is_some(),
             flat: matches!(look.lighting, expressions::Lighting::Flat { .. }),
             ramp: matches!(&look.lighting, expressions::Lighting::Lit { ramp: Some(ramp), .. } if ramp.len() >= 2),
             coat: look.clearcoat.is_some(),
@@ -314,6 +316,7 @@ impl std::ops::BitOr for Features {
             rim: self.rim || other.rim,
             rim_shade: self.rim_shade || other.rim_shade,
             emission: self.emission || other.emission,
+            audio_link: self.audio_link || other.audio_link,
             flat: self.flat || other.flat,
             ramp: self.ramp || other.ramp,
             coat: self.coat || other.coat,
@@ -2981,6 +2984,63 @@ pub mod tests {
         let poiyomi_at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
         let features = skinned.draws.iter().find(|draw| draw.material == poiyomi_at).unwrap().features;
         assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
+    }
+
+    #[test]
+    fn an_exporter_files_audio_link_terms_reach_the_looks_that_draw_them() {
+        let looks_of = |edit: &dyn Fn(&mut Value)| {
+            let bytes = exporter_edited(|avatar| {
+                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
+                let properties = &mut avatar["materials"][poiyomi]["properties"];
+                for (name, value) in [("_EnableAudioLink", 1.0), ("_EnableEmission", 1.0), ("_EmissionStrength", 0.0), ("_EmissionAL0Enabled", 1.0), ("_EmissionAL0StrengthBand", 4.0), ("_MatcapEnable", 1.0), ("_Matcap0ALEnabled", 1.0), ("_Matcap2Enable", 1.0), ("_Matcap2Rotation", 0.5), ("_Matcap1ALEnabled", 1.0)] {
+                    properties[name] = serde_json::json!({"float": value});
+                }
+                for (name, value) in [("_EmissionColor", [1.0, 1.0, 1.0, 1.0]), ("_EmissionAL0StrengthMod", [0.0, 2.0, 0.0, 0.0]), ("_Matcap0ALIntensityAdd", [0.0, 1.0, 0.0, 0.0]), ("_Matcap1ALIntensityAdd", [0.0, 1.0, 0.0, 0.0])] {
+                    properties[name] = serde_json::json!({"vector": value});
+                }
+                edit(properties);
+            });
+            let avatar = avatar_core::read(&bytes).unwrap().model;
+            let model = Model::parse(&bytes).unwrap();
+            let at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
+            let look = model.materials[at].own.map(|own| model.looks.as_ref().unwrap().materials[own.look].clone());
+            let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
+            (look, model.looks.as_ref().unwrap().hears(), features.audio_link, avatar_core::audio_link::poiyomi::terms(&avatar.materials[at]))
+        };
+        let (look, hears, compiled, terms) = looks_of(&|_| {});
+        let (look, terms) = (look.unwrap(), terms.unwrap());
+        assert_eq!(look.emission.as_ref().map(|emission| emission.strength), Some(0.0), "an emission AudioLink lights is drawn though it rests dark");
+        let heard = look.audio_link.as_ref().unwrap();
+        assert_eq!(heard.terms.emission, terms.emission, "its emission terms as avatar-core reads them");
+        assert_eq!(heard.terms.matcaps[0], terms.matcaps[0]);
+        assert!(terms.matcaps[1].is_some() && heard.terms.matcaps[1].is_none(), "a matcap the look does not draw keeps no terms");
+        assert_eq!(heard.overrides, None);
+        assert!(hears && compiled, "the figure listens and its draw compiles AudioLink");
+        let (look, _, _, _) = looks_of(&|properties| {
+            properties["_AudioLinkBandOverridesEnabled"] = serde_json::json!({"float": 1.0});
+            properties["_AudioLinkBandOverrideSliders"] = serde_json::json!({"vector": [0.1, 0.2, 0.3, 0.4]});
+        });
+        assert_eq!(look.unwrap().audio_link.unwrap().overrides, Some([0.1, 0.2, 0.3, 0.4]));
+        let (look, _, _, _) = looks_of(&|properties| {
+            properties["_EnableEmission"] = serde_json::json!({"float": 0.0});
+            properties["_EnableEmission1"] = serde_json::json!({"float": 1.0});
+            properties["_EmissionStrength1"] = serde_json::json!({"float": 1.0});
+        });
+        let look = look.unwrap();
+        assert!(look.emission.is_some() && look.audio_link.unwrap().terms.emission.is_none(), "AudioLink moves only the first emission");
+        let (look, _, _, _) = looks_of(&|properties| {
+            properties["_EnableEmission1"] = serde_json::json!({"float": 1.0});
+            properties["_EmissionStrength1"] = serde_json::json!({"float": 1.0});
+        });
+        let look = look.unwrap();
+        assert!(look.emission.as_ref().is_some_and(|emission| emission.strength == 0.0) && look.audio_link.unwrap().terms.emission.is_some(), "the first emission AudioLink lights is drawn over a second that glows at rest");
+        let (look, hears, compiled, _) = looks_of(&|properties| {
+            properties["_EmissionAL0Enabled"] = serde_json::json!({"float": 0.0});
+            properties["_Matcap0ALEnabled"] = serde_json::json!({"float": 0.0});
+        });
+        assert!(look.unwrap().audio_link.is_none() && !hears && !compiled, "terms only on what the look does not draw are none");
+        let (look, hears, compiled, _) = looks_of(&|properties| properties["_EnableAudioLink"] = serde_json::json!({"float": 0.0}));
+        assert!(look.unwrap().audio_link.is_none() && !hears && !compiled, "a material with AudioLink off follows none");
     }
 
     #[test]

@@ -82,6 +82,7 @@ impl Shading {
             ("rim_reached", features.rim as u8 as f64),
             ("rim_shade_reached", features.rim_shade as u8 as f64),
             ("emission_reached", features.emission as u8 as f64),
+            ("audio_link_reached", features.audio_link as u8 as f64),
             ("flat_reached", features.flat as u8 as f64),
             ("ramp_reached", features.ramp as u8 as f64),
             ("untinted_reached", untinted as u8 as f64),
@@ -262,8 +263,81 @@ struct LookData {
     light_add: f32,
     brightness: f32,
     coat: CoatData,
+    heard: HeardData,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TermData {
+    range: [f32; 2],
+    band: u32,
+    present: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CenterOutData {
+    range: [f32; 2],
+    size: f32,
+    duration: f32,
+    band: u32,
+    present: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HeardData {
+    bands: [u32; 4],
+    volume: u32,
+    toggle: f32,
+    overridden: u32,
+    pad: u32,
+    overrides: [f32; 4],
+    add: TermData,
+    multiply: TermData,
+    center_out: CenterOutData,
+    matcap_alpha: [TermData; 4],
+    matcap_emission: [TermData; 4],
+    matcap_intensity: [TermData; 4],
+    end: [u32; 2],
+}
+
+/// The texel `poiyomi::level` reads `band` at through `smoothing`.
+fn level_texel(band: avatar_core::audio_link::poiyomi::Band, smoothing: f32) -> u32 {
+    use avatar_core::audio_link::{poiyomi::Band, FILTERED, VU, WIDTH};
+    let (column, row) = match band {
+        Band::Volume => VU,
+        _ if smoothing == 0.0 => (0, band as usize),
+        _ => ((((1.0 - smoothing) * 15.95) as usize).min(15), FILTERED.1 + band as usize),
+    };
+    (row * WIDTH + column) as u32
+}
+
+fn heard_data(heard: &crate::vrm::expressions::AudioLink) -> HeardData {
+    use avatar_core::audio_link::poiyomi::{Band, Matcap, Term};
+    let terms = &heard.terms;
+    let term = |term: Option<&Term>| term.map_or_else(TermData::default, |term| TermData { range: term.range, band: term.band as u32, present: 1 });
+    let matcaps = |part: fn(&Matcap) -> Option<&Term>| std::array::from_fn(|slot| term(terms.matcaps[slot].as_ref().and_then(part)));
+    let emission = terms.emission.as_ref();
+    HeardData {
+        bands: [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble].map(|band| level_texel(band, terms.smoothing[band as usize])),
+        volume: level_texel(Band::Volume, 0.0),
+        toggle: terms.anim_toggle,
+        overridden: heard.overrides.is_some() as u32,
+        overrides: heard.overrides.unwrap_or_default(),
+        add: term(emission.and_then(|emission| emission.add.as_ref())),
+        multiply: term(emission.and_then(|emission| emission.multiply.as_ref())),
+        center_out: emission.and_then(|emission| emission.center_out.as_ref()).map_or_else(CenterOutData::default, |center| CenterOutData { range: center.range, size: center.size, duration: center.duration, band: center.band as u32, present: 1 }),
+        matcap_alpha: matcaps(|matcap| matcap.alpha_add.as_ref()),
+        matcap_emission: matcaps(|matcap| matcap.emission_add.as_ref()),
+        matcap_intensity: matcaps(|matcap| matcap.intensity_add.as_ref()),
+        ..HeardData::default()
+    }
+}
+
+const _: () = assert!(avatar_core::audio_link::WIDTH == 128 && avatar_core::audio_link::TEXELS == 4096, "avatar.wgsl's AudioLinkTexture");
+const _: () = assert!(crate::audio::RATE == avatar_core::audio_link::RATE, "AudioLink's bins and time constants assume its rate");
+const _: () = assert!(std::mem::size_of::<HeardData>() % 16 == 0 && std::mem::offset_of!(LookData, heard) % 16 == 0 && std::mem::offset_of!(HeardData, overrides) == 32 && std::mem::offset_of!(HeardData, matcap_alpha) == 104);
 const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0);
 
 /// The points a ramp-lit look's ramp is held at, as many as the avatar shader reads.
@@ -398,6 +472,7 @@ fn look_data(look: &crate::vrm::expressions::Look, menu: Option<&crate::vrm::exp
             exposure_occlusion: coat.exposure_occlusion,
             has_fresnel_strength: coat.fresnel_strength.is_some() as u32,
         }),
+        heard: look.audio_link.as_ref().map_or_else(HeardData::default, heard_data),
     }
 }
 
@@ -733,6 +808,8 @@ pub struct Appearance {
     surfaces: Buffer,
     looks: Buffer,
     untinted_cells: Buffer,
+    /// AudioLink's texture, read by texel alone, so a buffer stands in for it, then whether a world sends it.
+    audio_link: Buffer,
     drawn: Vec<DrawCall>,
     pub hidden: std::collections::HashSet<usize>,
     /// Seconds the figure's expressions have run, which turns a theme colour's hue at its speed.
@@ -910,6 +987,7 @@ impl Renderer {
             vk::DescriptorSetLayoutBinding::default().binding(17).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(18).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default().binding(20).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let set_layout = SetLayout::new(device, &bindings)?;
         let set_layouts = [set_layout.layout];
@@ -1093,6 +1171,7 @@ impl Renderer {
             surfaces: upload(gpu, bytes_of(&skinned.surfaces), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             untinted_cells: upload(gpu, bytes_of(&untinted_cells), vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            audio_link: upload(gpu, &[0; (avatar_core::audio_link::TEXELS + 1) * 4], vk::BufferUsageFlags::STORAGE_BUFFER)?,
             drawn: Vec::new(),
             hidden: model.hidden_at_rest(),
             seconds: 0.0,
@@ -1184,6 +1263,7 @@ impl Renderer {
             let surfaces = [vk::DescriptorBufferInfo::default().buffer(appearance.surfaces.0).range(vk::WHOLE_SIZE)];
             let looks = [vk::DescriptorBufferInfo::default().buffer(appearance.looks.0).range(vk::WHOLE_SIZE)];
             let cells = [vk::DescriptorBufferInfo::default().buffer(appearance.untinted_cells.0).range(vk::WHOLE_SIZE)];
+            let audio_link = [vk::DescriptorBufferInfo::default().buffer(appearance.audio_link.0).range(vk::WHOLE_SIZE)];
             let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
             let edge_sampler = [vk::DescriptorImageInfo::default().sampler(self.edge_sampler)];
             let palette = [vk::DescriptorBufferInfo::default().buffer(appearance.palette.0).range(vk::WHOLE_SIZE)];
@@ -1209,6 +1289,7 @@ impl Renderer {
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(17).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&coat),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(18).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&toon),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&fallbacks),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(20).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -1637,6 +1718,19 @@ impl Appearance {
 }
 
 impl Appearance {
+    /// Takes AudioLink's texture as a world sends it now; until the first, the figure is drawn as in a world that
+    /// sends none.
+    pub fn hear(&mut self, texture: &[f32; avatar_core::audio_link::TEXELS]) {
+        self.settled();
+        let texels = self.audio_link.2 as *mut f32;
+        unsafe {
+            std::ptr::copy_nonoverlapping(texture.as_ptr(), texels, texture.len());
+            texels.add(texture.len()).cast::<u32>().write(1);
+        }
+    }
+}
+
+impl Appearance {
     /// Writes the particles born or cleared since the last call and each system's state now; `skin` places the figure
     /// as the palette's placement does.
     pub fn place_particles(&mut self, particles: &mut Particles, skin: Mat4) {
@@ -1699,7 +1793,7 @@ impl Drop for Appearance {
         let device = &self.gpu.device;
         unsafe {
             let _ = device.device_wait_idle();
-            for buffer in [self.vertices, self.indices, self.palette, self.materials, self.surfaces, self.looks, self.untinted_cells].into_iter().chain(self.coat_uvs) {
+            for buffer in [self.vertices, self.indices, self.palette, self.materials, self.surfaces, self.looks, self.untinted_cells, self.audio_link].into_iter().chain(self.coat_uvs) {
                 self.gpu.free_buffer(buffer);
             }
             for texture in &self.textures {
@@ -2147,7 +2241,7 @@ mod tests {
         use crate::vrm::expressions::{Lighting, Look, Mapping, Matcap, HueShift};
 
         pub fn look() -> Look {
-            Look { rect: [0.0, 0.0, 1.0, 1.0], decals: [None, None, None, None], matcaps: [None, None, None, None], emission: None, lighting: Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }, rim: None, rim_shade: None, themes: Default::default(), clearcoat: None }
+            Look { rect: [0.0, 0.0, 1.0, 1.0], decals: [None, None, None, None], matcaps: [None, None, None, None], emission: None, lighting: Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }, rim: None, rim_shade: None, themes: Default::default(), clearcoat: None, audio_link: None }
         }
 
         pub fn matcap() -> Matcap {
@@ -2158,6 +2252,11 @@ mod tests {
     /// Two quads side by side, the left one's material drawing `look` as its own with `emission` and `matcap_mask`
     /// among the model's images, the right one's none, both grey; the middle pixel of each.
     fn own_look_drawn(look: crate::vrm::expressions::Look, emission: Option<crate::vrm::Image>, matcap_mask: Option<crate::vrm::Image>) -> ([u8; 4], [u8; 4]) {
+        own_look_heard(look, emission, matcap_mask, None)
+    }
+
+    /// `own_look_drawn` while a world sends AudioLink's texture `heard`, or none.
+    fn own_look_heard(look: crate::vrm::expressions::Look, emission: Option<crate::vrm::Image>, matcap_mask: Option<crate::vrm::Image>, heard: Option<&[f32; avatar_core::audio_link::TEXELS]>) -> ([u8; 4], [u8; 4]) {
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| [x, y, 0.0]).collect::<Vec<_>>());
@@ -2185,6 +2284,9 @@ mod tests {
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT));
         appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
+        if let Some(heard) = heard {
+            appearance.hear(heard);
+        }
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 32).unwrap();
         let image = renderer.read().unwrap();
         (pixel(&image, 64, 8, 16), pixel(&image, 64, 24, 16))
@@ -2215,6 +2317,170 @@ mod tests {
         let linear = |pixel: [u8; 4]| crate::vrm::srgb_to_linear(pixel[0] as f32 / 255.0);
         let share = (linear(half) - linear(plain)) / (linear(whole) - linear(plain));
         assert!((share - 128.0 / 255.0).abs() < 0.05, "a mask of 128 replaces {share} of the way to white, from {plain:?} to {whole:?}");
+    }
+
+    mod heard_test {
+        use avatar_core::audio_link::poiyomi::{Band, CenterOut, Emission, Matcap, Term, Terms};
+        use avatar_core::audio_link::{FILTERED, TEXELS, VU, WIDTH};
+
+        pub fn terms(emission: Option<Emission>, matcaps: [Option<Matcap>; 4]) -> Terms {
+            Terms { anim_toggle: 1.0, anim_toggle_property: "_AudioLinkAnimToggle".into(), smoothing: [0.0, 0.5, 0.0, 0.25], emission, matcaps }
+        }
+
+        pub fn term(band: Band, range: [f32; 2]) -> Option<Term> {
+            Some(Term { band, range })
+        }
+
+        pub fn emission() -> Emission {
+            Emission { add: term(Band::Volume, [0.1, 0.5]), multiply: term(Band::LowMid, [0.5, 1.5]), center_out: Some(CenterOut { band: Band::Bass, range: [0.0, 0.4], size: 0.2, duration: 0.5 }) }
+        }
+
+        /// A texture whose every texel a level or the centre-out could read holds a value of its own: the newest bass
+        /// and its history one value, so wherever the centre-out reads it reads that.
+        pub fn texture() -> Box<[f32; TEXELS]> {
+            let mut texture = Box::new([0.0; TEXELS]);
+            texture[..WIDTH].fill(0.6);
+            for band in 1..4 {
+                texture[band * WIDTH] = 0.1 * band as f32;
+                for column in 0..16 {
+                    texture[(FILTERED.1 + band) * WIDTH + column] = 0.05 + 0.01 * column as f32 + 0.2 * band as f32;
+                }
+            }
+            texture[VU.1 * WIDTH + VU.0] = 0.7;
+            texture
+        }
+    }
+
+    fn linear_red(pixel: [u8; 4]) -> f32 {
+        crate::vrm::srgb_to_linear(pixel[0] as f32 / 255.0)
+    }
+
+    /// The emission a lit material glows, drawn red over its grey neighbour, red over its look's base.
+    fn glowed(look: &crate::vrm::expressions::Look, heard: Option<&[f32; avatar_core::audio_link::TEXELS]>) -> f32 {
+        let (glowing, plain) = own_look_heard(look.clone(), None, None, heard);
+        linear_red(glowing) - linear_red(plain)
+    }
+
+    /// The first emission's strength drawn as avatar-core's `Terms::emission_strength` computes it from the texture a
+    /// world sends, the levels through each band's smoothing; as saved while the anim toggle is off or no world sends one;
+    /// from the overrides, the volume silent, where it overrides them and no world sends one.
+    #[test]
+    fn audio_link_moves_the_first_emissions_strength_as_avatar_core_computes_it() {
+        use crate::vrm::expressions::{AudioLink, Emission};
+        let texture = heard_test::texture();
+        let mut look = looks_test::look();
+        let strength = 0.2;
+        look.emission = Some(Emission { color: [1.0, 0.0, 0.0], strength, hue: 0.0, shifts_hue: false, theme: None });
+        let heard = |anim_toggle: f32| {
+            let mut look = look.clone();
+            look.audio_link = Some(AudioLink { terms: avatar_core::audio_link::poiyomi::Terms { anim_toggle, ..heard_test::terms(Some(heard_test::emission()), Default::default()) }, overrides: None });
+            look
+        };
+        let terms = heard(1.0).audio_link.unwrap().terms;
+        let expected = terms.emission_strength(&texture, 1.0, strength, 1.0);
+        assert!((expected - strength).abs() > 0.2, "the texture moves the strength: {expected}");
+        let drawn = glowed(&heard(1.0), Some(&texture));
+        assert!((drawn - expected).abs() < 0.01, "drawn {drawn}, avatar-core {expected}");
+        for (toggle, sent, why) in [(0.0, true, "the anim toggle off"), (1.0, false, "no world sending AudioLink")] {
+            let kept = glowed(&heard(toggle), sent.then_some(&*texture));
+            assert!((kept - strength).abs() < 0.01, "{why} keeps the saved strength {strength}: {kept}");
+        }
+        let overrides = [0.3, 0.9, 0.0, 0.0];
+        let plain = avatar_core::audio_link::poiyomi::Emission { center_out: None, ..heard_test::emission() };
+        let mut overridden = look.clone();
+        overridden.audio_link = Some(AudioLink { terms: heard_test::terms(Some(plain.clone()), Default::default()), overrides: Some(overrides) });
+        let mut levels = Box::new([0.0; avatar_core::audio_link::TEXELS]);
+        for (band, level) in overrides.into_iter().enumerate() {
+            levels[band * avatar_core::audio_link::WIDTH] = level;
+        }
+        let unsmoothed = avatar_core::audio_link::poiyomi::Terms { smoothing: [0.0; 4], ..heard_test::terms(Some(plain), Default::default()) };
+        let expected = unsmoothed.emission_strength(&levels, 1.0, strength, 1.0);
+        let drawn = glowed(&overridden, None);
+        assert!((drawn - expected).abs() < 0.01, "with no world sending AudioLink the overrides are the levels, the volume silent: drawn {drawn}, expected {expected}");
+        let sent = overridden.audio_link.as_ref().unwrap().terms.emission_strength(&texture, 1.0, strength, 1.0);
+        let drawn = glowed(&overridden, Some(&texture));
+        assert!((drawn - sent).abs() < 0.01, "a world sending AudioLink overrides the overrides: drawn {drawn}, expected {sent}");
+    }
+
+    /// The centre-out reads its band's row of history at the column its duration lays at the surface's angle to the
+    /// view, nearly square to it here: the newest values for a positive duration, the middle of the row for -1.
+    #[test]
+    fn the_centre_out_reads_its_bands_history_by_the_surfaces_angle_to_the_view() {
+        use avatar_core::audio_link::poiyomi::{Band, CenterOut, Emission};
+        use avatar_core::audio_link::{TEXELS, WIDTH};
+        let mut texture = Box::new([1.0; TEXELS]);
+        let ramp = |column: usize| 0.2 + 0.6 * column as f32 / (WIDTH - 1) as f32;
+        for column in 0..WIDTH {
+            texture[WIDTH + column] = ramp(column);
+        }
+        let drawn = |duration: f32| {
+            let mut look = looks_test::look();
+            look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 0.0, hue: 0.0, shifts_hue: false, theme: None });
+            let center_out = Some(CenterOut { band: Band::LowMid, range: [0.0, 1.0], size: 0.0, duration });
+            look.audio_link = Some(crate::vrm::expressions::AudioLink { terms: heard_test::terms(Some(Emission { add: None, multiply: None, center_out }), Default::default()), overrides: None });
+            glowed(&look, Some(&texture))
+        };
+        let (newest, middle) = (drawn(0.5), drawn(-1.0));
+        assert!((ramp(0) - 0.01..ramp(3) + 0.01).contains(&newest), "the newest columns: {newest}");
+        assert!((ramp(57) - 0.01..ramp(64) + 0.01).contains(&middle), "the middle columns: {middle}");
+    }
+
+    /// A matcap's AudioLink terms add to its intensity (not below none), its emission (lighting one that has none) and its
+    /// alpha (within 0 and 1), at the levels avatar-core reads, or at silent ones while the anim toggle is off.
+    #[test]
+    fn audio_link_adds_to_a_matcaps_intensity_emission_and_alpha() {
+        use avatar_core::audio_link::poiyomi::{Band, Matcap, Term, Terms};
+        let texture = heard_test::texture();
+        let (intensity, emission, alpha) = (1.0, 0.0, 0.5);
+        let drawn = |terms: &Terms| {
+            let mut look = looks_test::look();
+            look.matcaps[2] = Some(crate::vrm::expressions::Matcap { texture: None, color: [1.0, 1.0, 1.0, alpha], intensity, replace: 0.0, emission, hue: None, ..looks_test::matcap() });
+            look.audio_link = Some(crate::vrm::expressions::AudioLink { terms: terms.clone(), overrides: None });
+            glowed(&look, Some(&texture))
+        };
+        let expected = |terms: &Terms| {
+            let levels = terms.levels(&texture, terms.anim_toggle).unwrap_or_default();
+            let matcap = terms.matcaps[2].as_ref().unwrap();
+            let add = |term: &Option<Term>| term.as_ref().map_or(0.0, |term| term.value(&levels));
+            (intensity + add(&matcap.intensity_add)).max(0.0) * (emission + add(&matcap.emission_add)) * (alpha + add(&matcap.alpha_add)).clamp(0.0, 1.0)
+        };
+        let matcap = |alpha_add: [f32; 2], emission_add: [f32; 2], intensity_add: [f32; 2]| Matcap { alpha_add: heard_test::term(Band::Bass, alpha_add), emission_add: heard_test::term(Band::Treble, emission_add), intensity_add: heard_test::term(Band::HighMid, intensity_add) };
+        let slot = |matcap: Matcap| [None, None, Some(matcap), None];
+        let moved = heard_test::terms(None, slot(matcap([0.0, 0.4], [0.1, 0.5], [-0.5, 0.0])));
+        for (terms, why) in [(moved.clone(), "heard"), (Terms { anim_toggle: 0.0, ..moved }, "toggled off"), (heard_test::terms(None, slot(matcap([0.9, 0.9], [0.5, 0.5], [-2.0, -2.0]))), "no intensity"), (heard_test::terms(None, slot(matcap([0.9, 0.9], [0.5, 0.5], [0.0, 0.0]))), "whole alpha")] {
+            let (drawn, expected) = (drawn(&terms), expected(&terms));
+            assert!((drawn - expected).abs() < 0.01, "{why}: drawn {drawn}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn each_band_is_read_at_the_texel_avatar_cores_level_reads() {
+        use avatar_core::audio_link::poiyomi::{level, Band};
+        let texture: Box<[f32; avatar_core::audio_link::TEXELS]> = (0..avatar_core::audio_link::TEXELS).map(|at| at as f32).collect::<Vec<_>>().try_into().unwrap();
+        for band in [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble, Band::Volume] {
+            for smoothing in (0..=40).map(|step| step as f32 / 40.0).chain([1e-6, 0.999_9]) {
+                assert_eq!(texture[level_texel(band, smoothing) as usize], level(&texture, band, smoothing), "{band:?} at smoothing {smoothing}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_looks_audio_link_terms_pack_as_the_shader_reads_them() {
+        use avatar_core::audio_link::poiyomi::{Band, Matcap, Terms};
+        let terms = Terms { anim_toggle: 0.5, ..heard_test::terms(Some(heard_test::emission()), [None, Some(Matcap { alpha_add: None, emission_add: heard_test::term(Band::Volume, [0.0, 2.0]), intensity_add: None }), None, None]) };
+        let data = heard_data(&crate::vrm::expressions::AudioLink { terms: terms.clone(), overrides: Some([0.1, 0.2, 0.3, 0.4]) });
+        assert_eq!(data.bands, [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble].map(|band| level_texel(band, terms.smoothing[band as usize])));
+        assert_eq!(data.volume, level_texel(Band::Volume, 0.0));
+        assert_eq!((data.toggle, data.overridden, data.overrides), (0.5, 1, [0.1, 0.2, 0.3, 0.4]));
+        let term = |data: TermData| (data.range, data.band, data.present);
+        assert_eq!(term(data.add), ([0.1, 0.5], Band::Volume as u32, 1));
+        assert_eq!(term(data.multiply), ([0.5, 1.5], Band::LowMid as u32, 1));
+        let center = data.center_out;
+        assert_eq!((center.range, center.size, center.duration, center.band, center.present), ([0.0, 0.4], 0.2, 0.5, Band::Bass as u32, 1));
+        assert_eq!(data.matcap_emission.map(term), [([0.0; 2], 0, 0), ([0.0, 2.0], Band::Volume as u32, 1), ([0.0; 2], 0, 0), ([0.0; 2], 0, 0)]);
+        assert!(data.matcap_alpha.iter().chain(&data.matcap_intensity).all(|data| data.present == 0), "an absent term is left out");
+        let bare = heard_data(&crate::vrm::expressions::AudioLink { terms: heard_test::terms(None, Default::default()), overrides: None });
+        assert_eq!((bare.overridden, bare.add.present, bare.multiply.present, bare.center_out.present), (0, 0, 0, 0));
     }
 
     /// How long after its first capture `look_drawn` takes its second: a third of the twenty seconds a theme colour's
@@ -2726,7 +2992,7 @@ mod tests {
 
     #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
-        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, flat: true, ramp: true, coat: true };
+        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, coat: true };
         for shading in [Shading::default(), Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false }, Shading { outline_unlit: true, ..Shading::default() }] {
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Vertex, "coated_vertex"), (naga::ShaderStage::Fragment, "depth"), (naga::ShaderStage::Fragment, "fragment"), (naga::ShaderStage::Fragment, "cutout"), (naga::ShaderStage::Fragment, "coated_fragment"), (naga::ShaderStage::Fragment, "coated_cutout")] {
                 AVATAR_SHADER.spirv(stage, entry, &shading.constants()).unwrap();

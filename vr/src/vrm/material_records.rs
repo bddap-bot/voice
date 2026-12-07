@@ -2,7 +2,7 @@
 //! emission, theme colours), its colour adjustment and outline, read from its shader family's own properties, in
 //! place of the atlas regions a converter laid them in.
 
-use super::expressions::{Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Theme};
+use super::expressions::{AudioLink, Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Theme};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
@@ -51,7 +51,7 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
             return records;
         }
     };
-    let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[] });
+    let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
     for (node, bound, value) in &output.materials {
         let (name, component) = match bound.rsplit_once('.') {
             Some((name, axis)) if axis.len() == 1 && "xrygzbwa".contains(axis) => (name, "xrygzbwa".find(axis).map(|at| at / 2)),
@@ -90,12 +90,13 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
             let lighting = m.lighting();
             let decals = [0, 1, 2, 3].map(|slot| m.decal(slot, &mut looks.decals));
             let matcap = [0, 1, 2, 3].map(|slot| m.matcap(slot));
-            let emission = m.emission();
+            let audio_link = m.audio_link();
+            let emission = m.emission(audio_link.as_ref().is_some_and(|heard| heard.terms.emission.is_some()));
             if decals.iter().all(Option::is_none) && matcap.iter().all(Option::is_none) && emission.is_none() && matches!(lighting, Lighting::Lit { ramp: None, cap: None, .. }) {
                 return layers;
             }
             let mut themes: [Option<Theme>; 4] = Default::default();
-            for slot in matcap.iter().flatten().filter_map(|(matcap, _, _)| matcap.theme).chain(emission.as_ref().and_then(|(emission, _)| emission.theme)) {
+            for slot in matcap.iter().flatten().filter_map(|(matcap, _, _)| matcap.theme).chain(emission.as_ref().and_then(|(emission, _, _)| emission.theme)) {
                 themes[slot] = Some(m.theme(slot));
             }
             let mut masks: Option<Vec<u8>> = None;
@@ -120,11 +121,25 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                 matcap
             }));
             layers.matcap_mask = masks.map(|rgba| Image { width: size.0, height: size.1, rgba });
-            let emission = emission.map(|(emission, map)| {
+            let follows = emission.as_ref().is_some_and(|(_, _, follows)| *follows);
+            let emission = emission.map(|(emission, map, _)| {
                 layers.emission = map;
                 emission
             });
-            looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None });
+            let audio_link = audio_link
+                .map(|mut heard| {
+                    if !follows {
+                        heard.terms.emission = None;
+                    }
+                    for (terms, drawn) in heard.terms.matcaps.iter_mut().zip(&matcaps_drawn) {
+                        if drawn.is_none() {
+                            *terms = None;
+                        }
+                    }
+                    heard
+                })
+                .filter(|heard| heard.terms.emission.is_some() || heard.terms.matcaps.iter().any(Option::is_some));
+            looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None, audio_link });
             layers.look = Some(looks.materials.len() - 1);
             layers
         })
@@ -442,9 +457,10 @@ impl<'a> Properties<'a> {
         Some(Decal { alpha: self.saved(&format!("_DecalBlendAlpha{n}"), 1.0), intensity: self.saved(&format!("_DecalAlphaIntensity{n}"), 1.0), color_blend: blend, image: at, hue: turned.then(hue_of) })
     }
 
-    /// The emission drawn at rest and its map, or None where none glows: VRChat Toon Standard's, or Poiyomi's first
-    /// where it glows or no other does, else its strongest, with those that glow alike folded into its map.
-    fn emission(&self) -> Option<(Emission, Option<Image>)> {
+    /// The emission drawn at rest, its map, and whether its strength follows AudioLink, or None where none glows:
+    /// VRChat Toon Standard's, or Poiyomi's first where it glows, AudioLink moves its strength (`heard`) or no other
+    /// glows, else its strongest, with those that glow alike folded into its map.
+    fn emission(&self, heard: bool) -> Option<(Emission, Option<Image>, bool)> {
         if self.toon_standard() {
             if self.float("_EmissionUV", 0.0) != 0.0 {
                 return None;
@@ -459,7 +475,7 @@ impl<'a> Properties<'a> {
                 Image { width: size.0, height: size.1, rgba }
             });
             let shifts_hue = self.record.keywords.iter().any(|keyword| keyword == "USE_HUE_SHIFT");
-            return Some((Emission { color: [r, g, b], strength: self.saved("_EmissionStrength", 1.0), hue: self.saved("_EmissionHueShift", 0.0), shifts_hue, theme: None }, map));
+            return Some((Emission { color: [r, g, b], strength: self.saved("_EmissionStrength", 1.0), hue: self.saved("_EmissionHueShift", 0.0), shifts_hue, theme: None }, map, false));
         }
         if !self.poiyomi() {
             return None;
@@ -467,13 +483,19 @@ impl<'a> Properties<'a> {
         let glows = self.glows();
         let lit: Vec<&Glow> = glows.iter().filter(|glow| glow.strength > 0.0).collect();
         let drawn = match glows.first() {
-            Some(first) if first.slot == 0 && (first.strength > 0.0 || lit.is_empty()) => first,
+            Some(first) if first.slot == 0 && (first.strength > 0.0 || heard || lit.is_empty()) => first,
             _ => *lit.iter().max_by(|a, b| a.strength.total_cmp(&b.strength))?,
         };
-        if drawn.strength == 0.0 || drawn.theme.is_none() && drawn.colour.iter().sum::<f32>() == 0.0 {
+        let follows = heard && drawn.slot == 0;
+        if drawn.strength == 0.0 && !follows || drawn.theme.is_none() && drawn.colour.iter().sum::<f32>() == 0.0 {
             return None;
         }
-        let folded: Vec<(&Glow, f32)> = glows.iter().filter(|glow| glow.replace == drawn.replace && glow.strength > 0.0 && glow.theme == drawn.theme && (drawn.theme.is_some() || glow.colour == drawn.colour)).map(|glow| (glow, glow.strength / drawn.strength)).collect();
+        // A strength AudioLink moves scales its own emission alone, so no other folds into its map.
+        let folded: Vec<(&Glow, f32)> = if follows {
+            vec![(drawn, 1.0)]
+        } else {
+            glows.iter().filter(|glow| glow.replace == drawn.replace && glow.strength > 0.0 && glow.theme == drawn.theme && (drawn.theme.is_some() || glow.colour == drawn.colour)).map(|glow| (glow, glow.strength / drawn.strength)).collect()
+        };
         let size = self.layer_size(&folded.iter().flat_map(|(glow, _)| [glow.map.as_str(), glow.mask.as_ref().map_or("", |mask| mask.property)]).collect::<Vec<_>>());
         let textured = folded.iter().any(|(glow, _)| self.slot(&glow.map).is_some() || glow.mask.is_some());
         let (map, peak) = if textured {
@@ -498,7 +520,7 @@ impl<'a> Properties<'a> {
             Some(_) => [1.0; 3],
             None => drawn.colour,
         };
-        Some((Emission { color, strength: drawn.strength * peak, hue: 0.0, shifts_hue: false, theme: drawn.theme }, map))
+        Some((Emission { color, strength: drawn.strength * peak, hue: 0.0, shifts_hue: false, theme: drawn.theme }, map, follows))
     }
 
     /// Poiyomi's emissions the map can draw, in slot order.
@@ -517,24 +539,16 @@ impl<'a> Properties<'a> {
                 let mask = self.masked(mask_property, &format!("_EmissionMask{n}Channel"), &format!("_EmissionMaskInvert{n}"), &format!("_EmissionMask{slot}GlobalMask"), 0).ok()?;
                 let theme = (self.float(&format!("_EmissionColor{n}ThemeIndex"), 0.0) as i32 - 1).clamp(-1, 3);
                 let [r, g, b, _] = self.linear(&format!("_EmissionColor{n}"), [1.0; 4]);
-                let strength = self.audio_link_strength(slot, self.saved(&format!("_EmissionStrength{n}"), 0.0));
+                let strength = self.saved(&format!("_EmissionStrength{n}"), 0.0);
                 Some(Glow { slot, strength, replace: self.saved(&format!("_EmissionReplace{slot}"), 0.0), theme: (theme >= 0).then_some(theme as usize), colour: [r, g, b], map: format!("_EmissionMap{n}"), mask })
             })
             .collect()
     }
 
-    /// Emission `slot`'s strength as AudioLink leaves it where no world sends it.
-    fn audio_link_strength(&self, slot: usize, strength: f32) -> f32 {
-        if self.float("_EnableAudioLink", 0.0) == 0.0 || self.saved("_AudioLinkAnimToggle", 1.0) == 0.0 || self.float("_AudioLinkBandOverridesEnabled", 0.0) == 0.0 || self.float(&format!("_EmissionAL{slot}Enabled"), 0.0) == 0.0 {
-            return strength;
-        }
-        let sliders = self.colour("_AudioLinkBandOverrideSliders", [0.0; 4]);
-        let level = |band: &str| [sliders[0], sliders[1], sliders[2], sliders[3], 0.0][(self.float(band, 0.0) as i32).clamp(0, 4) as usize];
-        let add = self.colour(&format!("_EmissionAL{slot}StrengthMod"), [0.0; 4]);
-        let times = self.colour(&format!("_EmissionAL{slot}Multipliers"), [1.0, 1.0, 0.0, 0.0]);
-        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        let strength = (strength + lerp(add[0], add[1], level(&format!("_EmissionAL{slot}StrengthBand")))) * lerp(times[0], times[1], level(&format!("_EmissionAL{slot}MultipliersBand")));
-        strength + self.colour(&format!("_AudioLinkEmission{slot}CenterOut"), [0.0; 4])[0]
+    fn audio_link(&self) -> Option<AudioLink> {
+        let terms = avatar_core::audio_link::poiyomi::terms(self.record)?;
+        let overrides = (self.float("_AudioLinkBandOverridesEnabled", 0.0) != 0.0).then(|| self.colour("_AudioLinkBandOverrideSliders", [0.0; 4]));
+        Some(AudioLink { terms, overrides })
     }
 
     /// The tinted main texture with what the shader lays over it before light, or None where it lays nothing: Toon

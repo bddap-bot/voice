@@ -45,7 +45,7 @@ let
       buildAndTestSubdir = "vr";
       cargoLock = {
         lockFile = ./Cargo.lock;
-        outputHashes."avatar-core-0.1.0" = "sha256-mSepeSMjPoJkqJkURJSrz8SpPL0iuQLoP8do/5V0b8o=";
+        outputHashes."avatar-core-0.1.0" = "sha256-H5EGBnhfYzdlTucnyioJPoBx2tMAOF2kvqT463to6mk=";
       };
       nativeBuildInputs = [ target.buildPackages.cmake target.rustPlatform.bindgenHook ] ++ pkgs.lib.optionals cross [ pkgs.cargo-zigbuild ];
       dontUseCmakeConfigure = true;

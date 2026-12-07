@@ -1,5 +1,6 @@
 mod action;
 mod audio;
+mod audio_link;
 mod bench;
 mod board;
 mod calls;
@@ -228,6 +229,11 @@ struct Picking {
     index: usize,
     picked: Instant,
     fetched: std::sync::mpsc::Receiver<Result<Fetched, String>>,
+}
+
+/// AudioLink's analysis of what the voice plays, while `model` draws a material that reads it.
+fn listen(model: &Model, voice: &Voice) -> Option<audio_link::Listener> {
+    model.looks().is_some_and(|looks| looks.hears()).then(|| audio_link::Listener::start(voice.ring()))
 }
 
 /// Fetches appearance `id` on a thread of its own, so the frame loop keeps drawing while it arrives.
@@ -516,6 +522,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut outlines: HashMap<Hand, (u32, (glam::Vec3, glam::Vec3, f32))> = HashMap::new();
     let mut outline_tried: HashMap<Hand, (Instant, String)> = HashMap::new();
     let mut voice = Voice::new(token.clone(), cache.clone(), state.join("voiceprint.json"));
+    let mut listener = listen(&puppet.model, &voice);
     let wake_file = state.join("wake.json");
     let wake_head = match std::fs::read(&wake_file).map_err(|error| format!("{}: {error}", wake_file.display())).and_then(|bytes| wake::Head::parse(&bytes, wake::phrase())) {
         Ok(head) => Some(std::sync::Arc::new(head)),
@@ -554,6 +561,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                     match arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())).and_then(|fetched| dressed(fetched.model, fetched.clips, id, &mut renderer, &settings.of(id))) {
                         Ok(loaded) => {
                             puppet = loaded;
+                            listener = listen(&puppet.model, &voice);
                             if let Anchor::Grounded(floor) = &mut anchor {
                                 *floor = placement::Floor::new(floor.pose);
                             }
@@ -871,6 +879,12 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         let local = quad.inverse();
         let (skin, to_window) = lit(&quad, &figure, body);
         puppet.draw(&posed, skin);
+        if let Some(listener) = &listener {
+            listener.step(delta);
+            if let Some(texture) = listener.take() {
+                puppet.drawn.hear(&texture);
+            }
+        }
         let drawn = Instant::now();
         let place = match anchor {
             Anchor::Stuck(_) | Anchor::Grounded(_) => Place::World(quad),

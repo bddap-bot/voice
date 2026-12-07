@@ -57,13 +57,13 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>, turns: Tap) -> Session {
+    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>, turns: Tap, ring: crate::audio_link::Ring) -> Session {
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         let (event_sender, events) = mpsc::channel();
         let (commands, command_receiver) = mpsc::channel();
         let played = Arc::new(Mutex::new(PlaybackBuffer::default()));
-        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), turns: Mutex::new(turns), hearing };
+        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), ring, turns: Mutex::new(turns), hearing };
         std::thread::spawn(move || {
             let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| link.run(wake))) {
                 Ok(Ok(reason) | Err(reason)) => reason,
@@ -119,6 +119,7 @@ struct Link {
     events: mpsc::Sender<Event>,
     commands: mpsc::Receiver<Command>,
     played: Arc<Mutex<PlaybackBuffer>>,
+    ring: crate::audio_link::Ring,
     turns: Mutex<Tap>,
     hearing: Arc<Mutex<Hearing>>,
 }
@@ -161,7 +162,7 @@ impl Link {
         if stopped(&self.stop) {
             return Ok("dismissed".into());
         }
-        let mut audio = Audio::open(self.played.clone())?;
+        let mut audio = Audio::open(self.played.clone(), self.ring.clone())?;
         let mut capturing = !self.muted.load(Ordering::Relaxed);
         audio.capture(capturing)?;
         let frames = relay.listen();

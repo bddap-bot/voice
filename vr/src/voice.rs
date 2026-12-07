@@ -49,6 +49,7 @@ pub struct Voice {
     stored: Option<Stored>,
     learning: Option<f32>,
     hearing: Arc<Mutex<Hearing>>,
+    ring: crate::audio_link::Ring,
     actions: Actions,
     judge: Judge,
 }
@@ -68,9 +69,14 @@ pub fn renewal_due(trace: &Trace, audio_seconds: f64, idle: Duration, quiet: boo
 impl Voice {
     pub fn new(token: Token, cache: PathBuf, voiceprint: PathBuf) -> Voice {
         let stored = Stored::read(&voiceprint);
-        let mut voice = Voice { token, cache, trace: Trace::default(), awake: None, voiceprint, stored, learning: None, hearing: Arc::default(), actions: Actions::start(), judge: Judge::start() };
+        let mut voice = Voice { token, cache, trace: Trace::default(), awake: None, voiceprint, stored, learning: None, hearing: Arc::default(), ring: Default::default(), actions: Actions::start(), judge: Judge::start() };
         voice.refilter();
         voice
+    }
+
+    /// Every session plays into it.
+    pub fn ring(&self) -> crate::audio_link::Ring {
+        self.ring.clone()
     }
 
     pub fn voice_id(&self) -> VoiceId {
@@ -171,7 +177,7 @@ impl Voice {
     pub fn summon(&mut self) {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
-        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap());
+        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone());
         self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub: Hub::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
@@ -304,7 +310,7 @@ impl Voice {
                         tracing::info!("reopening the session with the conversation");
                         awake.hub.renewing = true;
                         awake.reopened = Some(Instant::now());
-                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap());
+                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone());
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }

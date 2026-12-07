@@ -602,6 +602,7 @@ fn own_build_numbers<'a>(defined: &[&str], stepped: impl Iterator<Item = &'a str
 /// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it.
 struct Core {
     avatar: avatar_core::Avatar,
+    evaluator: avatar_core::evaluate::Evaluator,
     replay: avatar_core::replay::Replay,
     shapes: HashMap<(u32, String), (usize, usize)>,
     tips: Vec<avatar_core::replay::Tip>,
@@ -614,9 +615,10 @@ impl Core {
 
     fn with(bytes: &[u8], file: impl Fn(&str) -> Result<String, String>) -> Result<Core, String> {
         let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
-        let replay = avatar_core::replay::Replay::new(&avatar, file)?;
+        let mut evaluator = avatar_core::evaluate::Evaluator::new(&avatar).map_err(|error| format!("{error:?}"))?;
+        let replay = avatar_core::replay::Replay::new(&avatar, &mut evaluator, file)?;
         let nodes = avatar_core::physbones::Nodes::read(&avatar).map_err(|error| format!("{error:?}"))?;
-        let tips = avatar_core::replay::tips(&avatar, &nodes, &avatar_core::replay::paths(&avatar, &nodes), replay.evaluator());
+        let tips = avatar_core::replay::tips(&avatar, &nodes, &avatar_core::replay::paths(&avatar, &nodes), &evaluator);
         let mut shapes = HashMap::new();
         for (node, entry) in avatar.gltf["nodes"].as_array().into_iter().flatten().enumerate() {
             let Some(mesh) = entry["mesh"].as_u64() else { continue };
@@ -626,12 +628,13 @@ impl Core {
                 }
             }
         }
-        Ok(Core { avatar, replay, shapes, tips })
+        Ok(Core { avatar, evaluator, replay, shapes, tips })
     }
 
     /// None once the script has ended.
     fn step(&mut self, model: &crate::vrm::Model, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose)>, String> {
-        let Some((frame, evaluator)) = self.replay.step()? else { return Ok(None) };
+        let Some(frame) = self.replay.step(&mut self.evaluator)? else { return Ok(None) };
+        let evaluator = &self.evaluator;
         let output = evaluator.output();
         let mut pose = model.rest();
         for (node, local) in output.locals.iter().enumerate() {
@@ -650,7 +653,7 @@ impl Core {
 impl Core {
     /// Switches and sets `particles` as the evaluator's last frame leaves the file's particle systems.
     fn drive(&self, particles: &mut crate::vrm::particles::Particles) {
-        let evaluator = self.replay.evaluator();
+        let evaluator = &self.evaluator;
         let output = evaluator.output();
         let parents = evaluator.parents();
         let enabled: HashMap<u32, bool> = evaluator.renderer_nodes().iter().copied().zip(output.renderers.iter().copied()).collect();
@@ -827,13 +830,13 @@ mod tests {
             let Some((_, pose)) = core.step(&model, &mut hidden).unwrap() else { break };
             frames += 1;
             let worlds = model.worlds(&pose);
-            let output = core.replay.evaluator().output();
+            let output = core.evaluator.output();
             for (node, space) in output.space.iter().enumerate() {
                 let at = Vec3::from_array(space.translation.to_array());
                 assert!((worlds[node].w_axis.truncate() - at).length() < 1e-4, "frame {frames}: node {node} is drawn at {} where the evaluator holds it at {at}", worlds[node].w_axis);
             }
             for (at, renderer) in core.avatar.model.renderers.iter().enumerate() {
-                assert_eq!(hidden.contains(&(renderer.node.0 as usize)), !core.replay.evaluator().shown(at), "frame {frames}: renderer {at}");
+                assert_eq!(hidden.contains(&(renderer.node.0 as usize)), !core.evaluator.shown(at), "frame {frames}: renderer {at}");
             }
             assert!(output.blendshapes.iter().all(|(node, name, _)| core.shapes.contains_key(&(*node, name.clone()))), "every blendshape the animator binds reaches a morph target");
             let first = first.get_or_insert_with(|| worlds.clone());

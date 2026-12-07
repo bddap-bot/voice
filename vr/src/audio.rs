@@ -170,12 +170,13 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn open(played: Arc<Mutex<PlaybackBuffer>>) -> Result<Audio, String> {
+    pub fn open(played: Arc<Mutex<PlaybackBuffer>>, ring: crate::audio_link::Ring) -> Result<Audio, String> {
         let client = pulseaudio::Client::from_env(c"voice-vr").map_err(|error| format!("sound server: {error}"))?;
         let source = played;
         let fill = move |data: &mut [u8]| {
             let mut samples = vec![0.0; data.len() / 4];
             source.lock().unwrap().pull(&mut samples);
+            ring.feed(&samples);
             for (chunk, sample) in data.chunks_exact_mut(4).zip(samples) {
                 chunk.copy_from_slice(&sample.to_le_bytes());
             }

@@ -364,9 +364,6 @@ pub struct Skinned {
     morphs: Vec<Morph>,
     applied: Vec<f32>,
     touched: Vec<u32>,
-    base: Vec<(Vec3, Vec3)>,
-    offsets: Vec<u32>,
-    entries: Vec<(u32, u32)>,
     stamps: Vec<u32>,
     stamp: u32,
     spans: HashMap<usize, std::ops::Range<usize>>,
@@ -1713,25 +1710,13 @@ impl Model {
         let mut touched: Vec<u32> = morphs.iter().flat_map(|morph| morph.deltas.iter().map(|delta| delta.slot)).collect();
         touched.sort_unstable();
         touched.dedup();
-        let mut counts = vec![0u32; touched.len() + 1];
         for morph in &mut morphs {
             for delta in &mut morph.deltas {
                 delta.slot = touched.binary_search(&delta.slot).unwrap() as u32;
-                counts[delta.slot as usize + 1] += 1;
             }
         }
-        let offsets: Vec<u32> = counts.iter().scan(0, |sum, &count| { *sum += count; Some(*sum) }).collect();
-        let mut entries = vec![(0, 0); *offsets.last().unwrap() as usize];
-        let mut filled = offsets.clone();
-        for (at, morph) in morphs.iter().enumerate() {
-            for (index, delta) in morph.deltas.iter().enumerate() {
-                entries[filled[delta.slot as usize] as usize] = (at as u32, index as u32);
-                filled[delta.slot as usize] += 1;
-            }
-        }
-        let base = touched.iter().map(|&vertex| (Vec3::from(vertices[vertex as usize].position), Vec3::from(vertices[vertex as usize].normal))).collect();
         let uvs = vertices.iter().map(|vertex| vertex.uv).collect();
-        let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, base, offsets, entries, stamp: 0, spans, uvs, moved: HashMap::new(), retextured: Vec::new(), regions: HashMap::new(), surfaces: vec![Surface::default()] };
+        let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans, uvs, moved: HashMap::new(), retextured: Vec::new(), regions: HashMap::new(), surfaces: vec![Surface::default()] };
         if let Some(menu) = &self.menu {
             let hues = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Hue(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
             let colors = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Color(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
@@ -1984,39 +1969,29 @@ impl Skinned {
 
     /// Morphs the vertices to `weights`; the vertices that changed since the last call, a material swap's included.
     pub fn morph(&mut self, weights: &Weights) -> Vec<u32> {
-        let current: Vec<f32> = self.morphs.iter().map(|morph| weights[morph.mesh][morph.target]).collect();
         self.stamp += 1;
-        let mut dirty = Vec::new();
-        for (morph, (now, applied)) in self.morphs.iter().zip(current.iter().zip(&self.applied)) {
-            if now == applied {
+        let mut updated = Vec::new();
+        for (morph, applied) in self.morphs.iter().zip(&mut self.applied) {
+            let now = weights[morph.mesh][morph.target];
+            if now == *applied {
                 continue;
             }
+            // Only the step is added, so a frame costs what its moved targets touch; the rounding this accumulates stays
+            // within a tenth of a millimetre over an hour of frames, far below a texel.
+            let step = now - *applied;
+            *applied = now;
             for delta in &morph.deltas {
                 let slot = delta.slot as usize;
+                let vertex = self.touched[slot];
+                let target = &mut self.vertices[vertex as usize];
+                target.position = (Vec3::from(target.position) + delta.position * step).into();
+                target.normal = (Vec3::from(target.normal) + delta.normal * step).into();
                 if self.stamps[slot] != self.stamp {
                     self.stamps[slot] = self.stamp;
-                    dirty.push(delta.slot);
+                    updated.push(vertex);
                 }
             }
         }
-        let mut updated = Vec::with_capacity(dirty.len());
-        for slot in dirty {
-            let (mut position, mut normal) = self.base[slot as usize];
-            for &(morph, delta) in &self.entries[self.offsets[slot as usize] as usize..self.offsets[slot as usize + 1] as usize] {
-                let weight = current[morph as usize];
-                if weight != 0.0 {
-                    let delta = &self.morphs[morph as usize].deltas[delta as usize];
-                    position += delta.position * weight;
-                    normal += delta.normal * weight;
-                }
-            }
-            let vertex = self.touched[slot as usize];
-            let target = &mut self.vertices[vertex as usize];
-            target.position = position.into();
-            target.normal = normal.into();
-            updated.push(vertex);
-        }
-        self.applied = current;
         updated.append(&mut self.retextured);
         updated
     }
@@ -2685,6 +2660,30 @@ pub mod tests {
         skinned.morph(&Weights::new([[1.0, 0.0].as_slice()]));
         assert_eq!(skinned.morph(&Weights::new([[1.0, 1.0].as_slice()])), vec![2]);
         assert_eq!(skinned.vertices[2].position, [0.25, 1.5, 0.0]);
+    }
+
+    #[test]
+    fn a_morph_moved_for_an_hour_of_frames_lands_where_one_step_puts_it() {
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let position = builder.accessor("VEC3", &[0.3, 1.6, 0.1, -0.2, 1.4, 0.05, 0.0, 1.7, -0.1]);
+        let up = builder.accessor("VEC3", &[0.01, 0.02, 0.0, 0.0, 0.013, 0.0, 0.003, 0.0, 0.007]);
+        let right = builder.accessor("VEC3", &[0.017, 0.0, 0.002, 0.009, 0.0, 0.0, 0.0, 0.011, 0.0]);
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "targets": [{ "POSITION": up }, { "POSITION": right }] }] }]));
+        let model = Model::parse(&builder.glb()).unwrap();
+        let mut stepped = model.skinned().unwrap();
+        let mut random = fastrand::Rng::with_seed(7);
+        let mut last = [0.0; 2];
+        for _ in 0..90 * 3600 {
+            last = [random.f32(), random.f32()];
+            stepped.morph(&Weights::new([last.as_slice()]));
+        }
+        let mut once = model.skinned().unwrap();
+        once.morph(&Weights::new([last.as_slice()]));
+        for (stepped, once) in stepped.vertices.iter().zip(&once.vertices) {
+            let apart = (Vec3::from(stepped.position) - Vec3::from(once.position)).length();
+            assert!(apart < 1e-4, "{apart} m apart after an hour of steps");
+        }
     }
 
     #[test]

@@ -831,6 +831,8 @@ pub struct Appearance {
     joints: usize,
     model: Quat,
     materials: Buffer,
+    material_data: Vec<MaterialData>,
+    rematerialed: Vec<usize>,
     surfaces: Buffer,
     /// What `surfaces` holds, kept where reading it is cheap: the mapped memory is slow to write and seldom changes.
     surfaces_written: Vec<u8>,
@@ -1209,6 +1211,8 @@ impl Renderer {
             joints,
             model: Quat::IDENTITY,
             materials: upload(gpu, bytes_of(&material_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            rematerialed: Vec::new(),
+            material_data,
             surfaces: upload(gpu, bytes_of(&skinned.surfaces), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             surfaces_written: bytes_of(&skinned.surfaces).to_vec(),
             looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
@@ -1790,6 +1794,9 @@ impl Appearance {
             self.surfaces_written.clear();
             self.surfaces_written.extend_from_slice(bytes);
         }
+        for index in self.rematerialed.drain(..) {
+            unsafe { (self.materials.2 as *mut MaterialData).add(index).write(self.material_data[index]) };
+        }
         let target = self.vertices.2 as *mut Vertex;
         for &vertex in changed {
             unsafe { target.add(vertex as usize).write(skinned.vertices[vertex as usize]) };
@@ -1811,6 +1818,18 @@ impl Appearance {
 }
 
 impl Appearance {
+    /// Draws each listed material as given from the next frame on: its colour, alpha and cutoff.
+    pub fn rematerial(&mut self, moved: &[(usize, crate::vrm::Material)]) {
+        for (index, material) in moved {
+            let data = material_data(material);
+            let written = &mut self.material_data[*index];
+            if bytes_of(&[*written]) != bytes_of(&[data]) {
+                *written = data;
+                self.rematerialed.push(*index);
+            }
+        }
+    }
+
     /// Writes the particles born or cleared since the last call and each system's state now; `skin` places the figure
     /// as the palette's placement does.
     pub fn place_particles(&mut self, particles: &mut Particles, skin: Mat4) {

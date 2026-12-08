@@ -973,15 +973,20 @@ fn material_record(document: &Document, material: &Value, record: &avatar_core::
 
 impl Model {
     pub fn parse(bytes: &[u8]) -> Result<Model, String> {
-        Model::read(bytes, false)
+        Ok(Model::read(bytes, false, false)?.0)
+    }
+
+    /// A figure to wear, with the core's evaluator that moves it where the file is an exporter file.
+    pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
+        Model::read(bytes, false, true)
     }
 
     /// A plain binary glTF 2 scene: PNG, JPEG or WebP textures, and VRM extensions optional.
     pub fn object(bytes: &[u8]) -> Result<Model, String> {
-        Model::read(bytes, true)
+        Ok(Model::read(bytes, true, false)?.0)
     }
 
-    fn read(bytes: &[u8], object: bool) -> Result<Model, String> {
+    fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
         let (text, binary) = glb(bytes)?;
         let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
         let exported = match json["extensions"].get(EXPORTER) {
@@ -1294,9 +1299,14 @@ impl Model {
                 }
             }
         }
+        let mut evaluated = None;
         let looks = match &exported {
             Some(avatar) => {
-                let (looks, layers) = material_records::read(&material_records::at_rest(avatar), &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
+                let built = material_records::at_rest(avatar);
+                if moved {
+                    evaluated = Some(crate::evaluated::Evaluated::new(avatar, &built, humanoid.iter().map(|(_, node)| node))?);
+                }
+                let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
                 for (material, layers) in materials.iter_mut().zip(layers) {
                     let mut add = |image: Image| {
                         images.push(Texels::Made(image));
@@ -1336,7 +1346,7 @@ impl Model {
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
         let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
         model.settle_rest();
-        Ok(model)
+        Ok((model, evaluated))
     }
 
     /// The looks its materials draw: an exporter file's own, else those the menu lays over the atlas.

@@ -85,7 +85,7 @@ fn placed(contact: &Contact, world: Mat4) -> (Vec3, Vec3, f32) {
 }
 
 /// The closest points of segments `a0`–`a1` and `b0`–`b1`.
-fn closest(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec3) {
+pub fn closest(a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3) -> (Vec3, Vec3) {
     let (d1, d2, r) = (a1 - a0, b1 - b0, a0 - b0);
     let (a, e, f) = (d1.length_squared(), d2.length_squared(), d2.dot(r));
     if a <= f32::EPSILON && e <= f32::EPSILON {

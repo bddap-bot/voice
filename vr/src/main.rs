@@ -10,6 +10,7 @@ mod playback;
 mod conversation;
 mod device;
 mod dress;
+mod evaluated;
 mod gaze;
 mod identity;
 mod session;
@@ -165,6 +166,7 @@ struct Puppet {
     touch: vrm::contact::Touch,
     values: Vec<f32>,
     felt: Vec<glam::Mat4>,
+    core: Option<evaluated::Evaluated>,
 }
 
 /// Colours across a radial's bar, enough that each authored step of a stepped one shows.
@@ -253,9 +255,9 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
 
 /// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
 fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
-    let model = Model::parse(&relay.exporter(avatar)?).map_err(|error| format!("{}: {error}", avatar.id))?;
+    let (model, core) = Model::worn(&relay.exporter(avatar)?).map_err(|error| format!("{}: {error}", avatar.id))?;
     let (clips, _, _) = served(relay, &model)?;
-    dressed(model, clips, &avatar.id, renderer, &Default::default())
+    Ok(Puppet { core, ..dressed(model, clips, &avatar.id, renderer, &Default::default())? })
 }
 
 /// A puppet of `model` with its played `clips`, as `id`.
@@ -276,7 +278,7 @@ fn dressed(mut model: Model, mut clips: HashMap<String, Clip>, id: &str, rendere
     }
     let controller = model.menu.as_ref().map(|menu| Controller::new(menu, remembered));
     let particles = vrm::particles::Particles::new(&model.particles, model.menu.as_ref());
-    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new() })
+    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new(), core: None })
 }
 
 impl Puppet {
@@ -300,12 +302,33 @@ impl Puppet {
             worlds = self.model.worlds(&pose);
         }
         self.gaze.look(&self.model, &mut pose, &worlds, to_model.transform_point3(head.into()), delta);
-        for (name, weight) in self.animator.faces() {
-            self.model.express(&mut pose, name, weight);
+        match self.core.as_mut() {
+            Some(core) => {
+                let (reach, moved) = core.step(&self.model, &mut pose, body, hands, mouth, self.animator.blink(), delta, &mut self.drawn.hidden);
+                self.reach = reach;
+                self.drawn.rematerial(&moved);
+                if !self.particles.is_empty() {
+                    core.drive_particles(&mut self.particles);
+                    self.particles.step(&self.model.worlds(&pose), body, delta);
+                }
+            }
+            None => {
+                for (name, weight) in self.animator.faces() {
+                    self.model.express(&mut pose, name, weight);
+                }
+                self.model.express(&mut pose, "blink", self.animator.blink());
+                self.model.express(&mut pose, "aa", mouth);
+                self.settle(&mut pose, body, hands, delta, &idle);
+            }
         }
-        self.model.express(&mut pose, "blink", self.animator.blink());
-        self.model.express(&mut pose, "aa", mouth);
-        self.settle(&mut pose, body, hands, delta, &idle);
+        for contact in self.contacts.observe(&self.reach) {
+            let bone = |node: Option<usize>| node.and_then(|node| self.model.name(node)).unwrap_or_default();
+            match contact {
+                spring::Contact::Touched { hand, gap, node } => tracing::info!("contact: {hand} touched {} {:.1} mm deep", bone(node), -gap * 1e3),
+                spring::Contact::Released { hand } => tracing::info!("contact: {hand} let go"),
+                spring::Contact::Passed { hand, closest, node } => tracing::info!("contact: {hand} passed {} {:.1} mm away without touching", bone(node), closest * 1e3),
+            }
+        }
         self.changed = self.skinned.morph(&pose.weights);
         let worlds = self.model.worlds(&pose);
         self.felt = worlds.iter().map(|world| body * *world).collect();
@@ -356,16 +379,17 @@ impl Puppet {
         let constraints = &mut self.constraints;
         self.springs.constrained(&self.model, pose, idle, |pose| constraints.step(&self.model, pose, body));
         self.reach = self.springs.step(&self.model, pose, body, hands, delta, idle);
-        for contact in self.contacts.observe(&self.reach) {
-            let bone = |node: Option<usize>| node.and_then(|node| self.model.name(node)).unwrap_or_default();
-            match contact {
-                spring::Contact::Touched { hand, gap, node } => tracing::info!("contact: {hand} touched {} {:.1} mm deep", bone(node), -gap * 1e3),
-                spring::Contact::Released { hand } => tracing::info!("contact: {hand} let go"),
-                spring::Contact::Passed { hand, closest, node } => tracing::info!("contact: {hand} passed {} {:.1} mm away without touching", bone(node), closest * 1e3),
-            }
-        }
         if !self.particles.is_empty() {
             self.particles.step(&self.model.worlds(pose), body, delta);
+        }
+    }
+
+    /// Each simulated joint's node, name, rotation and place in model space at `posed`: an exporter file's PhysBone tips,
+    /// a VRM's spring joints.
+    fn spring_motion(&self, posed: &[glam::Mat4]) -> Vec<(usize, String, glam::Quat, glam::Vec3)> {
+        match &self.core {
+            Some(core) => core.tips.iter().map(|tip| (tip.node, self.model.name(tip.node).unwrap_or_default().to_owned(), posed[tip.node].to_scale_rotation_translation().1, posed[tip.node].transform_point3(tip.at))).collect(),
+            None => self.model.spring_motion(posed),
         }
     }
 

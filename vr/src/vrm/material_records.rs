@@ -53,10 +53,7 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
     };
     let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
     for (node, bound, value) in &output.materials {
-        let (name, component) = match bound.rsplit_once('.') {
-            Some((name, axis)) if axis.len() == 1 && "xrygzbwa".contains(axis) => (name, "xrygzbwa".find(axis).map(|at| at / 2)),
-            _ => (bound.as_str(), None),
-        };
+        let (name, component) = component(bound);
         for renderer in avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node) {
             for material in &renderer.materials {
                 let Some(record) = records.get_mut(material.0 as usize) else { continue };
@@ -75,6 +72,14 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
         }
     }
     records
+}
+
+/// A bound material property's name, and the component it binds of a colour or vector: `_Color.a` is `_Color`'s 3.
+pub fn component(bound: &str) -> (&str, Option<usize>) {
+    match bound.rsplit_once('.') {
+        Some((name, axis)) if axis.len() == 1 && "xrygzbwa".contains(axis) => (name, "xrygzbwa".find(axis).map(|at| at / 2)),
+        _ => (bound, None),
+    }
 }
 
 /// Every record's layers, in record order, and the looks they name; `texture` decodes a glTF texture's image.

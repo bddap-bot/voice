@@ -114,7 +114,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             work.push(started.elapsed());
             let kept = (work.len() % CLIP_EVERY == 1).then(|| clip.join(format!("{clipped:05}.png")));
             if kept.is_some() {
-                for (node, name, rotation, position) in puppet.model.spring_motion(&posed) {
+                for (node, name, rotation, position) in puppet.spring_motion(&posed) {
                     let position = body.transform_point3(position);
                     record_motion(&mut motion, node, name, rotation, position);
                 }
@@ -190,7 +190,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 let tip = puppet.reach.iter().find(|reach| reach.hand == FINGERTIP).copied();
                 let gap = tip.map_or(f32::INFINITY, |tip| tip.gap);
                 let bone = |node: Option<usize>| node.and_then(|node| puppet.model.name(node)).unwrap_or_default();
-                let turn = tip.and_then(|tip| tip.node).and_then(|node| Some((*rest.get(&node)?, node))).and_then(|(rest, node)| puppet.model.spring_motion(&posed).into_iter().find(|&(at, ..)| at == node).map(|(_, _, rotation, _)| rest.angle_between(rotation).to_degrees()));
+                let turn = tip.and_then(|tip| tip.node).and_then(|node| Some((*rest.get(&node)?, node))).and_then(|(rest, node)| puppet.spring_motion(&posed).into_iter().find(|&(at, ..)| at == node).map(|(_, _, rotation, _)| rest.angle_between(rotation).to_degrees()));
                 for event in contacts.observe(&puppet.reach) {
                     let line = match event {
                         Contact::Touched { hand, gap, node } => format!("{seconds:.3} s probe {probe}: {hand} touched {} {:.2} mm deep", bone(node), -gap * 1e3),
@@ -203,7 +203,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 rows.push_str(&format!("{seconds:.3},{probe},{},{},{},{}\n", phase.name(), if gap.is_finite() { format!("{:.3}", gap * 1e3) } else { String::new() }, bone(tip.and_then(|tip| tip.node)), turn.map_or(String::new(), |turn| format!("{turn:.3}"))));
                 phase = match phase {
                     Phase::Approach(travelled) if gap <= SHY => {
-                        rest = puppet.model.spring_motion(&posed).into_iter().map(|(node, _, rotation, _)| (node, rotation)).collect();
+                        rest = puppet.spring_motion(&posed).into_iter().map(|(node, _, rotation, _)| (node, rotation)).collect();
                         log.push_str(&format!("{seconds:.3} s probe {probe}: fingertip held {:.2} mm from {} after {:.0} mm\n", gap * 1e3, bone(tip.and_then(|tip| tip.node)), travelled * 1e3));
                         Phase::Wait(0)
                     }
@@ -261,6 +261,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
+        let glided = if exporter { glide(&puppet, &relay.exporter(avatar)?)? } else { String::new() };
         // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
         puppet.animator = still();
         let mut grounded = Vec::new();
@@ -277,11 +278,14 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let mut sorted = measured.clone();
         sorted.sort_by(f64::total_cmp);
         let report = format!(
-            "{}: {} vertices, {} joints, {} spring joints; gestures {played:?}; pointed with the {pointed}; {} frames past the first 45: work mean {:.2} p95 {:.2} max {:.2} ms; GPU {gpu} per frame; {}",
+            "{}: {} vertices, {} joints, {}; gestures {played:?}; pointed with the {pointed}; {} frames past the first 45: work mean {:.2} p95 {:.2} max {:.2} ms; GPU {gpu} per frame; {glided}{}",
             avatar.id,
             puppet.skinned.vertices.len(),
             puppet.skinned.joints(),
-            puppet.model.spring_joints(),
+            match &puppet.core {
+                Some(core) => format!("{} PhysBone tips moved by the core's evaluator", core.tips.len()),
+                None => format!("{} spring joints", puppet.model.spring_joints()),
+            },
             measured.len(),
             measured.iter().sum::<f64>() / measured.len() as f64,
             sorted[sorted.len() * 95 / 100],
@@ -292,6 +296,50 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         std::fs::write(pictures.join("cost.txt"), report + "\n").map_err(|error| format!("{}: {error}", pictures.display()))?;
     }
     Ok(())
+}
+
+/// How fast the puppet glides held, metres a second, and for how long after standing still while what swings settles.
+const GLIDE: f32 = 0.5;
+const GLIDING: Duration = Duration::from_secs(4);
+
+/// The puppet's figure standing still and then carried at a constant `GLIDE` at its hand-held size, as the overlay
+/// moves it, beside a second evaluator of its exporter file `bytes` given the same poses with its root carried at the
+/// figure's own scale, the hand-held size over its own: how far each PhysBone tip swings from where it stood, in its
+/// chain's length, in both, and how far the two part.
+fn glide(puppet: &crate::Puppet, bytes: &[u8]) -> Result<String, String> {
+    let core = puppet.core.as_ref().ok_or("an exporter puppet without the core's evaluator")?;
+    let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
+    let mut carried = crate::evaluated::Evaluated::new(&avatar, &[], core.posed().iter().copied())?;
+    let mut reference = crate::evaluated::Evaluated::new(&avatar, &[], std::iter::empty())?;
+    drop(avatar);
+    if carried.tips.is_empty() {
+        return Ok("gliding: no PhysBone tips; ".into());
+    }
+    let size = puppet.fit.scale;
+    let standing = puppet.model.pose(&puppet.standing);
+    let mut hidden = std::collections::HashSet::new();
+    let (settle, frames) = ((SETTLE.as_secs_f32() / FRAME.as_secs_f32()) as usize, (GLIDING.as_secs_f32() / FRAME.as_secs_f32()) as usize);
+    let mut start = None;
+    let (mut swing, mut followed, mut parted) = (0.0f32, 0.0f32, 0.0f32);
+    for at in 0..settle + frames {
+        let travelled = at.saturating_sub(settle) as f32 * FRAME.as_secs_f32() * GLIDE;
+        let body = glam::Mat4::from_translation(glam::Vec3::X * travelled) * glam::Mat4::from_scale(glam::Vec3::splat(size));
+        carried.step(&puppet.model, &mut standing.clone(), body, &[], 0.0, 0.0, FRAME.as_secs_f32(), &mut hidden);
+        reference.follow(&carried.given, glam::Vec3::X * travelled / size, glam::Quat::IDENTITY, FRAME.as_secs_f32());
+        let (now, then) = (carried.tip_places(), reference.tip_places());
+        if at + 1 < settle {
+            continue;
+        }
+        let (from_carried, from_reference) = start.get_or_insert_with(|| (now.clone(), then.clone()));
+        for (tip, ((now, then), (from_now, from_then))) in carried.tips.iter().zip(now.iter().zip(&then).zip(from_carried.iter().zip(from_reference.iter()))) {
+            let (a, b) = (now.distance(*from_now) / tip.length, then.distance(*from_then) / tip.length);
+            if a.is_finite() && b.is_finite() {
+                (swing, followed) = (swing.max(a), followed.max(b));
+                parted = parted.max(now.distance(*then) / tip.length);
+            }
+        }
+    }
+    Ok(format!("gliding at {GLIDE} m/s: {} tips swing at most {swing:.4} of their chain's length, the reference at the figure's own scale {followed:.4}, the two parting by at most {parted:.6}; ", carried.tips.len()))
 }
 
 /// An animator playing nothing, so the puppet stands in its standing pose, blinking at the seed's times.

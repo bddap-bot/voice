@@ -526,9 +526,10 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     loop {
         let (frame, pose) = match core.as_mut() {
             Some(core) => match core.step(&puppet.model, &mut puppet.drawn.hidden)? {
-                Some((frame, pose)) => {
+                Some((frame, pose, moved)) => {
+                    puppet.drawn.rematerial(&moved);
                     if !puppet.particles.is_empty() {
-                        core.drive(&mut puppet.particles);
+                        crate::evaluated::drive_particles(&core.evaluator, &mut puppet.particles);
                         puppet.particles.step(&puppet.model.worlds(&pose), to_root, RECORDED_DELTA);
                     }
                     (frame, pose)
@@ -599,12 +600,12 @@ fn own_build_numbers<'a>(defined: &[&str], stepped: impl Iterator<Item = &'a str
     stepped.filter(|name| !defined.contains(name)).filter_map(|name| Some((name.to_owned(), by_rest.get(&rest(name)?).copied().flatten()?.to_owned()))).collect()
 }
 
-/// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it.
+/// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it,
+/// its output laid over the figure as the overlay lays a live evaluator's.
 struct Core {
-    avatar: avatar_core::Avatar,
-    evaluator: avatar_core::evaluate::Evaluator,
     replay: avatar_core::replay::Replay,
-    shapes: HashMap<(u32, String), (usize, usize)>,
+    evaluator: avatar_core::evaluate::Evaluator,
+    targets: crate::evaluated::Targets,
     tips: Vec<avatar_core::replay::Tip>,
 }
 
@@ -619,46 +620,17 @@ impl Core {
         let replay = avatar_core::replay::Replay::new(&avatar, &mut evaluator, file)?;
         let nodes = avatar_core::physbones::Nodes::read(&avatar).map_err(|error| format!("{error:?}"))?;
         let tips = avatar_core::replay::tips(&avatar, &nodes, &avatar_core::replay::paths(&avatar, &nodes), &evaluator);
-        let mut shapes = HashMap::new();
-        for (node, entry) in avatar.gltf["nodes"].as_array().into_iter().flatten().enumerate() {
-            let Some(mesh) = entry["mesh"].as_u64() else { continue };
-            for (target, name) in avatar.gltf["meshes"][mesh as usize]["extras"]["targetNames"].as_array().into_iter().flatten().enumerate() {
-                if let Some(name) = name.as_str() {
-                    shapes.insert((node as u32, name.to_owned()), (mesh as usize, target));
-                }
-            }
-        }
-        Ok(Core { avatar, evaluator, replay, shapes, tips })
+        let targets = crate::evaluated::Targets::new(&avatar, &evaluator, &crate::vrm::material_records::at_rest(&avatar));
+        Ok(Core { replay, evaluator, targets, tips })
     }
 
-    /// None once the script has ended.
-    fn step(&mut self, model: &crate::vrm::Model, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose)>, String> {
+    /// The next frame's pose, and the materials its clips move; None once the script has ended.
+    #[allow(clippy::type_complexity)]
+    fn step(&mut self, model: &crate::vrm::Model, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose, Vec<(usize, crate::vrm::Material)>)>, String> {
         let Some(frame) = self.replay.step(&mut self.evaluator)? else { return Ok(None) };
-        let evaluator = &self.evaluator;
-        let output = evaluator.output();
         let mut pose = model.rest();
-        for (node, local) in output.locals.iter().enumerate() {
-            pose.place(node, Vec3::from_array(local.translation.to_array()), glam::Quat::from_array(local.rotation.to_array()), Vec3::from_array(local.scale.to_array()));
-        }
-        for (node, name, weight) in &output.blendshapes {
-            if let Some(&(mesh, target)) = self.shapes.get(&(*node, name.clone())) {
-                pose.weights[mesh][target] = weight / 100.0;
-            }
-        }
-        *hidden = self.avatar.model.renderers.iter().enumerate().filter(|&(at, _)| !evaluator.shown(at)).map(|(_, renderer)| renderer.node.0 as usize).collect();
-        Ok(Some((frame as i64, pose)))
-    }
-}
-
-impl Core {
-    /// Switches and sets `particles` as the evaluator's last frame leaves the file's particle systems.
-    fn drive(&self, particles: &mut crate::vrm::particles::Particles) {
-        let evaluator = &self.evaluator;
-        let output = evaluator.output();
-        let parents = evaluator.parents();
-        let enabled: HashMap<u32, bool> = evaluator.renderer_nodes().iter().copied().zip(output.renderers.iter().copied()).collect();
-        let active = |node: u32| std::iter::successors(Some(node as usize), |&n| parents[n]).all(|n| output.active[n]);
-        particles.apply_evaluated(&output.particles, &output.materials, &output.slots, active, |node| enabled.get(&node).copied().unwrap_or(false));
+        let moved = self.targets.apply(&self.evaluator, &model.materials, &mut pose, hidden);
+        Ok(Some((frame as i64, pose, moved)))
     }
 }
 
@@ -827,7 +799,7 @@ mod tests {
         let mut hidden = model.hidden_at_rest();
         let (mut frames, mut first, mut moved) = (0, None, false);
         while frames < 1200 {
-            let Some((_, pose)) = core.step(&model, &mut hidden).unwrap() else { break };
+            let Some((_, pose, _)) = core.step(&model, &mut hidden).unwrap() else { break };
             frames += 1;
             let worlds = model.worlds(&pose);
             let output = core.evaluator.output();
@@ -835,10 +807,10 @@ mod tests {
                 let at = Vec3::from_array(space.translation.to_array());
                 assert!((worlds[node].w_axis.truncate() - at).length() < 1e-4, "frame {frames}: node {node} is drawn at {} where the evaluator holds it at {at}", worlds[node].w_axis);
             }
-            for (at, renderer) in core.avatar.model.renderers.iter().enumerate() {
-                assert_eq!(hidden.contains(&(renderer.node.0 as usize)), !core.evaluator.shown(at), "frame {frames}: renderer {at}");
+            for (at, &node) in core.evaluator.renderer_nodes().iter().enumerate() {
+                assert_eq!(hidden.contains(&(node as usize)), !core.evaluator.shown(at), "frame {frames}: renderer {at}");
             }
-            assert!(output.blendshapes.iter().all(|(node, name, _)| core.shapes.contains_key(&(*node, name.clone()))), "every blendshape the animator binds reaches a morph target");
+            assert!(core.targets.all_reached(), "every blendshape the animator binds reaches a morph target");
             let first = first.get_or_insert_with(|| worlds.clone());
             moved |= first.iter().zip(&worlds).any(|(a, b)| (a.w_axis - b.w_axis).length() > 1e-3);
         }

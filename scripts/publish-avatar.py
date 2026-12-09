@@ -192,10 +192,19 @@ def provenance(new_path, catalog, repo, unlanded_ok, rollback_ok):
         raise SystemExit(f"{repo} cannot tell whether {new_path}'s converter commit {commit} is older than {replaced}, which wrote {catalog}; name an intended rollback with --rollback")
 
 
+# VRCFury's armature link prefixes each bone it links with a number drawn afresh on every build.
+LINKED = re.compile(r'^\[VF\d+\] ')
+
+
+def identity(name: str) -> str:
+    return LINKED.sub('', name, count=1)
+
+
 def exported(doc):
-    name = namer(doc)
+    named = namer(doc)
+    name = lambda index: identity(named(index))
     model = doc.get('extensions', {}).get('AW_avatar', {})
-    out = Counter('node:' + n.get('name', '') for n in doc.get('nodes', []))
+    out = Counter('node:' + identity(n.get('name', '')) for n in doc.get('nodes', []))
     out.update('renderer:' + name(r['node']) for r in model.get('renderers', []))
     out.update(f"physbone:{name(b['node'])}:{name(b['root'])}" for b in model.get('physbones', []))
     out.update(f"parameter:{p['name']}:{next(iter(p['default']))}" for p in model.get('parameters', []))

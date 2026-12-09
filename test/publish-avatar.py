@@ -389,6 +389,26 @@ class PublishingExports(unittest.TestCase):
             self.assertEqual(self.catalog.read_bytes(), before)
         publisher.publish_export(self.candidate(lambda doc: x(doc).update(physbones=[])), self.catalog, REPO, ['physbone:Root:Hair'])
 
+    def test_a_linked_bone_renumbered_by_its_build_is_the_same_node(self):
+        def linked(number, extra=None):
+            def change(doc):
+                doc['nodes'][2]['name'] = f'[VF{number}] Hair'
+                doc['nodes'].append({'name': extra or f'[VF{number + 1}] Tip'})
+            return change
+        self.catalog.write_bytes(self.candidate(linked(964)).read_bytes())
+        publisher.publish_export(self.candidate(linked(579)), self.catalog, REPO)
+        self.assertIn(b'[VF579] Hair', self.catalog.read_bytes())
+        before = self.catalog.read_bytes()
+        with self.assertRaises(SystemExit) as refused:
+            publisher.publish_export(self.candidate(linked(123, 'Extra')), self.catalog, REPO)
+        self.assertIn('node:Tip', str(refused.exception))
+        self.assertEqual(self.catalog.read_bytes(), before)
+        for real in ['[VF] Tip', '[VF12]Tip', '[VFX1] Tip', 'x[VF12] Tip']:
+            self.catalog.write_bytes(self.candidate(lambda doc: doc['nodes'].append({'name': real})).read_bytes())
+            with self.assertRaises(SystemExit) as refused:
+                publisher.publish_export(self.candidate(lambda doc: doc['nodes'].append({'name': 'Tip'})), self.catalog, REPO)
+            self.assertIn(f'node:{real}', str(refused.exception))
+
     def test_a_superset_installs_as_read_and_keeps_the_replaced_file(self):
         before = self.catalog.read_bytes()
         new = self.candidate(lambda doc: doc['nodes'].append({'name': 'Extra'}))

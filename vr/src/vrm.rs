@@ -334,7 +334,13 @@ struct Morph {
     mesh: usize,
     target: usize,
     deltas: Vec<Delta>,
+    /// A smaller step waits: every target on a vertex waiting at once leaves it within `UNSEEN_MOVE` and `UNSEEN_TURN`.
+    unseen_step: f32,
 }
+
+/// In the mesh's own units, metres in an exporter file; the overlay draws a figure smaller still.
+const UNSEEN_MOVE: f32 = 1e-4;
+const UNSEEN_TURN: f32 = 1e-3;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1645,7 +1651,7 @@ impl Model {
                 for (target, data) in primitive.targets.iter().enumerate() {
                     let deltas: Vec<Delta> = (0..primitive.positions.len()).filter(|&vertex| data.positions[vertex] != Vec3::ZERO || data.normals[vertex] != Vec3::ZERO).map(|vertex| Delta { slot: base + vertex as u32, position: data.positions[vertex], normal: data.normals[vertex] }).collect();
                     if !deltas.is_empty() {
-                        morphs.push(Morph { mesh: mesh_index, target, deltas });
+                        morphs.push(Morph { mesh: mesh_index, target, deltas, unseen_step: 0.0 });
                     }
                 }
                 draws.push(Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material: entry.slots.get(slot).copied().or(primitive.material).unwrap_or(self.materials.len() - 1), switched: switched.contains(&node).then_some(node), features: Features::default() });
@@ -1723,10 +1729,16 @@ impl Model {
         let mut touched: Vec<u32> = morphs.iter().flat_map(|morph| morph.deltas.iter().map(|delta| delta.slot)).collect();
         touched.sort_unstable();
         touched.dedup();
+        let mut shares = vec![0u32; touched.len()];
         for morph in &mut morphs {
             for delta in &mut morph.deltas {
                 delta.slot = touched.binary_search(&delta.slot).unwrap() as u32;
+                shares[delta.slot as usize] += 1;
             }
+        }
+        for morph in &mut morphs {
+            let reach = morph.deltas.iter().fold(0.0f32, |reach, delta| reach.max(shares[delta.slot as usize] as f32 * (delta.position.length() / UNSEEN_MOVE).max(delta.normal.length() / UNSEEN_TURN)));
+            morph.unseen_step = 1.0 / reach;
         }
         let uvs = vertices.iter().map(|vertex| vertex.uv).collect();
         let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans, uvs, moved: HashMap::new(), retextured: Vec::new(), regions: HashMap::new(), surfaces: vec![Surface::default()] };
@@ -1986,12 +1998,12 @@ impl Skinned {
         let mut updated = Vec::new();
         for (morph, applied) in self.morphs.iter().zip(&mut self.applied) {
             let now = weights[morph.mesh][morph.target];
-            if now == *applied {
+            let step = now - *applied;
+            // Adding only the step costs a frame what its visibly moved targets touch; its rounding over an hour stays
+            // far below a millimetre. A weight back at zero is always drawn, so a face at rest returns to rest.
+            if step == 0.0 || (now != 0.0 && step.abs() < morph.unseen_step) {
                 continue;
             }
-            // Only the step is added, so a frame costs what its moved targets touch; the rounding this accumulates stays
-            // within a tenth of a millimetre over an hour of frames, far below a texel.
-            let step = now - *applied;
             *applied = now;
             for delta in &morph.deltas {
                 let slot = delta.slot as usize;
@@ -2691,12 +2703,56 @@ pub mod tests {
             last = [random.f32(), random.f32()];
             stepped.morph(&Weights::new([last.as_slice()]));
         }
-        let mut once = model.skinned().unwrap();
-        once.morph(&Weights::new([last.as_slice()]));
-        for (stepped, once) in stepped.vertices.iter().zip(&once.vertices) {
-            let apart = (Vec3::from(stepped.position) - Vec3::from(once.position)).length();
+        let mut drawn = model.skinned().unwrap();
+        drawn.morph(&Weights::new([stepped.applied.as_slice()]));
+        let mut asked = model.skinned().unwrap();
+        asked.morph(&Weights::new([last.as_slice()]));
+        for ((stepped, drawn), asked) in stepped.vertices.iter().zip(&drawn.vertices).zip(&asked.vertices) {
+            let apart = (Vec3::from(stepped.position) - Vec3::from(drawn.position)).length();
             assert!(apart < 1e-4, "{apart} m apart after an hour of steps");
+            let waiting = (Vec3::from(stepped.position) - Vec3::from(asked.position)).length();
+            assert!(waiting < UNSEEN_MOVE + 1e-4, "{waiting} m from the asked weights");
         }
+    }
+
+    #[test]
+    fn a_morph_step_too_small_to_see_waits_until_the_steps_add_up_to_one() {
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let up = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0]);
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "targets": [{ "POSITION": up }] }] }]));
+        let model = Model::parse(&builder.glb()).unwrap();
+        let mut skinned = model.skinned().unwrap();
+        let step = UNSEEN_MOVE / 0.01 / 3.5;
+        let moved: Vec<bool> = (1..=9).map(|frame| !skinned.morph(&Weights::new([[step * frame.min(8) as f32].as_slice()])).is_empty()).collect();
+        assert_eq!(moved, [false, false, false, true, false, false, false, true, false], "a vertex moves once its steps add up to {UNSEEN_MOVE} m");
+        assert!((skinned.vertices[2].position[1] - (1.0 + 8.0 * step * 0.01)).abs() < 1e-6);
+        assert!(!skinned.morph(&Weights::new([[0.4 * step].as_slice()])).is_empty());
+        assert!(!skinned.morph(&Weights::new([[0.0].as_slice()])).is_empty(), "a weight back at zero is drawn at once");
+        assert!((skinned.vertices[2].position[1] - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn targets_sharing_a_vertex_wait_only_while_their_steps_together_stay_unseen() {
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        let up = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0]);
+        let right = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, 0.0]);
+        let still = builder.accessor("VEC3", &[0.0; 9]);
+        let turn = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "targets": [{ "POSITION": up }, { "POSITION": right }, { "POSITION": still, "NORMAL": turn }] }] }]));
+        let model = Model::parse(&builder.glb()).unwrap();
+        let mut skinned = model.skinned().unwrap();
+        let alone = UNSEEN_MOVE / 0.01;
+        let mut moved = skinned.morph(&Weights::new([[0.8 * alone, 0.8 * alone, 0.0].as_slice()]));
+        assert_eq!(moved, vec![2], "two steps each unseen alone add up to one seen");
+        assert!(skinned.morph(&Weights::new([[0.8 * alone, 0.8 * alone, 0.5 * UNSEEN_TURN / 0.1].as_slice()])).is_empty());
+        moved = skinned.morph(&Weights::new([[0.8 * alone, 0.8 * alone, 2.0 * UNSEEN_TURN / 0.1].as_slice()]));
+        assert_eq!(moved, vec![1], "a target moving only normals is drawn once its turn is seen");
+        assert!((skinned.vertices[1].normal[0] - 2.0 * UNSEEN_TURN).abs() < 1e-6);
     }
 
     #[test]

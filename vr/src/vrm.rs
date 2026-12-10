@@ -1331,6 +1331,19 @@ impl Model {
     }
 
     pub fn worlds(&self, pose: &Pose) -> Vec<Mat4> {
+        let mut worlds = Vec::with_capacity(self.nodes.len());
+        for (node, data) in self.nodes.iter().enumerate() {
+            let local = self.local(pose, node);
+            match data.parent {
+                None => worlds.push(local),
+                Some(parent) if parent < node => worlds.push(worlds[parent] * local),
+                Some(_) => return self.worlds_in_any_order(pose),
+            }
+        }
+        worlds
+    }
+
+    fn worlds_in_any_order(&self, pose: &Pose) -> Vec<Mat4> {
         let mut worlds: Vec<Option<Mat4>> = vec![None; self.nodes.len()];
         fn resolve(model: &Model, pose: &Pose, worlds: &mut [Option<Mat4>], node: usize) -> Mat4 {
             if let Some(world) = worlds[node] {

@@ -1,13 +1,21 @@
 struct Draw {
-    view_projection: mat4x4<f32>,
-    camera: vec3<f32>,
     material: u32,
     outline: u32,
-    outline_scale: f32,
+    eye: u32,
+}
+
+struct Eye {
+    view_projection: mat4x4<f32>,
+    camera: vec3<f32>,
     focal: f32,
-    seconds: f32,
+}
+
+struct Frame {
+    eyes: array<Eye, 2>,
     // The rotation, a quaternion, from the space the figure is placed in back to its model space.
     model: vec4<f32>,
+    outline_scale: f32,
+    seconds: f32,
 }
 
 struct Material {
@@ -28,6 +36,7 @@ struct Material {
 }
 
 var<push_constant> draw: Draw;
+@group(1) @binding(0) var<uniform> frame: Frame;
 
 @group(0) @binding(0) var base_texture: texture_2d<f32>;
 @group(0) @binding(1) var shade_texture: texture_2d<f32>;
@@ -253,13 +262,13 @@ fn skin(input: Vertex) -> Varying {
         let sampled = textureSampleLevel(outline_width_texture, texture_sampler, input.uv, 0.0);
         var width = material.outline_width * select(sampled.g, sampled.a, material.outline_layered > 0.5);
         if material.outline_screen > 0.5 {
-            width *= (draw.view_projection * vec4<f32>(position, 1.0)).w / abs(draw.focal);
+            width *= (frame.eyes[draw.eye].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[draw.eye].focal);
         } else {
-            width *= draw.outline_scale;
+            width *= frame.outline_scale;
         }
         position += normal * width;
     }
-    out.clip = draw.view_projection * vec4<f32>(position, 1.0);
+    out.clip = frame.eyes[draw.eye].view_projection * vec4<f32>(position, 1.0);
     if draw.outline != 0u {
         // The hull sits a hair behind the surface it outlines, as three-vrm draws it.
         out.clip.z += 1e-6 * out.clip.w;
@@ -530,7 +539,7 @@ fn blend(color: vec3<f32>, light: vec3<f32>, tint: vec3<f32>, strengths: vec4<f3
 // speed a turn every twenty seconds, as Unity's _Time.x counts them, and its exposure put back.
 fn theme(at: u32, look: u32, slot: u32) -> vec3<f32> {
     let rest = looks[look].themes[slot].offsets;
-    let turn = value(at, THEME_HUE, slot, rest.x) + value(at, THEME_SPEED, slot, rest.w) * draw.seconds / 20.0;
+    let turn = value(at, THEME_HUE, slot, rest.x) + value(at, THEME_SPEED, slot, rest.w) * frame.seconds / 20.0;
     let hsv = looks[look].themes[slot].hsv;
     let h = fract(hsv.x + fract(turn));
     let s = saturate(hsv.y + value(at, THEME_SATURATION, slot, rest.y));
@@ -659,7 +668,7 @@ fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f
     let fresnel = DIELECTRIC + (1.0 - DIELECTRIC) * pow5(1.0 - lh);
     let highlight = KEY_COLOR * max(0.0, ggx * max(1e-5, nl)) * fresnel * levels.w * layer.specular_tint * nl;
     let placed = reflect(-view, normal);
-    let reflected = placed + 2.0 * cross(draw.model.xyz, cross(draw.model.xyz, placed) + draw.model.w * placed);
+    let reflected = placed + 2.0 * cross(frame.model.xyz, cross(frame.model.xyz, placed) + frame.model.w * placed);
     var roughness = perceptual * (1.7 - 0.7 * perceptual);
     var mirror = mix(1.0, mix(DIELECTRIC, saturate(levels.y + 0.04), pow5(1.0 - nv)), layer.fresnel);
     // Poiyomi 9.2, whose reflection blurs by the widened roughness and so softens over a curved surface.
@@ -746,7 +755,7 @@ fn facing(input: Varying, front: bool) -> Facing {
     if !front {
         normal = -normal;
     }
-    return Facing(look, normal, normalize(draw.camera - input.world), front);
+    return Facing(look, normal, normalize(frame.eyes[draw.eye].camera - input.world), front);
 }
 
 // A flat material takes its main light's colour whole, as a Lambert surface square to it would, and the ambient

@@ -1,4 +1,4 @@
-use ash::vk;
+use ash::vk::{self, Handle};
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use std::collections::{HashMap, HashSet};
@@ -94,17 +94,32 @@ impl Shading {
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
-    view_projection: [f32; 16],
-    camera: [f32; 3],
     material: u32,
     outline: u32,
+    eye: u32,
+}
+
+/// What a drawing reads that changes from frame to frame, kept out of its recorded commands so that a target whose
+/// draws are unchanged submits the commands it recorded before.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Frame {
+    eyes: [Eye; 2],
+    /// The rotation from the space the figure is placed in back to its model space, where a clear coat's fallback is
+    /// looked up.
+    model: [f32; 4],
     outline_scale: f32,
-    focal: f32,
     /// Seconds the figure's expressions have run, wrapped at THEME_WRAP, which turns a theme colour's hue at its speed.
     seconds: f32,
-    /// The rotation from the space the figure is placed in back to its model space, where a clear coat's fallback is
-    /// looked up: a quaternion, since a matrix would take the push constants past the 128 bytes every device allows.
-    model: [f32; 4],
+    pad: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Eye {
+    view_projection: [f32; 16],
+    camera: [f32; 3],
+    focal: f32,
 }
 
 /// The seconds a figure has shown wrap at this before the shader reads them as an f32, which past a day would step them
@@ -578,6 +593,10 @@ struct Target {
     framebuffer: vk::Framebuffer,
     commands: vk::CommandBuffer,
     fence: vk::Fence,
+    frame: Buffer,
+    set: vk::DescriptorSet,
+    /// What `commands` were recorded to draw, as `Renderer::recording` lists it; empty when they must be recorded anew.
+    recorded: Vec<u64>,
 }
 
 /// Good until `RING - 1` more drawings are submitted: the one after reuses its target and fence.
@@ -641,8 +660,12 @@ pub struct Renderer {
     samples: Texture,
     render_pass: vk::RenderPass,
     set_layout: SetLayout,
+    frame_layout: SetLayout,
+    frame_sets: vk::DescriptorPool,
     layout: vk::PipelineLayout,
     pipelines: HashMap<PipelineKey, vk::Pipeline>,
+    recording: Vec<u64>,
+    recordings: usize,
     sampler: vk::Sampler,
     edge_sampler: vk::Sampler,
     pub outline_scale: f32,
@@ -796,6 +819,9 @@ impl Density {
 
 pub struct Appearance {
     gpu: Rc<Gpu>,
+    /// Distinct for every appearance made, so that a target's kept commands never pass for another's whose buffers
+    /// took the freed handles of the first.
+    id: u64,
     descriptors: vk::DescriptorPool,
     textures: Vec<Texture>,
     vertices: Buffer,
@@ -806,6 +832,8 @@ pub struct Appearance {
     model: Quat,
     materials: Buffer,
     surfaces: Buffer,
+    /// What `surfaces` holds, kept where reading it is cheap: the mapped memory is slow to write and seldom changes.
+    surfaces_written: Vec<u8>,
     looks: Buffer,
     untinted_cells: Buffer,
     /// AudioLink's texture, read by texel alone, so a buffer stands in for it, then whether a world sends it.
@@ -990,7 +1018,9 @@ impl Renderer {
             vk::DescriptorSetLayoutBinding::default().binding(20).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let set_layout = SetLayout::new(device, &bindings)?;
-        let set_layouts = [set_layout.layout];
+        let frame_layout = SetLayout::new(device, &[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(both)])?;
+        let frame_sets = frame_layout.pool(device, RING as u32)?;
+        let set_layouts = [set_layout.layout, frame_layout.layout];
         let push_ranges = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT).size(std::mem::size_of::<Push>() as u32)];
         let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push_ranges), None) }.map_err(vk_error("vkCreatePipelineLayout"))?;
         let sampler = |address| unsafe {
@@ -1028,8 +1058,12 @@ impl Renderer {
             targets: Vec::new(),
             render_pass,
             set_layout,
+            frame_layout,
+            frame_sets,
             layout,
             pipelines: HashMap::new(),
+            recording: Vec::new(),
+            recordings: 0,
             sampler,
             edge_sampler,
             outline_scale,
@@ -1056,7 +1090,11 @@ impl Renderer {
         for _ in 0..RING {
             let commands = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.gpu.pool).command_buffer_count(1)) }.map_err(vk_error("vkAllocateCommandBuffers"))?[0];
             let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None) }.map_err(vk_error("vkCreateFence"))?;
-            self.targets.push(Target { texture: null_texture(), framebuffer: vk::Framebuffer::null(), commands, fence });
+            let frame = self.gpu.host_buffer(std::mem::size_of::<Frame>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+            let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.frame_sets).set_layouts(&[self.frame_layout.layout])) }.map_err(vk_error("vkAllocateDescriptorSets"))?[0];
+            let info = [vk::DescriptorBufferInfo::default().buffer(frame.0).range(vk::WHOLE_SIZE)];
+            unsafe { device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)], &[]) };
+            self.targets.push(Target { texture: null_texture(), framebuffer: vk::Framebuffer::null(), commands, fence, frame, set, recorded: Vec::new() });
         }
         self.remake()
     }
@@ -1073,6 +1111,7 @@ impl Renderer {
         unsafe {
             let _ = device.device_wait_idle();
             for target in &mut self.targets {
+                target.recorded.clear();
                 device.destroy_framebuffer(std::mem::replace(&mut target.framebuffer, vk::Framebuffer::null()), None);
                 destroy(&self.gpu, &std::mem::replace(&mut target.texture, null_texture()));
             }
@@ -1157,7 +1196,9 @@ impl Renderer {
             Some(cells) if !cells.is_empty() => cells.to_vec(),
             _ => vec![[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]],
         };
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut appearance = Appearance {
+            id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gpu: gpu.clone(),
             descriptors,
             textures: Vec::new(),
@@ -1169,6 +1210,7 @@ impl Renderer {
             model: Quat::IDENTITY,
             materials: upload(gpu, bytes_of(&material_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             surfaces: upload(gpu, bytes_of(&skinned.surfaces), vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            surfaces_written: bytes_of(&skinned.surfaces).to_vec(),
             looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             untinted_cells: upload(gpu, bytes_of(&untinted_cells), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             audio_link: upload(gpu, &[0; (avatar_core::audio_link::TEXELS + 1) * 4], vk::BufferUsageFlags::STORAGE_BUFFER)?,
@@ -1574,14 +1616,53 @@ impl Renderer {
         let target = &self.targets[self.next];
         unsafe { device.wait_for_fences(&[target.fence], true, u64::MAX) }.map_err(vk_error("vkWaitForFences"))?;
         self.time_drawing(self.next)?;
-        let device = &self.gpu.device;
-        let target = &self.targets[self.next];
         let [width, height] = self.eye;
         assert!(texels <= width && texels <= height, "{texels} texels per eye overflow the {width}x{height} target");
+        let mut frame = Frame { model: appearance.model.to_array(), outline_scale: self.outline_scale, seconds: (appearance.seconds % THEME_WRAP) as f32, ..Frame::default() };
+        for (side, projection) in eyes.iter().enumerate() {
+            let Some(projection) = projection else { continue };
+            let view_projection = *projection * space;
+            frame.eyes[side] = Eye { view_projection: view_projection.to_cols_array(), camera: camera(view_projection).to_array(), focal: projection.y_axis.y };
+        }
+        let target = &mut self.targets[self.next];
+        unsafe { (target.frame.2 as *mut Frame).write(frame) };
+        // Particles are drawn from push constants that change every frame, so a figure showing any records anew.
+        let particles = appearance.particles.as_ref().is_some_and(|particles| !particles.shown.is_empty());
+        let recording = &mut self.recording;
+        recording.clear();
+        recording.extend([appearance.id, texels as u64, eyes[0].is_some() as u64 | (eyes[1].is_some() as u64) << 1]);
+        for (drawn, pipeline) in appearance.draws() {
+            recording.extend([pipeline.as_raw(), drawn.set.as_raw(), drawn.material as u64 | (drawn.outline as u64) << 32, drawn.first as u64 | (drawn.count as u64) << 32]);
+        }
+        if particles || target.recorded != *recording {
+            target.recorded.clear();
+            self.record(appearance, eyes, space, texels)?;
+            if !particles {
+                self.targets[self.next].recorded.clone_from(&self.recording);
+            }
+        }
+        let device = &self.gpu.device;
+        let target = &self.targets[self.next];
+        unsafe {
+            let buffers = [target.commands];
+            device.reset_fences(&[target.fence]).map_err(vk_error("vkResetFences"))?;
+            device.queue_submit(self.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], target.fence).map_err(vk_error("vkQueueSubmit"))?;
+        }
+        appearance.drawing.set(Some(target.fence));
+        self.timed[self.next] = self.timestamps.is_some();
+        self.last = Some((self.next, texels));
+        self.next = (self.next + 1) % RING;
+        Ok(Drawing { gpu: self.gpu.clone(), fence: target.fence, texture: self.gpu.texture_data(target.texture.image, width * 2, height, FORMAT) })
+    }
+
+    fn record(&mut self, appearance: &Appearance, eyes: [Option<Mat4>; 2], space: Mat4, texels: u32) -> Result<(), String> {
+        self.recordings += 1;
+        let device = &self.gpu.device;
+        let target = &self.targets[self.next];
         let clear = [vk::ClearValue { color: vk::ClearColorValue { float32: [0.0; 4] } }, vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } }];
         unsafe {
             device.reset_command_buffer(target.commands, vk::CommandBufferResetFlags::empty()).map_err(vk_error("vkResetCommandBuffer"))?;
-            device.begin_command_buffer(target.commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_error("vkBeginCommandBuffer"))?;
+            device.begin_command_buffer(target.commands, &vk::CommandBufferBeginInfo::default()).map_err(vk_error("vkBeginCommandBuffer"))?;
             if let Some(pool) = self.timestamps {
                 device.cmd_reset_query_pool(target.commands, pool, 2 * self.next as u32, 2);
                 device.cmd_write_timestamp(target.commands, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 2 * self.next as u32);
@@ -1594,7 +1675,6 @@ impl Renderer {
             {
                 for (side, projection) in eyes.iter().enumerate() {
                     let Some(projection) = projection else { continue };
-                    let view_projection = *projection * space;
                     let x = (side as u32 * texels) as f32;
                     device.cmd_set_viewport(target.commands, 0, &[vk::Viewport { x, y: 0.0, width: texels as f32, height: texels as f32, min_depth: 0.0, max_depth: 1.0 }]);
                     device.cmd_set_scissor(target.commands, 0, &[vk::Rect2D { offset: vk::Offset2D { x: x as i32, y: 0 }, extent: vk::Extent2D { width: texels, height: texels } }]);
@@ -1603,18 +1683,16 @@ impl Renderer {
                         None => device.cmd_bind_vertex_buffers(target.commands, 0, &[appearance.vertices.0], &[0]),
                     }
                     device.cmd_bind_index_buffer(target.commands, appearance.indices.0, 0, vk::IndexType::UINT32);
-                    let shown = || appearance.drawn.iter().filter(|drawn| drawn.switched.is_none_or(|node| !appearance.hidden.contains(&node)));
-                    let depths = shown().filter_map(|drawn| Some((drawn, drawn.depth?)));
-                    for (drawn, pipeline) in depths.chain(shown().map(|drawn| (drawn, drawn.pipeline))) {
-                        let push = Push { view_projection: view_projection.to_cols_array(), camera: camera(view_projection).to_array(), material: drawn.material, outline: drawn.outline as u32, outline_scale: self.outline_scale, focal: projection.y_axis.y, seconds: (appearance.seconds % THEME_WRAP) as f32, model: appearance.model.to_array() };
+                    for (drawn, pipeline) in appearance.draws() {
+                        let push = Push { material: drawn.material, outline: drawn.outline as u32, eye: side as u32 };
                         let bytes = std::slice::from_raw_parts(&push as *const Push as *const u8, std::mem::size_of::<Push>());
                         device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[drawn.set], &[]);
+                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[drawn.set, target.set], &[]);
                         device.cmd_push_constants(target.commands, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                         device.cmd_draw_indexed(target.commands, drawn.count, 1, drawn.first, 0, 0);
                     }
                     let Some(particles) = &appearance.particles else { continue };
-                    let view_projection = view_projection * particles.space;
+                    let view_projection = *projection * space * particles.space;
                     let (right, up, focal) = view_axes(view_projection);
                     device.cmd_bind_index_buffer(target.commands, particles.indices.0, 0, vk::IndexType::UINT32);
                     for &(system, set, blend, now) in &particles.shown {
@@ -1634,15 +1712,8 @@ impl Renderer {
                 device.cmd_write_timestamp(target.commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * self.next as u32 + 1);
             }
             device.end_command_buffer(target.commands).map_err(vk_error("vkEndCommandBuffer"))?;
-            let buffers = [target.commands];
-            device.reset_fences(&[target.fence]).map_err(vk_error("vkResetFences"))?;
-            device.queue_submit(self.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], target.fence).map_err(vk_error("vkQueueSubmit"))?;
         }
-        appearance.drawing.set(Some(target.fence));
-        self.timed[self.next] = self.timestamps.is_some();
-        self.last = Some((self.next, texels));
-        self.next = (self.next + 1) % RING;
-        Ok(Drawing { gpu: self.gpu.clone(), fence: target.fence, texture: self.gpu.texture_data(target.texture.image, width * 2, height, FORMAT) })
+        Ok(())
     }
 
     /// The last frame's two eye images side by side, at the size it drew them.
@@ -1698,6 +1769,11 @@ fn material_data(material: &crate::vrm::Material) -> MaterialData {
 }
 
 impl Appearance {
+    fn draws(&self) -> impl Iterator<Item = (&DrawCall, vk::Pipeline)> {
+        let shown = || self.drawn.iter().filter(|drawn| drawn.switched.is_none_or(|node| !self.hidden.contains(&node)));
+        shown().filter_map(|drawn| Some((drawn, drawn.depth?))).chain(shown().map(|drawn| (drawn, drawn.pipeline)))
+    }
+
     fn settled(&self) {
         if let Some(fence) = self.drawing.take() {
             unsafe { self.gpu.device.wait_for_fences(&[fence], true, u64::MAX) }.expect("vkWaitForFences");
@@ -1709,7 +1785,11 @@ impl Appearance {
         self.settled();
         skinned.write_palette(worlds, placement, unsafe { std::slice::from_raw_parts_mut(self.palette.2 as *mut Mat4, self.joints) });
         let bytes = bytes_of(&skinned.surfaces);
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.surfaces.2, bytes.len()) };
+        if self.surfaces_written != bytes {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.surfaces.2, bytes.len()) };
+            self.surfaces_written.clear();
+            self.surfaces_written.extend_from_slice(bytes);
+        }
         let target = self.vertices.2 as *mut Vertex;
         for &vertex in changed {
             unsafe { target.add(vertex as usize).write(skinned.vertices[vertex as usize]) };
@@ -1812,7 +1892,10 @@ impl Drop for Renderer {
             for target in &self.targets {
                 device.destroy_fence(target.fence, None);
                 device.free_command_buffers(self.gpu.pool, &[target.commands]);
+                self.gpu.free_buffer(target.frame);
             }
+            device.destroy_descriptor_pool(self.frame_sets, None);
+            device.destroy_descriptor_set_layout(self.frame_layout.layout, None);
             if let Some(pool) = self.timestamps {
                 device.destroy_query_pool(pool, None);
             }
@@ -1954,6 +2037,33 @@ mod tests {
                 assert!(middle[0] > 0 || middle[1] > 0 || middle[2] > 0);
             }
         }
+    }
+
+    #[test]
+    fn a_target_drawing_again_what_it_drew_before_shows_this_frames_view() {
+        let model = Model::parse(&figure(Version::One)).unwrap();
+        let pose = model.rest();
+        let eyes = [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)].map(|eye| eye_projection(eye, 0.2, 0.2));
+        let aside = Mat4::from_translation(Vec3::new(0.05, 0.02, 0.0));
+        let mut skinned = model.skinned().unwrap();
+        let changed = skinned.morph(&pose.weights);
+        let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
+        let worlds = model.worlds(&pose);
+        let placement = fit.placement(&model, &worlds, crate::FLOOR);
+        let gpu = Rc::new(Gpu::new(None).unwrap());
+        let drawn = |frames: &[Mat4]| {
+            let mut renderer = Renderer::new(gpu.clone(), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
+            let mut appearance = renderer.appearance(&model, &skinned).unwrap();
+            appearance.update(&skinned, &worlds, placement, &changed);
+            for &space in frames {
+                renderer.render(&appearance, eyes, space, 64).unwrap();
+            }
+            assert_eq!(renderer.recordings, frames.len().min(RING), "a target records once and draws again what it recorded");
+            renderer.read().unwrap()
+        };
+        let again = drawn(&[[Mat4::IDENTITY; RING].as_slice(), &[aside]].concat());
+        assert_eq!(again, drawn(&[aside]));
+        assert_ne!(again, drawn(&[Mat4::IDENTITY]), "the two views differ");
     }
 
     #[test]

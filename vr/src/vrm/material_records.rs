@@ -82,69 +82,94 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
     let decoded = RefCell::new(HashMap::new());
     let mut looks = Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None };
     let mut matcaps: Vec<u32> = Vec::new();
+    // A decoded texture is dropped after the last record that names it, so the records' textures are never all held at once.
+    let mut readers: HashMap<u32, usize> = HashMap::new();
+    for record in records {
+        for texture in textures(record) {
+            *readers.entry(texture).or_default() += 1;
+        }
+    }
     let layers = records
         .iter()
         .map(|record| {
-            let m = Properties { record, texture, decoded: &decoded };
-            let mut layers = Layers { base: m.albedo(), outline: m.outline(), ..Layers::default() };
-            let lighting = m.lighting();
-            let decals = [0, 1, 2, 3].map(|slot| m.decal(slot, &mut looks.decals));
-            let matcap = [0, 1, 2, 3].map(|slot| m.matcap(slot));
-            let audio_link = m.audio_link();
-            let emission = m.emission(audio_link.as_ref().is_some_and(|heard| heard.terms.emission.is_some()));
-            if decals.iter().all(Option::is_none) && matcap.iter().all(Option::is_none) && emission.is_none() && matches!(lighting, Lighting::Lit { ramp: None, cap: None, .. }) {
-                return layers;
-            }
-            let mut themes: [Option<Theme>; 4] = Default::default();
-            for slot in matcap.iter().flatten().filter_map(|(matcap, _, _)| matcap.theme).chain(emission.as_ref().and_then(|(emission, _, _)| emission.theme)) {
-                themes[slot] = Some(m.theme(slot));
-            }
-            let mut masks: Option<Vec<u8>> = None;
-            let size = m.layer_size(&matcap.iter().flatten().filter_map(|(_, mask, _)| mask.as_ref()).map(|mask| mask.property).collect::<Vec<_>>());
-            let matcaps_drawn = matcap.map(|slot_matcap| slot_matcap.map(|(mut matcap, mask, image)| {
-                if let Some(mask) = mask {
-                    let cover = m.mask(&mask, size);
-                    let channel = masks.get_or_insert_with(|| vec![255; (size.0 * size.1 * 4) as usize]);
-                    let slot = mask.slot;
-                    for (texel, value) in cover.into_iter().enumerate() {
-                        channel[texel * 4 + slot] = value;
-                    }
+            let layers = (|| {
+                let m = Properties { record, texture, decoded: &decoded };
+                let mut layers = Layers { base: m.albedo(), outline: m.outline(), ..Layers::default() };
+                let lighting = m.lighting();
+                let decals = [0, 1, 2, 3].map(|slot| m.decal(slot, &mut looks.decals));
+                let matcap = [0, 1, 2, 3].map(|slot| m.matcap(slot));
+                let audio_link = m.audio_link();
+                let emission = m.emission(audio_link.as_ref().is_some_and(|heard| heard.terms.emission.is_some()));
+                if decals.iter().all(Option::is_none) && matcap.iter().all(Option::is_none) && emission.is_none() && matches!(lighting, Lighting::Lit { ramp: None, cap: None, .. }) {
+                    return layers;
                 }
-                matcap.texture = image.map(|slot| {
-                    let at = matcaps.iter().position(|&known| known == slot.texture).unwrap_or_else(|| {
-                        matcaps.push(slot.texture);
-                        looks.matcaps.push(resized(&slot.image, MATCAP));
-                        matcaps.len() - 1
-                    });
-                    at as u32
-                });
-                matcap
-            }));
-            layers.matcap_mask = masks.map(|rgba| Image { width: size.0, height: size.1, rgba });
-            let follows = emission.as_ref().is_some_and(|(_, _, follows)| *follows);
-            let emission = emission.map(|(emission, map, _)| {
-                layers.emission = map;
-                emission
-            });
-            let audio_link = audio_link
-                .map(|mut heard| {
-                    if !follows {
-                        heard.terms.emission = None;
-                    }
-                    for (terms, drawn) in heard.terms.matcaps.iter_mut().zip(&matcaps_drawn) {
-                        if drawn.is_none() {
-                            *terms = None;
+                let mut themes: [Option<Theme>; 4] = Default::default();
+                for slot in matcap.iter().flatten().filter_map(|(matcap, _, _)| matcap.theme).chain(emission.as_ref().and_then(|(emission, _, _)| emission.theme)) {
+                    themes[slot] = Some(m.theme(slot));
+                }
+                let mut masks: Option<Vec<u8>> = None;
+                let size = m.layer_size(&matcap.iter().flatten().filter_map(|(_, mask, _)| mask.as_ref()).map(|mask| mask.property).collect::<Vec<_>>());
+                let matcaps_drawn = matcap.map(|slot_matcap| slot_matcap.map(|(mut matcap, mask, image)| {
+                    if let Some(mask) = mask {
+                        let cover = m.mask(&mask, size);
+                        let channel = masks.get_or_insert_with(|| vec![255; (size.0 * size.1 * 4) as usize]);
+                        let slot = mask.slot;
+                        for (texel, value) in cover.into_iter().enumerate() {
+                            channel[texel * 4 + slot] = value;
                         }
                     }
-                    heard
-                })
-                .filter(|heard| heard.terms.emission.is_some() || heard.terms.matcaps.iter().any(Option::is_some));
-            looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None, audio_link });
-            layers.look = Some(looks.materials.len() - 1);
+                    matcap.texture = image.map(|slot| {
+                        let at = matcaps.iter().position(|&known| known == slot.texture).unwrap_or_else(|| {
+                            matcaps.push(slot.texture);
+                            looks.matcaps.push(resized(&slot.image, MATCAP));
+                            matcaps.len() - 1
+                        });
+                        at as u32
+                    });
+                    matcap
+                }));
+                layers.matcap_mask = masks.map(|rgba| Image { width: size.0, height: size.1, rgba });
+                let follows = emission.as_ref().is_some_and(|(_, _, follows)| *follows);
+                let emission = emission.map(|(emission, map, _)| {
+                    layers.emission = map;
+                    emission
+                });
+                let audio_link = audio_link
+                    .map(|mut heard| {
+                        if !follows {
+                            heard.terms.emission = None;
+                        }
+                        for (terms, drawn) in heard.terms.matcaps.iter_mut().zip(&matcaps_drawn) {
+                            if drawn.is_none() {
+                                *terms = None;
+                            }
+                        }
+                        heard
+                    })
+                    .filter(|heard| heard.terms.emission.is_some() || heard.terms.matcaps.iter().any(Option::is_some));
+                looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None, audio_link });
+                layers.look = Some(looks.materials.len() - 1);
+                layers
+            })();
+            for texture in textures(record) {
+                let left = readers.get_mut(&texture).expect("every named texture is counted");
+                *left -= 1;
+                if *left == 0 {
+                    decoded.borrow_mut().remove(&texture);
+                }
+            }
             layers
         })
         .collect();
     (looks, layers)
+}
+
+/// The textures a record's properties name, each once.
+fn textures(record: &Record) -> std::collections::BTreeSet<u32> {
+    record.properties.values().chain(record.declared.values()).filter_map(|property| match property {
+        MaterialProperty::Texture(texture) => Some(texture.texture?.0),
+        _ => None,
+    }).collect()
 }
 
 struct Properties<'a> {

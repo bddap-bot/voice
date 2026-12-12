@@ -259,7 +259,7 @@ fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Rende
 }
 
 /// A puppet of `model` with its played `clips`, as `id`.
-fn dressed(model: Model, mut clips: HashMap<String, Clip>, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+fn dressed(mut model: Model, mut clips: HashMap<String, Clip>, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
     let standing = model.standing();
     clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, model.version, model.rest_hips())?);
     let idles = clips.keys().filter(|name| motion::family(name) == IDLE).count();
@@ -270,6 +270,10 @@ fn dressed(model: Model, mut clips: HashMap<String, Clip>, id: &str, renderer: &
     let height = (HEIGHT / fit.scale).clamp(FULL_HEIGHT[0], FULL_HEIGHT[1]);
     tracing::info!("appearance {} stands {height:.2} m full size", id);
     let drawn = renderer.appearance(&model, &skinned)?;
+    // Past the upload only a menu's swatches read a material image's pixels, which a large figure would otherwise hold beside its textures.
+    if model.menu.is_none() {
+        model.images = Vec::new();
+    }
     let controller = model.menu.as_ref().map(|menu| Controller::new(menu, remembered));
     let particles = vrm::particles::Particles::new(&model.particles, model.menu.as_ref());
     Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new() })

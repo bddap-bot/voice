@@ -1196,11 +1196,16 @@ impl Model {
         if object && used.len() > OBJECT_IMAGES {
             return Err(format!("{} textures, over {OBJECT_IMAGES}", used.len()));
         }
+        // A main texture an exporter file's baked albedo replaces is never decoded, so it never holds memory beside the layers baked from it.
+        enum Texels {
+            Undecoded(usize),
+            Made(Image),
+        }
         let mut decoded: HashMap<usize, usize> = HashMap::new();
         let mut images = Vec::new();
         for image in used {
             decoded.insert(image, images.len());
-            images.push(document.image(image)?);
+            images.push(Texels::Undecoded(image));
         }
         for material in &mut materials {
             material.base_image = material.base_image.map(|image| decoded[&image]);
@@ -1282,7 +1287,7 @@ impl Model {
         }
         if let Some(layer) = menu.as_ref().and_then(|menu| menu.looks.as_ref()?.outline.as_ref()) {
             let image = images.len();
-            images.push(layer.image.clone());
+            images.push(Texels::Made(layer.image.clone()));
             for (material, json) in materials.iter_mut().zip(list("materials")) {
                 if json["extras"]["outline"].as_bool() == Some(true) {
                     material.outline = Some(Outline { width: OutlineWidth::World, factor: layer.width, width_image: Some(image), color: [1.0; 3], lighting_mix: 0.0, layered: true });
@@ -1294,7 +1299,7 @@ impl Model {
                 let (looks, layers) = material_records::read(&material_records::at_rest(avatar), &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
                 for (material, layers) in materials.iter_mut().zip(layers) {
                     let mut add = |image: Image| {
-                        images.push(image);
+                        images.push(Texels::Made(image));
                         images.len() - 1
                     };
                     if let Some(base) = layers.base {
@@ -1307,7 +1312,6 @@ impl Model {
                     }
                     material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add) });
                 }
-                // A main texture a baked albedo replaced is drawn by no material, and would only hold memory.
                 let mut kept: Vec<Option<usize>> = vec![None; images.len()];
                 let mut drawn = Vec::new();
                 for material in &mut materials {
@@ -1315,7 +1319,7 @@ impl Model {
                     let (emission, matcap_mask) = material.own.as_mut().map_or((None, None), |own| (own.emission.as_mut(), own.matcap_mask.as_mut()));
                     for image in [material.base_image.as_mut(), material.shade_image.as_mut(), emission, matcap_mask, outline].into_iter().flatten() {
                         *image = *kept[*image].get_or_insert_with(|| {
-                            drawn.push(std::mem::replace(&mut images[*image], Image { width: 0, height: 0, rgba: Vec::new() }));
+                            drawn.push(std::mem::replace(&mut images[*image], Texels::Made(Image { width: 0, height: 0, rgba: Vec::new() })));
                             drawn.len() - 1
                         });
                     }
@@ -1325,6 +1329,10 @@ impl Model {
             }
             None => None,
         };
+        let images = images.into_iter().map(|texels| match texels {
+            Texels::Undecoded(image) => document.image(image),
+            Texels::Made(image) => Ok(image),
+        }).collect::<Result<Vec<Image>, String>>()?;
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
         let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
         model.settle_rest();

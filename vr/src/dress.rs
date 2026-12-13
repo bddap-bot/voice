@@ -642,26 +642,27 @@ struct Camera {
     background: [f32; 3],
 }
 
+fn camera_floats<const N: usize>(camera: &serde_json::Value, pointer: &str) -> Result<[f32; N], String> {
+    let values = camera.pointer(pointer).and_then(serde_json::Value::as_array).ok_or(format!("camera.json: no {pointer}"))?;
+    let values: Vec<f32> = values.iter().map(|value| value.as_f64().map(|value| value as f32).filter(|value| value.is_finite()).ok_or(format!("camera.json: {pointer} is not finite numbers"))).collect::<Result<_, _>>()?;
+    values.try_into().map_err(|_| format!("camera.json: {pointer} is not {N} numbers"))
+}
+
 fn reference_camera(camera: &serde_json::Value) -> Result<Camera, String> {
-    let floats = |key: &str| -> Result<Vec<f32>, String> { camera[key].as_array().ok_or(format!("camera.json: no {key}"))?.iter().map(|value| value.as_f64().map(|value| value as f32).filter(|value| value.is_finite()).ok_or(format!("camera.json: {key} is not finite numbers"))).collect() };
-    let turn = |key: &str| -> Result<glam::Quat, String> {
-        let &[ex, ey, ez] = &floats(key)?[..] else { return Err(format!("camera.json: {key} is not three angles")) };
+    let turn = |pointer: &str| -> Result<glam::Quat, String> {
+        let [ex, ey, ez] = camera_floats(camera, pointer)?;
         Ok(glam::Quat::from_euler(glam::EulerRot::YXZ, ey.to_radians(), ex.to_radians(), ez.to_radians()))
     };
-    let &[red, green, blue] = &floats("background")?[..] else { return Err("camera.json: background is not three numbers".into()) };
-    let background = [red, green, blue];
-    let position = floats("position")?;
+    let background = camera_floats(camera, "/background")?;
     let (width, height) = (camera["width"].as_u64().ok_or("camera.json: no width")? as u32, camera["height"].as_u64().ok_or("camera.json: no height")? as u32);
     let field = (camera["fov_vertical"].as_f64().ok_or("camera.json: no fov_vertical")? as f32).to_radians();
-    let [px, py, pz] = position[..] else { return Err("camera.json: position is not three coordinates".into()) };
-    let viewer = from_unity(Vec3::new(px, py, pz), turn("rotation_euler")?);
+    let viewer = from_unity(Vec3::from(camera_floats(camera, "/position")?), turn("/rotation_euler")?);
     let (eye, ahead, up) = (viewer.transform_point3(Vec3::ZERO), viewer.transform_vector3(Vec3::Z), viewer.transform_vector3(Vec3::Y));
     let half = (field / 2.0).tan();
     let view = eye_projection(Vec3::Z, half, half).unwrap() * glam::Mat4::from_translation(Vec3::Z) * glam::Mat4::look_to_rh(eye, ahead, up);
-    let &[r, g, b] = &floats("ambient")?[..] else { return Err("camera.json: ambient is not three numbers".into()) };
-    let intensity = camera["light_intensity"].as_f64().map(|value| value as f32).filter(|value| value.is_finite()).ok_or("camera.json: no finite light_intensity")?;
-    let ambient = Some(Vec3::new(r, g, b).map(crate::vrm::srgb_to_linear)).filter(|ambient| ambient.is_finite()).ok_or("camera.json: ambient is past what a light holds")?;
-    let lights = Lights { key_direction: -from_unity(Vec3::ZERO, turn("light_euler")?).transform_vector3(Vec3::Z), key_color: Vec3::splat(intensity), rim_direction: Vec3::Y, rim_color: Vec3::ZERO, sky: ambient, ground: ambient };
+    let constant = |name: &str| camera_floats::<4>(camera, &format!("/lighting/ambient_sh/{name}")).map(|[.., constant]| constant);
+    let ambient = Vec3::new(constant("unity_SHAr")?, constant("unity_SHAg")?, constant("unity_SHAb")?);
+    let lights = Lights { key_direction: -from_unity(Vec3::ZERO, turn("/light_euler")?).transform_vector3(Vec3::Z), key_color: Vec3::from(camera_floats(camera, "/lighting/light_color")?), rim_direction: Vec3::Y, rim_color: Vec3::ZERO, sky: ambient, ground: ambient };
     Ok(Camera { view, lights, width, height, background })
 }
 
@@ -745,16 +746,32 @@ mod tests {
         Vec2::new((at.x + 1.0) / 2.0 * side - (side - camera.width as f32) / 2.0, (at.y + 1.0) / 2.0 * side - (side - camera.height as f32) / 2.0)
     }
 
+    fn lighting() -> serde_json::Value {
+        let flat = |constant: f32| serde_json::json!([0.0, 0.0, 0.0, constant]);
+        serde_json::json!({ "light_color": [1, 1, 1], "ambient_sh": { "unity_SHAr": flat(0.1), "unity_SHAg": flat(0.1), "unity_SHAb": flat(0.1), "unity_SHBr": flat(0.0), "unity_SHBg": flat(0.0), "unity_SHBb": flat(0.0), "unity_SHC": [0, 0, 0, 1] }, "environment": "environment.exr" })
+    }
+
+    #[test]
+    fn a_camera_records_ambient_light_as_its_probes_constant_term() {
+        let mut camera = serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() });
+        camera["lighting"]["ambient_sh"]["unity_SHAg"] = serde_json::json!([0.0, 0.0, 0.0, 0.3]);
+        camera["lighting"]["light_color"] = serde_json::json!([2.0, 1.0, 0.5]);
+        let lights = reference_camera(&camera).unwrap().lights;
+        assert_eq!((lights.sky, lights.ground, lights.key_color), (Vec3::new(0.1, 0.3, 0.1), Vec3::new(0.1, 0.3, 0.1), Vec3::new(2.0, 1.0, 0.5)));
+        camera["lighting"]["ambient_sh"]["unity_SHAb"] = serde_json::json!([0.1]);
+        assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: /lighting/ambient_sh/unity_SHAb is not 4 numbers"));
+    }
+
     #[test]
     fn a_camera_field_of_any_length_but_three_is_refused_by_name() {
-        let camera = serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "ambient": [0.35, 0.35, 0.35], "light_euler": [40, 160, 0], "light_intensity": 1 });
+        let camera = serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() });
         assert!(reference_camera(&camera).is_ok());
-        for field in ["background", "position", "rotation_euler", "ambient", "light_euler"] {
+        for field in ["/background", "/position", "/rotation_euler", "/light_euler", "/lighting/light_color"] {
             for length in [0, 1, 2, 4] {
                 let mut short = camera.clone();
-                short[field] = serde_json::json!(vec![0.5; length]);
+                *short.pointer_mut(field).unwrap() = serde_json::json!(vec![0.5; length]);
                 let error = reference_camera(&short).err().unwrap_or_else(|| panic!("{field} of {length} numbers was accepted"));
-                assert!(error.starts_with(&format!("camera.json: {field} is not three ")), "{field} of {length} numbers: {error}");
+                assert_eq!(error, format!("camera.json: {field} is not 3 numbers"), "{field} of {length} numbers");
             }
         }
     }
@@ -765,8 +782,8 @@ mod tests {
         let (head_at, head_turn) = (Vec3::new(0.012, 1.46, -0.016), Quat::from_euler(glam::EulerRot::XYZ, 0.06, -0.12, 0.03));
         let hips = from_unity(Vec3::new(0.0, 0.76, 0.037), Quat::from_rotation_x(-0.02));
         for (camera, version) in [
-            (serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "ambient": [0.35, 0.35, 0.35], "light_euler": [40, 160, 0], "light_intensity": 1 }), Version::One),
-            (serde_json::json!({ "position": [0.4, 1.3, 1.1], "rotation_euler": [4, 200, 2], "fov_vertical": 30, "width": 384, "height": 640, "background": [0.5, 0.5, 0.5], "ambient": [0.35, 0.35, 0.35], "light_euler": [40, 160, 0], "light_intensity": 1 }), Version::Zero),
+            (serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() }), Version::One),
+            (serde_json::json!({ "position": [0.4, 1.3, 1.1], "rotation_euler": [4, 200, 2], "fov_vertical": 30, "width": 384, "height": 640, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() }), Version::Zero),
         ] {
             let model = figure(version);
             let mut pose = model.pose(&model.standing());

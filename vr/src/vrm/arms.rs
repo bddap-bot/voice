@@ -439,6 +439,7 @@ mod tests {
         let body = r#"{"nodes":[{"translation":[0,0.3,0]}],"images":[{"uri":"a.png"}]}"#;
         assert_eq!(digest(body), digest(&body.replace("a.png", "b.png")), "an image is no part of the body");
         assert_ne!(digest(body), digest(&body.replace("0.3", "0.30")), "two spellings of one number are two bodies, whichever double a reader parses them to");
+        assert_eq!(digest(r#"{"nodes":[1]}"#), "116abf0ebc260c77c7d99e5c83b2cc160279e309748724bf81f8d094f9078664", "a body without an exporter model keeps the digest it was measured under");
     }
 
     #[test]

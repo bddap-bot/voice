@@ -105,7 +105,7 @@ test('a clip write installs its clips and every catalog figure and exporter file
   fs.writeFileSync(path.join(clips, 'clips.manifest.json'), JSON.stringify({ clips: [{ action: 'wave', name: 'wave.fbx', source: 'elsewhere' }] }));
   fs.writeFileSync(path.join(clips, 'wave.fbx'), 'wave');
   const figures = ['a.glb', 'a.vrm', 'b.vrm'].map((name) => path.join(catalog, name));
-  for (const figure of [...figures, path.join(catalog, '.hidden.vrm'), path.join(catalog, 'stray.glb')]) fs.writeFileSync(figure, glb({ asset: { version: '2.0' }, nodes: [{ name: 'Root' }] }));
+  for (const figure of [...figures, path.join(catalog, '.hidden.vrm'), path.join(catalog, 'stray.glb')]) fs.writeFileSync(figure, glb({ asset: { version: '2.0' }, nodes: [{ name: 'Root' }], extensions: { VOICE_arms: { angle: 0, body: 'b', clips: 'old', revision: 1 } } }));
   const voiceVr = path.join(root, 'voice-vr');
   const calls = path.join(root, 'calls');
   const measuring = (refused = '') => `#!/bin/sh\n[ "$2" = --clips ] || exit 2\necho "$4" >> '${calls}'\ncase "$4" in *'${refused || '-'}') exit 1;; esac\nprintf '{"angle":0.1,"body":"b","clips":"%s","revision":1}' "$(cat "$3"/*.motion "$3"/*.fbx | sha256sum | cut -c1-64)"\n`;

@@ -64,7 +64,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 if hash != exporter.content_hash {
                     return Err(format!("the exporter file arrived as {hash}, not the catalog's {}", exporter.content_hash));
                 }
-                crate::fetch_exporter(&mut relay, &avatar.id, &bytes).map(drop)
+                crate::worn_exporter(&mut relay, &avatar.id, &bytes).map(drop)
             });
             pick["exporter"] = serde_json::json!({"fetched": fetched.is_ok(), "error": fetched.err()});
         }

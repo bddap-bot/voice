@@ -422,6 +422,11 @@ class PublishingExports(unittest.TestCase):
         self.assertEqual((self.root / '.previous' / 'avatar.glb').read_bytes(), before)
 
     def test_republishing_in_place_re_measures_it_without_a_core_and_keeps_no_backup(self):
+        before = self.catalog.read_bytes()
+        with self.assertRaises(SystemExit) as refused:
+            publisher.publish_export(self.catalog, self.catalog)
+        self.assertIn('only a catalog file the guard installed', str(refused.exception))
+        self.assertEqual(self.catalog.read_bytes(), before)
         publisher.publish_export(self.candidate(lambda doc: None), self.catalog, REPO)
         (self.root / '.previous' / 'avatar.glb').unlink()
         measured.clear()
@@ -442,6 +447,7 @@ class PublishingExports(unittest.TestCase):
 
     def test_an_in_place_republish_measured_against_a_clip_directory_writes_where_named_and_leaves_the_catalog(self):
         against = []
+        self.catalog.write_bytes(publisher.with_arms(self.catalog.read_bytes(), SPREAD))
         before = self.catalog.read_bytes()
         staged = self.root / '.staged' / self.catalog.name
         staged.parent.mkdir()

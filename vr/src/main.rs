@@ -184,23 +184,21 @@ struct Fetched {
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
     let model = Model::parse(&relay.puppet(&avatar)?).map_err(|error| format!("{id}: {error}"))?;
-    let clips = spread_clips(relay, &model, id)?;
+    let clips = served_with_spread(relay, &model, id)?;
     Ok(Fetched { model, clips, core: None })
 }
 
-/// Appearance `id` read from its exporter file `bytes`, refused as `fetch` refuses a figure.
-fn fetch_exporter(relay: &mut Relay, id: &str, bytes: &[u8]) -> Result<Fetched, String> {
+fn worn_exporter(relay: &mut Relay, id: &str, bytes: &[u8]) -> Result<Fetched, String> {
     let (model, core) = Model::worn(bytes).map_err(|error| format!("{id} exporter file: {error}"))?;
-    let clips = spread_clips(relay, &model, &format!("{id} exporter file"))?;
+    let clips = served_with_spread(relay, &model, &format!("{id} exporter file"))?;
     Ok(Fetched { model, clips, core })
 }
 
-/// The clips the server plays on `model`, once its arm spread is shown measured on its own body against those clips.
-fn spread_clips(relay: &mut Relay, model: &Model, id: &str) -> Result<HashMap<String, Clip>, String> {
+fn served_with_spread(relay: &mut Relay, model: &Model, label: &str) -> Result<HashMap<String, Clip>, String> {
     let (clips, measured, _) = served(relay, model)?;
-    let spread = model.arms.as_ref().map_err(|why| format!("{id}: {why}"))?;
+    let spread = model.arms.as_ref().map_err(|why| format!("{label}: {why}"))?;
     if spread.clips != measured {
-        return Err(format!("{id}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
+        return Err(format!("{label}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
     }
     Ok(clips)
 }
@@ -269,7 +267,7 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
 /// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
 fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
     let bytes = relay.exporter(avatar)?;
-    dressed(fetch_exporter(relay, &avatar.id, &bytes)?, &avatar.id, renderer, &Default::default())
+    dressed(worn_exporter(relay, &avatar.id, &bytes)?, &avatar.id, renderer, &Default::default())
 }
 
 /// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
@@ -1391,9 +1389,9 @@ mod tests {
         let tampered = vrm::arms::rewritten(&measured, |json| json["extensions"][vrm::EXPORTER]["parameters"][0]["default"] = serde_json::json!({ "bool": true }));
         let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}", std::process::id()));
         let (_, mut relay) = republished(&cache);
-        let worn = fetch_exporter(&mut relay, "a", &measured).map(|fetched| fetched.model.arms.unwrap().angle);
+        let worn = worn_exporter(&mut relay, "a", &measured).map(|fetched| fetched.model.arms.unwrap().angle);
         let refused: Vec<_> = [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body")]
-            .into_iter().map(|(bytes, refusal)| (refusal, fetch_exporter(&mut relay, "a", &bytes).err())).collect();
+            .into_iter().map(|(bytes, refusal)| (refusal, worn_exporter(&mut relay, "a", &bytes).err())).collect();
         std::fs::remove_dir_all(&cache).ok();
         assert_eq!(worn, Ok(0.1));
         for (refusal, error) in refused {

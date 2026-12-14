@@ -230,13 +230,13 @@ def publish_export(new_path, catalog_path, core=None, drops=(), clips=None, out_
     if not catalog.with_suffix('.vrm').exists():
         raise SystemExit(f'{catalog} has no {catalog.with_suffix(".vrm").name} beside it; an exporter file is served only with its catalog figure')
     in_place = catalog.exists() and catalog.samefile(new_path)
-    if core is None and not in_place:
-        raise SystemExit(f'name the Avatar Workshop checkout whose avatar-core must read {new_path} with --core')
+    if core is None and not (in_place and ARMS in document(catalog.read_bytes()).get('extensions', {})):
+        raise SystemExit(f'name the Avatar Workshop checkout whose avatar-core must read {new_path} with --core; only a catalog file the guard installed republishes in place without it')
     if core is not None:
         changed = subprocess.run(['git', '-C', str(core), 'status', '--porcelain', '--untracked-files=all'], stdout=subprocess.PIPE, text=True)
         if git(core, 'fetch', '--quiet', 'origin') or git(core, 'merge-base', '--is-ancestor', 'HEAD', 'origin/main') or changed.returncode or changed.stdout:
             raise SystemExit(f"{core} is not a clean checkout of a commit its origin/main contains; read with landed avatar-core")
-    data = spread(Path(new_path).name, Path(new_path).read_bytes(), clips)
+    data = with_spread(Path(new_path).name, Path(new_path).read_bytes(), clips)
     if core is not None:
         with tempfile.TemporaryDirectory() as scratch:
             read = Path(scratch) / 'avatar.glb'
@@ -248,7 +248,7 @@ def publish_export(new_path, catalog_path, core=None, drops=(), clips=None, out_
     return hashlib.sha256(data).hexdigest()
 
 
-def spread(name, data, clips):
+def with_spread(name, data, clips):
     # The overlay's JSON parser can read two spellings of one number as different doubles; measure the spelling installed.
     data = with_json(data, document(data))
     return with_arms(data, measure(name, data, clips))
@@ -283,7 +283,7 @@ def publish(new_path, catalog_path, repo=None, drops=(), unlanded_ok=False, roll
     unlit = [i for i, look in enumerate(looks) if 'lighting' not in look]
     if unlit:
         raise SystemExit(f'{new_path} has looks without the lighting the overlay reads (materials {unlit}); reconvert it with the current converter')
-    data = spread(Path(new_path).name, data, clips)
+    data = with_spread(Path(new_path).name, data, clips)
     install(data, catalog, lambda old: lost(inventory(document(old)), inventory(document(data)), drops), not in_place, out_path)
     return hashlib.sha256(data).hexdigest()
 

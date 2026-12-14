@@ -8,10 +8,13 @@ use crate::motion::{family, Clip, IDLE, WALK};
 use crate::relay::{ClipEntry, Relay, Token};
 use crate::render::{eye_projection, Renderer, PAGE_HEIGHT};
 use crate::vrm::arms::{self, Clearance, Spread, RATE, TOUCH};
-use crate::vrm::{Fit, Model};
+use crate::vrm::{Fit, Model, Skinned};
 use crate::vulkan::Gpu;
 
 const TEXELS: u32 = 640;
+/// How long an exporter file's evaluator stands before its state is measured, for its animator's transitions and its PhysBones to come to rest.
+const SETTLE: f32 = 1.5;
+const FRAME: f32 = 1.0 / 90.0;
 /// Each capture's views: its turn from facing the viewer, and the square it frames in figure heights with that square's centre.
 const VIEWS: [(f32, f32, f32); 3] = [(0.0, 0.5, 0.47), (0.7, 0.5, 0.47), (0.0, 1.05, 0.5)];
 
@@ -58,10 +61,19 @@ fn staged_entries(dir: &Path) -> Result<Vec<ClipEntry>, String> {
     Ok(entries)
 }
 
-fn figure(path: &str) -> Result<(Vec<u8>, Model), String> {
+/// A figure file as the host draws it standing: an exporter file in the state its evaluator holds it, its skin moved by
+/// the blendshape weights it rests at.
+fn figure(path: &str) -> Result<(Vec<u8>, Model, Skinned), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-    let model = Model::parse(&bytes).map_err(|error| format!("{path}: {error}"))?;
-    Ok((bytes, model))
+    let (mut model, core) = Model::worn(&bytes).map_err(|error| format!("{path}: {error}"))?;
+    if let Some(core) = core {
+        model.rest_as_drawn(&mut core.build().map_err(|error| format!("{path}: {error}"))?, (SETTLE / FRAME) as usize, FRAME);
+    }
+    let mut skinned = model.skinned().map_err(|error| format!("{path}: {error}"))?;
+    let mut rest = model.rest();
+    model.hidden_by_default(&mut rest);
+    skinned.morph(&rest.weights);
+    Ok((bytes, model, skinned))
 }
 
 /// Measures a figure's arm spread against the standing idles the server plays now and the bundled walk, printing the extension that carries it.
@@ -78,9 +90,8 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
 }
 
 fn measure(relay: &mut Relay, path: &str, staged: Option<&Path>) -> Result<(), String> {
-    let (bytes, model) = figure(path)?;
+    let (bytes, model, skinned) = figure(path)?;
     let (clips, digest) = clips(relay, &model, staged)?;
-    let skinned = model.skinned()?;
     let started = Instant::now();
     let needs = arms::needs(&model, &skinned, &clips.iter().map(|(_, clip)| clip).collect::<Vec<_>>())?;
     let angle = arms::spread(&needs);
@@ -112,9 +123,8 @@ fn table(relay: &mut Relay, out: &Path, figures: &[String]) -> Result<(), String
     let mut worst = Vec::new();
     for path in figures {
         let id = Path::new(path).file_stem().and_then(|stem| stem.to_str()).unwrap_or(path).to_owned();
-        let (_, model) = figure(path)?;
+        let (_, model, skinned) = figure(path)?;
         let (clips, digest) = clips(relay, &model, None)?;
-        let skinned = model.skinned()?;
         let carried = model.arms.clone();
         let started = Instant::now();
         let needs = arms::needs(&model, &skinned, &clips.iter().map(|(_, clip)| clip).collect::<Vec<_>>())?;
@@ -161,8 +171,7 @@ fn table(relay: &mut Relay, out: &Path, figures: &[String]) -> Result<(), String
 
 /// The figure at `at` seconds into `clip`: its hips front and three-quarter, then whole, each with no spread then with `angle`.
 fn film(renderer: &mut Renderer, path: &str, clip: &Clip, at: f32, angle: f32, out: &PathBuf) -> Result<(), String> {
-    let (_, model) = figure(path)?;
-    let mut skinned = model.skinned()?;
+    let (_, model, mut skinned) = figure(path)?;
     let fit = Fit::new(&model, &skinned, 1.0);
     let mut appearance = renderer.appearance(&model, &skinned)?;
     let sampled = clip.sample(at);

@@ -9,7 +9,7 @@ use crate::{dressed, fetch_aside, preview, HEIGHT, QUAD};
 
 /// Picks each appearance of the catalog the host started with, or of `--catalog <file>`, as the host's library does: fetched aside, then dressed on this thread as the frame loop dresses it.
 /// Prints one JSON line per pick: whether it was shown, the seconds from the pick to shown, how long the frame loop was held, and the error of one not shown;
-/// for an appearance the catalog serves an exporter file for, whether the relay fetched that file with the catalog's hash.
+/// for an appearance the catalog serves an exporter file for, whether the relay fetched that file with the catalog's hash and the host would wear it: read, its arm spread measured on its body against the clips the server plays.
 /// With `--previews` it runs the library's preview thread instead and prints when each image arrived.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
     let usage = "usage: voice-vr load [--previews] [--catalog <file>] [<catalog id>...]";
@@ -58,9 +58,13 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let blocked = dressing.elapsed() + waiting;
         let mut pick = serde_json::json!({"id": avatar.id, "shown": shown.is_ok(), "seconds": started.elapsed().as_secs_f64(), "blocked": blocked.as_secs_f64(), "error": shown.err()});
         if let Some(exporter) = &avatar.exporter {
-            let fetched = Relay::connect(token, &cache).and_then(|mut relay| relay.exporter(avatar)).and_then(|bytes| {
+            let fetched = Relay::connect(token, &cache).and_then(|mut relay| {
+                let bytes = relay.exporter(avatar)?;
                 let hash = crate::relay::sha256(&bytes);
-                if hash == exporter.content_hash { Ok(()) } else { Err(format!("the exporter file arrived as {hash}, not the catalog's {}", exporter.content_hash)) }
+                if hash != exporter.content_hash {
+                    return Err(format!("the exporter file arrived as {hash}, not the catalog's {}", exporter.content_hash));
+                }
+                crate::fetch_exporter(&mut relay, &avatar.id, &bytes).map(drop)
             });
             pick["exporter"] = serde_json::json!({"fetched": fetched.is_ok(), "error": fetched.err()});
         }

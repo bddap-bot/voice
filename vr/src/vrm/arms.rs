@@ -40,7 +40,7 @@ impl Spread {
     }
 }
 
-/// The digest of what a spread is measured on: the skeleton, skins, meshes, humanoid and menu the file's JSON names, as
+/// The digest of what a spread is measured on: the skeleton, skins, meshes, humanoid, menu and exporter model the file's JSON names, as
 /// it spells them, and the binary its accessors read. Images are left out: they cost most of the reading and move no arm.
 /// The spelling and not the parsed value, since how a number parses turns on the JSON reader's build features.
 pub fn body_digest(text: &[u8], json: &Value, binary: &[u8]) -> Result<String, String> {
@@ -53,6 +53,11 @@ pub fn body_digest(text: &[u8], json: &Value, binary: &[u8]) -> Result<String, S
     let mut hasher = Sha256::new();
     for part in [top.get("nodes").copied(), top.get("skins").copied(), top.get("meshes").copied(), top.get("accessors").copied(), top.get("bufferViews").copied(), humanoid("VRMC_vrm")?, humanoid("VRM")?, extensions.get(super::expressions::EXTENSION).copied()] {
         hasher.update(part.map_or("", RawValue::get));
+        hasher.update([0]);
+    }
+    // Hashed only where present, so a figure without it keeps the digest it was measured under.
+    if let Some(model) = extensions.get(super::EXPORTER) {
+        hasher.update(model.get());
         hasher.update([0]);
     }
     let views = json["bufferViews"].as_array();
@@ -451,6 +456,7 @@ mod tests {
             (|json: &mut Value| json["nodes"][0]["translation"][1] = 1.1.into()) as fn(&mut Value),
             |json| json["bufferViews"][0]["byteStride"] = 4.into(),
             |json| json["extensions"][super::super::expressions::EXTENSION] = serde_json::json!({ "targets": [] }),
+            |json| json["extensions"][super::super::EXPORTER] = serde_json::json!({ "parameters": [] }),
         ] {
             let mut moved = body.clone();
             edit(&mut moved);

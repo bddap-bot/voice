@@ -184,12 +184,25 @@ struct Fetched {
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
     let model = Model::parse(&relay.puppet(&avatar)?).map_err(|error| format!("{id}: {error}"))?;
-    let (clips, measured, _) = served(relay, &model)?;
+    let clips = spread_clips(relay, &model, id)?;
+    Ok(Fetched { model, clips, core: None })
+}
+
+/// Appearance `id` read from its exporter file `bytes`, refused as `fetch` refuses a figure.
+fn fetch_exporter(relay: &mut Relay, id: &str, bytes: &[u8]) -> Result<Fetched, String> {
+    let (model, core) = Model::worn(bytes).map_err(|error| format!("{id} exporter file: {error}"))?;
+    let clips = spread_clips(relay, &model, &format!("{id} exporter file"))?;
+    Ok(Fetched { model, clips, core })
+}
+
+/// The clips the server plays on `model`, once its arm spread is shown measured on its own body against those clips.
+fn spread_clips(relay: &mut Relay, model: &Model, id: &str) -> Result<HashMap<String, Clip>, String> {
+    let (clips, measured, _) = served(relay, model)?;
     let spread = model.arms.as_ref().map_err(|why| format!("{id}: {why}"))?;
     if spread.clips != measured {
         return Err(format!("{id}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
     }
-    Ok(Fetched { model, clips, core: None })
+    Ok(clips)
 }
 
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
@@ -255,9 +268,8 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
 
 /// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
 fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
-    let (model, core) = Model::worn(&relay.exporter(avatar)?).map_err(|error| format!("{}: {error}", avatar.id))?;
-    let (clips, _, _) = served(relay, &model)?;
-    dressed(Fetched { model, clips, core }, &avatar.id, renderer, &Default::default())
+    let bytes = relay.exporter(avatar)?;
+    dressed(fetch_exporter(relay, &avatar.id, &bytes)?, &avatar.id, renderer, &Default::default())
 }
 
 /// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
@@ -1368,6 +1380,24 @@ mod tests {
             let fetched = fetch(&mut relay, "a");
             std::fs::remove_dir_all(&cache).ok();
             assert!(fetched.as_ref().err().is_some_and(|error| error.contains(refusal)), "{refusal}: {:?}", fetched.err());
+        }
+    }
+
+    #[test]
+    fn an_exporter_file_is_worn_only_with_a_spread_measured_on_its_body_against_the_served_clips() {
+        let exporter = vrm::tests::exporter_fixture();
+        let served = vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())]);
+        let measured = vrm::arms::measured(&exporter, 0.1, &served);
+        let tampered = vrm::arms::rewritten(&measured, |json| json["extensions"][vrm::EXPORTER]["parameters"][0]["default"] = serde_json::json!({ "bool": true }));
+        let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}", std::process::id()));
+        let (_, mut relay) = republished(&cache);
+        let worn = fetch_exporter(&mut relay, "a", &measured).map(|fetched| fetched.model.arms.unwrap().angle);
+        let refused: Vec<_> = [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body")]
+            .into_iter().map(|(bytes, refusal)| (refusal, fetch_exporter(&mut relay, "a", &bytes).err())).collect();
+        std::fs::remove_dir_all(&cache).ok();
+        assert_eq!(worn, Ok(0.1));
+        for (refusal, error) in refused {
+            assert!(error.as_ref().is_some_and(|error| error.contains(refusal)), "{refusal}: {error:?}");
         }
     }
 

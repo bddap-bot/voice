@@ -1,7 +1,7 @@
 """Install a converted puppet, or a VRChat avatar's exporter file, over the catalog file it replaces, refusing one that carries less.
 
 usage: publish-avatar.py NEW.vrm CATALOG.vrm [--converter DIR] [--drop PREFIX ...] [--unlanded] [--rollback] [--clips DIR] [--out PATH]
-       publish-avatar.py NEW.glb CATALOG.glb --core DIR [--drop PREFIX ...]
+       publish-avatar.py NEW.glb CATALOG.glb [--core DIR] [--drop PREFIX ...] [--clips DIR] [--out PATH]
 
 Every node, image, morph target, material, spring joint, collider a spring collides with, VRM expression and avatar
 expression part (parameter, layer, menu control, material target, curve, shown node, switched spring or collider,
@@ -17,9 +17,10 @@ not be a strict ancestor of the one the catalog file names, or one DIR cannot co
 it an intended rollback.
 --clips measures the spread against the clips the server would serve from that clip directory instead, and --out writes
 the result there instead of over CATALOG, so a clip write can re-measure the catalog before it installs its clips.
-A .glb is an avatar's exporter file, installed beside the catalog .vrm of the same name: the avatar-core of DIR, an Avatar
-Workshop checkout whose HEAD its origin/main contains once fetched, must read it, and every node, renderer, PhysBone,
-parameter and menu control the replaced exporter file carries must survive into it or match a --drop prefix."""
+A .glb is an avatar's exporter file, installed beside the catalog .vrm of the same name and carrying its arm spread as
+a .vrm does: the avatar-core of DIR, an Avatar Workshop checkout whose HEAD its origin/main contains once fetched, must
+read it, unless it is republished in place without --core, and every node, renderer, PhysBone, parameter and menu
+control the replaced exporter file carries must survive into it or match a --drop prefix."""
 import argparse
 from collections import Counter
 import hashlib
@@ -224,24 +225,33 @@ def core_read(path, core):
     return None if run.returncode == 0 else run.stdout.strip() or f'exit {run.returncode}'
 
 
-def publish_export(new_path, catalog_path, core, drops=()):
+def publish_export(new_path, catalog_path, core=None, drops=(), clips=None, out_path=None):
     catalog = Path(catalog_path)
     if not catalog.with_suffix('.vrm').exists():
         raise SystemExit(f'{catalog} has no {catalog.with_suffix(".vrm").name} beside it; an exporter file is served only with its catalog figure')
-    if core is None:
+    in_place = catalog.exists() and catalog.samefile(new_path)
+    if core is None and not in_place:
         raise SystemExit(f'name the Avatar Workshop checkout whose avatar-core must read {new_path} with --core')
-    changed = subprocess.run(['git', '-C', str(core), 'status', '--porcelain', '--untracked-files=all'], stdout=subprocess.PIPE, text=True)
-    if git(core, 'fetch', '--quiet', 'origin') or git(core, 'merge-base', '--is-ancestor', 'HEAD', 'origin/main') or changed.returncode or changed.stdout:
-        raise SystemExit(f"{core} is not a clean checkout of a commit its origin/main contains; read with landed avatar-core")
-    data = Path(new_path).read_bytes()
-    with tempfile.TemporaryDirectory() as scratch:
-        read = Path(scratch) / 'avatar.glb'
-        read.write_bytes(data)
-        why = core_read(read, core)
-    if why:
-        raise SystemExit(f"{core}'s avatar-core cannot read {new_path}:\n{why}")
-    install(data, catalog, lambda old: lost(exported(document(old)), exported(document(data)), drops))
+    if core is not None:
+        changed = subprocess.run(['git', '-C', str(core), 'status', '--porcelain', '--untracked-files=all'], stdout=subprocess.PIPE, text=True)
+        if git(core, 'fetch', '--quiet', 'origin') or git(core, 'merge-base', '--is-ancestor', 'HEAD', 'origin/main') or changed.returncode or changed.stdout:
+            raise SystemExit(f"{core} is not a clean checkout of a commit its origin/main contains; read with landed avatar-core")
+    data = spread(Path(new_path).name, Path(new_path).read_bytes(), clips)
+    if core is not None:
+        with tempfile.TemporaryDirectory() as scratch:
+            read = Path(scratch) / 'avatar.glb'
+            read.write_bytes(data)
+            why = core_read(read, core)
+        if why:
+            raise SystemExit(f"{core}'s avatar-core cannot read {new_path}:\n{why}")
+    install(data, catalog, lambda old: lost(exported(document(old)), exported(document(data)), drops), not in_place, out_path)
     return hashlib.sha256(data).hexdigest()
+
+
+def spread(name, data, clips):
+    # The overlay's JSON parser can read two spellings of one number as different doubles; measure the spelling installed.
+    data = with_json(data, document(data))
+    return with_arms(data, measure(name, data, clips))
 
 
 def install(data, catalog, gone=lambda old: [], keep=True, out_path=None):
@@ -273,9 +283,7 @@ def publish(new_path, catalog_path, repo=None, drops=(), unlanded_ok=False, roll
     unlit = [i for i, look in enumerate(looks) if 'lighting' not in look]
     if unlit:
         raise SystemExit(f'{new_path} has looks without the lighting the overlay reads (materials {unlit}); reconvert it with the current converter')
-    # The overlay's JSON parser can read two spellings of one number as different doubles; measure the spelling installed.
-    data = with_json(data, document(data))
-    data = with_arms(data, measure(Path(new_path).name, data, clips))
+    data = spread(Path(new_path).name, data, clips)
     install(data, catalog, lambda old: lost(inventory(document(old)), inventory(document(data)), drops), not in_place, out_path)
     return hashlib.sha256(data).hexdigest()
 
@@ -293,9 +301,9 @@ if __name__ == '__main__':
     parser.add_argument('--core')
     args = parser.parse_args()
     if args.catalog.endswith('.glb'):
-        if args.converter or args.unlanded or args.rollback or args.clips or args.out:
-            parser.error('an exporter file takes only --core and --drop')
-        print(publish_export(args.new, args.catalog, args.core, args.drop), args.catalog)
+        if args.converter or args.unlanded or args.rollback:
+            parser.error('an exporter file takes only --core, --drop, --clips and --out')
+        print(publish_export(args.new, args.catalog, args.core, args.drop, args.clips, args.out), args.out or args.catalog)
     elif args.core:
         parser.error('--core reads an exporter file, a .glb')
     else:

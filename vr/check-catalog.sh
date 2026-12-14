@@ -21,7 +21,7 @@ refused=0
 jq -es 'all(.shown and .exporter.fetched != false)' "$state/picks.jsonl" >/dev/null || refused=$?
 if [ "$refused" = 0 ]; then
   rm -r "$state"
-  echo 'every live catalog figure loads, and every exporter file it serves arrives'
+  echo 'every live catalog figure loads, and every exporter file it serves arrives with its arm spread'
   exit 0
 fi
 if [ "$refused" != 1 ]; then

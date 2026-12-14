@@ -409,20 +409,70 @@ class PublishingExports(unittest.TestCase):
                 publisher.publish_export(self.candidate(lambda doc: doc['nodes'].append({'name': 'Tip'})), self.catalog, REPO)
             self.assertIn(f'node:{real}', str(refused.exception))
 
-    def test_a_superset_installs_as_read_and_keeps_the_replaced_file(self):
+    def test_a_superset_installs_with_its_spread_as_read_and_keeps_the_replaced_file(self):
         before = self.catalog.read_bytes()
         new = self.candidate(lambda doc: doc['nodes'].append({'name': 'Extra'}))
+        measured.clear()
         digest = publisher.publish_export(new, self.catalog, REPO)
-        self.assertEqual(self.catalog.read_bytes(), new.read_bytes())
-        self.assertEqual(self.read, [new.read_bytes()])
-        self.assertEqual(digest, hashlib.sha256(new.read_bytes()).hexdigest())
+        installed = self.catalog.read_bytes()
+        self.assertEqual(measured, [publisher.with_json(new.read_bytes(), publisher.document(new.read_bytes()))])
+        self.assertEqual(installed, publisher.with_arms(new.read_bytes(), SPREAD))
+        self.assertEqual(self.read, [installed])
+        self.assertEqual(digest, hashlib.sha256(installed).hexdigest())
         self.assertEqual((self.root / '.previous' / 'avatar.glb').read_bytes(), before)
+
+    def test_republishing_in_place_re_measures_it_without_a_core_and_keeps_no_backup(self):
+        publisher.publish_export(self.candidate(lambda doc: None), self.catalog, REPO)
+        (self.root / '.previous' / 'avatar.glb').unlink()
+        measured.clear()
+        self.read.clear()
+        respread = {**SPREAD, 'clips': 'd'}
+        measure, publisher.measure = publisher.measure, lambda name, data, clips=None: measured.append(data) or respread
+        try:
+            publisher.publish_export(self.catalog, self.catalog)
+        finally:
+            publisher.measure = measure
+        self.assertEqual(len(measured), 1)
+        self.assertEqual(self.read, [])
+        self.assertEqual(publisher.document(self.catalog.read_bytes())['extensions'][publisher.ARMS], respread)
+        self.assertFalse((self.root / '.previous' / 'avatar.glb').exists())
+        with self.assertRaises(SystemExit) as refused:
+            publisher.publish_export(self.candidate(lambda doc: None), self.catalog)
+        self.assertIn('--core', str(refused.exception))
+
+    def test_an_in_place_republish_measured_against_a_clip_directory_writes_where_named_and_leaves_the_catalog(self):
+        against = []
+        before = self.catalog.read_bytes()
+        staged = self.root / '.staged' / self.catalog.name
+        staged.parent.mkdir()
+        measure, publisher.measure = publisher.measure, lambda name, data, clips=None: against.append(clips) or SPREAD
+        try:
+            publisher.publish_export(self.catalog, self.catalog, clips='next-clips', out_path=staged)
+        finally:
+            publisher.measure = measure
+        self.assertEqual(against, ['next-clips'])
+        self.assertEqual(self.catalog.read_bytes(), before)
+        self.assertEqual(staged.read_bytes(), publisher.with_arms(before, SPREAD))
+        self.assertFalse((self.root / '.previous').exists())
+
+    def test_a_file_whose_spread_cannot_be_measured_leaves_the_catalog_untouched(self):
+        before = self.catalog.read_bytes()
+        def fail(name, data, clips=None):
+            raise subprocess.CalledProcessError(1, 'voice-vr')
+        measure, publisher.measure = publisher.measure, fail
+        try:
+            with self.assertRaises(subprocess.CalledProcessError):
+                publisher.publish_export(self.candidate(lambda doc: None), self.catalog, REPO)
+        finally:
+            publisher.measure = measure
+        self.assertEqual(self.catalog.read_bytes(), before)
+        self.assertFalse((self.root / '.previous').exists())
 
     def test_a_first_exporter_file_installs_beside_its_figure_only(self):
         self.catalog.unlink()
         new = self.candidate(lambda doc: None)
         publisher.publish_export(new, self.catalog, REPO)
-        self.assertEqual(self.catalog.read_bytes(), new.read_bytes())
+        self.assertEqual(self.catalog.read_bytes(), publisher.with_arms(new.read_bytes(), SPREAD))
         with self.assertRaises(SystemExit) as refused:
             publisher.publish_export(new, self.root / 'stray.glb', REPO)
         self.assertIn('stray.vrm', str(refused.exception))
@@ -433,8 +483,8 @@ class PublishingExports(unittest.TestCase):
         data = new.read_bytes()
         publisher.core_read = lambda path, core: new.write_bytes(b'changed') and self.read.append(Path(path).read_bytes())
         publisher.publish_export(new, self.catalog, REPO)
-        self.assertEqual(self.read, [data])
-        self.assertEqual(self.catalog.read_bytes(), data)
+        self.assertEqual(self.read, [publisher.with_arms(data, SPREAD)])
+        self.assertEqual(self.catalog.read_bytes(), self.read[0])
         self.assertEqual(self.catalog.stat().st_mode & 0o777, 0o644)
 
     def test_only_a_landed_avatar_core_reads_it(self):

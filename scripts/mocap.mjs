@@ -235,7 +235,8 @@ const plain = (name) => typeof name === 'string' && /^[^/\\]+\.(fbx|vrma|motion)
 const digest = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 export function install(out, catalog, source, clips) {
-  const figures = fs.readdirSync(catalog, { withFileTypes: true }).filter((entry) => entry.isFile() && !entry.name.startsWith('.') && entry.name.endsWith('.vrm')).map((entry) => entry.name).sort();
+  const files = new Set(fs.readdirSync(catalog, { withFileTypes: true }).filter((entry) => entry.isFile() && !entry.name.startsWith('.')).map((entry) => entry.name));
+  const figures = [...files].filter((name) => name.endsWith('.vrm') || (name.endsWith('.glb') && files.has(name.replace(/\.glb$/, '.vrm')))).sort();
   const before = new Map(figures.map((name) => [name, digest(path.join(catalog, name))]));
   const manifestFile = path.join(out, 'clips.manifest.json');
   const manifest = fs.existsSync(manifestFile) ? JSON.parse(fs.readFileSync(manifestFile, 'utf8')) : { clips: [] };

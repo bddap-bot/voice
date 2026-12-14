@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::vrm::expressions::{Configuration, Controller, Control, Kind};
+use crate::vrm::expressions::{Configuration, Control, Kind, Parameters};
 
 pub struct Settings {
     file: std::path::PathBuf,
@@ -25,8 +25,8 @@ impl Settings {
         self.avatars.get(avatar).cloned().unwrap_or_default()
     }
 
-    pub fn keep(&mut self, avatar: &str, controls: &[Control], controller: &Controller) -> Result<(), String> {
-        self.avatars.insert(avatar.to_owned(), controller.configuration(shown(controls, controller)));
+    pub fn keep(&mut self, avatar: &str, configuration: Configuration) -> Result<(), String> {
+        self.avatars.insert(avatar.to_owned(), configuration);
         self.write()
     }
 
@@ -42,7 +42,7 @@ impl Settings {
     }
 }
 
-pub fn shown(controls: &[Control], controller: &Controller) -> HashMap<String, f32> {
+pub fn shown(controls: &[Control], controller: &dyn Parameters) -> HashMap<String, f32> {
     let mut out = HashMap::new();
     for control in controls {
         match control.kind {
@@ -61,7 +61,7 @@ pub fn shown(controls: &[Control], controller: &Controller) -> HashMap<String, f
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vrm::expressions::Expressions;
+    use crate::vrm::expressions::{Controller, Expressions};
 
     #[test]
     fn a_setting_survives_a_new_reader_and_stays_with_its_avatar() {
@@ -78,12 +78,12 @@ mod tests {
         let mut controller = Controller::new(&expressions, &settings.of("a"));
         controller.set("Hat", 1.0);
         controller.set("Wave", 1.0);
-        settings.keep("a", &expressions.menu, &controller).unwrap();
+        settings.keep("a", controller.configuration(shown(&expressions.menu, &controller))).unwrap();
         let again = Settings::read(&directory);
         assert_eq!(again.of("a").parameters, HashMap::from([("Hat".to_owned(), 1.0)]));
         assert!(again.of("b").parameters.is_empty());
         assert_eq!(Controller::new(&expressions, &again.of("a")).get("Hat"), 1.0);
-        settings.keep("b", &expressions.menu, &controller).unwrap();
+        settings.keep("b", controller.configuration(shown(&expressions.menu, &controller))).unwrap();
         settings.forget("a").unwrap();
         let reset = Settings::read(&directory);
         assert!(reset.of("a").parameters.is_empty(), "defaults clear what was kept");

@@ -1097,10 +1097,33 @@ pub struct Configuration {
     playing: Vec<Option<Playing>>,
 }
 
+impl Configuration {
+    /// What an exporter file's menu kept: its parameters alone, since the core's animator holds no other state across loads.
+    pub fn of(parameters: HashMap<String, f32>) -> Configuration {
+        Configuration { parameters, ..Configuration::default() }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 struct Playing {
     state: usize,
     time: f32,
+}
+
+/// What a menu control reads and sets: a `.vrm`'s controller, or the core's evaluator moving an exporter file.
+pub trait Parameters {
+    fn get(&self, name: &str) -> f32;
+    fn set(&mut self, name: &str, value: f32);
+}
+
+impl Parameters for Controller {
+    fn get(&self, name: &str) -> f32 {
+        Controller::get(self, name)
+    }
+
+    fn set(&mut self, name: &str, value: f32) {
+        Controller::set(self, name, value)
+    }
 }
 
 #[derive(Clone)]

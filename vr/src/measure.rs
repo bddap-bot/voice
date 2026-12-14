@@ -54,7 +54,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(2));
         };
         let dressing = Instant::now();
-        let shown = arrived.and_then(|fetched| dressed(fetched.model, fetched.clips, &avatar.id, &mut renderer, &Default::default()));
+        let shown = arrived.and_then(|fetched| dressed(fetched, &avatar.id, &mut renderer, &Default::default()));
         let blocked = dressing.elapsed() + waiting;
         let mut pick = serde_json::json!({"id": avatar.id, "shown": shown.is_ok(), "seconds": started.elapsed().as_secs_f64(), "blocked": blocked.as_secs_f64(), "error": shown.err()});
         if let Some(exporter) = &avatar.exporter {

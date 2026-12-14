@@ -10,7 +10,7 @@ use crate::openvr::{Overlay, Runtime};
 use crate::relay::{Relay, Token};
 use crate::render::{eye_projection, Lights, Renderer, PAGE_HEIGHT};
 use crate::settings::Settings;
-use crate::vrm::expressions::{Control, Controller, Kind};
+use crate::vrm::expressions::{Control, Kind};
 use crate::vulkan::{Flat, Gpu};
 use crate::{load, operate, Puppet, FLOOR, HEIGHT, QUAD};
 
@@ -51,16 +51,16 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let mut settings = Settings::read(&pictures);
         let configuration = settings.of(&avatar.id);
         let mut puppet = load(&mut relay, &avatar.id, &mut renderer, &configuration)?;
-        let Some(menu) = puppet.model.menu.clone() else {
+        let Some(menu) = puppet.parameters().map(|(menu, _)| menu.to_vec()) else {
             println!("{}: no menu", avatar.id);
             continue;
         };
-        board_pages(&menu.menu, &mut Vec::new(), &puppet, &pictures, &mut board, &mut board_image)?;
+        board_pages(&menu, &mut Vec::new(), &puppet, &pictures, &mut board, &mut board_image)?;
         let mut controls = Vec::new();
-        flatten(&menu.menu, "", &mut controls);
+        flatten(&menu, "", &mut controls);
         for (number, (path, control)) in controls.iter().enumerate() {
-            puppet.controller = Some(Controller::new(&menu, &configuration));
-            let controller = puppet.controller.as_mut().unwrap();
+            puppet.restore(&configuration);
+            let (_, controller) = puppet.parameters().ok_or("the menu went away")?;
             if control.kind == Kind::Toggle && control.value == 0.0 {
                 if let Some((_, alternative)) = controls.iter().find(|(_, candidate)| candidate.parameter == control.parameter && candidate.value != control.value) {
                     controller.set(&control.parameter, alternative.value);
@@ -70,7 +70,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 operate(controller, control, if control.kind == Kind::Radial { [0.0, 0.0] } else { [0.5, 0.5] });
             }
             let before = still(&mut puppet, &mut renderer, &mut figure, runtime, head)?;
-            operate(puppet.controller.as_mut().unwrap(), control, if control.kind == Kind::Radial { [0.5, 0.5] } else { [1.0, 1.0] });
+            operate(puppet.parameters().ok_or("the menu went away")?.1, control, if control.kind == Kind::Radial { [0.5, 0.5] } else { [1.0, 1.0] });
             let after = still(&mut puppet, &mut renderer, &mut figure, runtime, head)?;
             let difference = changed(&before, &after);
             let picture = pictures.join(format!("{number:03}.png"));
@@ -79,12 +79,14 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             println!("{line}");
             lines.push(line.to_string());
             if matches!(control.kind, Kind::Toggle | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) {
-                settings.keep(&avatar.id, &menu.menu, puppet.controller.as_ref().unwrap())?;
-                let values = &puppet.controller.as_ref().unwrap().values;
+                settings.keep(&avatar.id, puppet.configuration().ok_or("the menu went away")?)?;
+                let values = puppet.settings();
                 let mut again = load(&mut relay, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
                 let worn = still(&mut again, &mut renderer, &mut figure, runtime, head)?;
                 let differs = changed(&after, &worn);
-                let parameters: Vec<_> = values.iter().zip(&again.controller.as_ref().unwrap().values).zip(&menu.parameters).filter(|((before, after), _)| before != after).map(|((before, after), parameter)| serde_json::json!({"name": parameter.name, "before": before, "after": after})).collect();
+                let kept = again.settings();
+                let mut parameters: Vec<_> = values.iter().filter(|&(name, before)| kept.get(name) != Some(before)).map(|(name, before)| serde_json::json!({"name": name, "before": before, "after": kept.get(name)})).collect();
+                parameters.sort_by_key(|parameter| parameter["name"].to_string());
                 let line = serde_json::json!({"avatar": avatar.id, "rewear": path, "differs": differs, "parametersChanged": parameters, "hiddenBefore": puppet.drawn.hidden, "hiddenAfter": again.drawn.hidden});
                 println!("{line}");
                 lines.push(line.to_string());
@@ -156,11 +158,24 @@ fn left(renderer: &Renderer) -> Result<Vec<u8>, String> {
 /// Steps the puppet's menu `settle` frames and draws it standing, seen from `head`; the eyes to render it for.
 fn posed(puppet: &mut Puppet, head: [f32; 3], settle: usize) -> [Option<glam::Mat4>; 2] {
     let stand = Pose::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
-    let mut pose = puppet.model.pose(&puppet.standing);
-    puppet.express(&mut pose, settle, DELTA);
-    let worlds = puppet.model.worlds(&pose);
-    let body = stand.mat4() * puppet.fit.placement(&puppet.model, &worlds, 0.0);
-    puppet.changed = puppet.skinned.morph(&pose.weights);
+    let (worlds, body) = if puppet.core.is_some() {
+        // The evaluator poses what the animator plays: a still one, so two stills differ only by what the menu moved.
+        puppet.animator = crate::motion::Animator::new(HashMap::new(), Vec::new(), crate::motion::Random(0));
+        let mut pointing = crate::point::Pointing::default();
+        let mut stepped = None;
+        for _ in 0..settle.max(1) {
+            stepped = Some(puppet.step(DELTA, |_| stand, 1.0, head, &[], 0.0, &mut pointing, std::time::Instant::now(), |_| None));
+        }
+        let (worlds, body, _) = stepped.expect("a still settles at least a frame");
+        (worlds, body)
+    } else {
+        let mut pose = puppet.model.pose(&puppet.standing);
+        puppet.express(&mut pose, settle, DELTA);
+        let worlds = puppet.model.worlds(&pose);
+        let body = stand.mat4() * puppet.fit.placement(&puppet.model, &worlds, 0.0);
+        puppet.changed = puppet.skinned.morph(&pose.weights);
+        (worlds, body)
+    };
     let quad = facing(stand.apply([0.0, -FLOOR, 0.0]), head);
     let local = quad.inverse();
     puppet.draw(&worlds, local.mat4() * body);
@@ -178,12 +193,12 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-    let model = crate::vrm::Model::parse(&bytes)?;
-    let mut puppet = crate::dressed(model, Default::default(), file, &mut renderer, &Default::default())?;
-    let menu = puppet.model.menu.clone().ok_or("the avatar has no menu")?;
+    let (model, core) = crate::vrm::Model::worn(&bytes)?;
+    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core }, file, &mut renderer, &Default::default())?;
+    let menu = puppet.parameters().map(|(menu, _)| menu.to_vec()).ok_or("the avatar has no menu")?;
     let head = [0.0, -FLOOR + 0.12, 0.5];
     for name in names {
-        let path = find(&menu.menu, name).ok_or(format!("no radial, toggle or button named {name}"))?;
+        let path = find(&menu, name).ok_or(format!("no radial, toggle or button named {name}"))?;
         let frames = PathBuf::from(out).join(name.replace('/', "-"));
         std::fs::create_dir_all(&frames).map_err(|error| format!("{}: {error}", frames.display()))?;
         let mut board = Board::new(1, 0);
@@ -205,7 +220,7 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
         for (number, (share, depth)) in tips.into_iter().enumerate() {
             let [x, y] = board.spot(index, [share, 0.5]).ok_or("the radial left the page")?;
             let touch = board.touch(Some([x, y, depth]));
-            let controller = puppet.controller.as_mut().unwrap();
+            let (_, controller) = puppet.parameters().ok_or("the menu went away")?;
             if let (Some(crate::board::Press::Control(pressed)), Some(crossing)) = (touch.press, touch.crossing) {
                 if let Some(control) = board.control(pressed) {
                     operate(controller, &control, board.place_on(pressed, crossing));
@@ -247,8 +262,8 @@ pub fn walk(args: &[String]) -> Result<(), String> {
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-    let model = crate::vrm::Model::parse(&bytes)?;
-    let mut puppet = crate::dressed(model, Default::default(), file, &mut renderer, &Default::default())?;
+    let (model, core) = crate::vrm::Model::worn(&bytes)?;
+    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core }, file, &mut renderer, &Default::default())?;
     let mut pointing = crate::point::Pointing::default();
     let stand = Pose::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
     let local = facing(stand.apply([0.0, -FLOOR, 0.0]), head).inverse();
@@ -302,7 +317,7 @@ fn worked(puppet: &mut Puppet, control: &Control, board: &mut Board, index: usiz
     let mut pointing = crate::point::Pointing::default();
     puppet.springs.reset();
     for number in 0..(WORKED.iter().sum::<f32>() / CLOCK).round() as usize {
-        let controller = puppet.controller.as_mut().unwrap();
+        let (_, controller) = puppet.parameters().ok_or("the menu went away")?;
         let pressed = number == off || number == off + on;
         if pressed && (control.kind == Kind::Toggle || number == off) {
             operate(controller, control, [0.5, 0.5]);
@@ -465,7 +480,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let side = height.max(width);
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
-    let mut puppet = crate::dressed(model, Default::default(), file, &mut renderer, &Default::default())?;
+    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core: None }, file, &mut renderer, &Default::default())?;
     let names: HashMap<String, usize> = (0..puppet.model.nodes()).rev().filter_map(|node| Some((normalized(puppet.model.name(node)?), node))).collect();
     let mut tips = Vec::new();
     for row in table("chains.tsv")?.iter().skip(1) {
@@ -491,8 +506,8 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         }
     }
     let mut listing = String::new();
-    if let Some(menu) = &puppet.model.menu {
-        list(&menu.menu, "", &mut listing);
+    if let Some(controls) = puppet.model.controls.as_ref().map(|controls| &controls.menu).or(puppet.model.menu.as_ref().map(|menu| &menu.menu)) {
+        list(controls, "", &mut listing);
     }
     let path = out.join("menu.tsv");
     std::fs::write(&path, listing).map_err(|error| format!("{}: {error}", path.display()))?;

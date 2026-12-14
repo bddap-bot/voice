@@ -8,6 +8,7 @@ pub mod constraint;
 pub mod contact;
 pub mod expressions;
 pub mod material_records;
+pub mod menu_records;
 pub mod particle_records;
 pub mod particles;
 pub mod spring;
@@ -225,6 +226,8 @@ pub struct Model {
     /// Whether the object's parts spread apart when the pointer pushes deep into it.
     pub spreads: bool,
     pub menu: Option<Expressions>,
+    /// An exporter file's expression menu, whose parameters the core's evaluator holds.
+    pub controls: Option<menu_records::Controls>,
     /// An exporter file's looks, each material's own, which its materials name by `Material::look`.
     pub looks: Option<expressions::Looks>,
     /// An exporter file, whose renderers the core's evaluator shows and hides: every one is drawn switchable.
@@ -976,8 +979,8 @@ impl Model {
         Ok(Model::read(bytes, false, false)?.0)
     }
 
-    /// A figure to wear, with the core's evaluator that moves it where the file is an exporter file.
-    pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
+    /// A figure to wear, with what builds the core's evaluator that moves it where the file is an exporter file.
+    pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
         Model::read(bytes, false, true)
     }
 
@@ -986,7 +989,7 @@ impl Model {
         Ok(Model::read(bytes, true, false)?.0)
     }
 
-    fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
+    fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
         let (text, binary) = glb(bytes)?;
         let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
         let exported = match json["extensions"].get(EXPORTER) {
@@ -1299,14 +1302,17 @@ impl Model {
                 }
             }
         }
-        let mut evaluated = None;
+        let controls = exporter.map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
+            document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a menu icon: {error}")).ok())
+        }));
+        let mut worn = None;
         let looks = match &exported {
             Some(avatar) => {
                 let built = material_records::at_rest(avatar);
-                if moved {
-                    evaluated = Some(crate::evaluated::Evaluated::new(avatar, &built, humanoid.iter().map(|(_, node)| node))?);
-                }
                 let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
+                if moved {
+                    worn = Some((built, humanoid.iter().map(|(_, node)| node).collect::<Vec<usize>>()));
+                }
                 for (material, layers) in materials.iter_mut().zip(layers) {
                     let mut add = |image: Image| {
                         images.push(Texels::Made(image));
@@ -1344,9 +1350,13 @@ impl Model {
             Texels::Made(image) => Ok(image),
         }).collect::<Result<Vec<Image>, String>>()?;
         let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
-        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, looks, exporter: exporter.is_some(), arms };
+        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, controls, looks, exporter: exporter.is_some(), arms };
         model.settle_rest();
-        Ok((model, evaluated))
+        let worn = match (worn, exported) {
+            (Some((built, humanoid)), Some(avatar)) => Some(crate::evaluated::Unbuilt::new(avatar, built, humanoid)?),
+            _ => None,
+        };
+        Ok((model, worn))
     }
 
     /// The looks its materials draw: an exporter file's own, else those the menu lays over the atlas.

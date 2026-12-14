@@ -20,7 +20,7 @@ const GAP: f32 = 0.004;
 const ROWS: usize = 5;
 const PAD_ROWS: usize = 4;
 const MENU_GLYPH_SCALE: u32 = 1;
-const ROW_PIXELS: u32 = (ROW * PIXELS_PER_METRE) as u32;
+pub const ROW_PIXELS: u32 = (ROW * PIXELS_PER_METRE) as u32;
 const COLUMNS: usize = 6;
 const CELL: f32 = (WIDTH - (COLUMNS + 1) as f32 * GAP) / COLUMNS as f32;
 /// The highlight showing around a preview.

@@ -132,6 +132,42 @@ pub struct Evaluated {
     bones: Vec<(usize, usize, Vec3, f32)>,
     pub given: Vec<(usize, Transform)>,
     senders: Vec<Sender>,
+    /// Each expression parameter's value as the file holds it, which the menu's defaults return to.
+    defaults: Vec<(String, f32)>,
+    /// Along each radial's bar, the colour its parameter gives the materials it recolours, by parameter.
+    pub strips: HashMap<String, Vec<[u8; 4]>>,
+}
+
+/// An exporter file read for wearing, everything but its evaluator, which holds what one thread alone may use: the
+/// figure is read aside and its evaluator built where it is drawn.
+pub struct Unbuilt {
+    avatar: avatar_core::Avatar,
+    built: Vec<avatar_core::model::Material>,
+    humanoid: Vec<usize>,
+    strips: HashMap<String, Vec<[u8; 4]>>,
+}
+
+impl Unbuilt {
+    /// `built` holds the material records as the figure's materials were built from them; `humanoid` the nodes the
+    /// overlay poses. Its menu's swatches are read here, from an evaluator of their own.
+    pub fn new(avatar: avatar_core::Avatar, built: Vec<avatar_core::model::Material>, humanoid: Vec<usize>) -> Result<Unbuilt, String> {
+        let strips = swatches(&avatar, crate::SWATCHES)?;
+        Ok(Unbuilt { avatar, built, humanoid, strips })
+    }
+
+    pub fn build(self) -> Result<Evaluated, String> {
+        Ok(Evaluated { strips: self.strips, ..Evaluated::new(&self.avatar, &self.built, self.humanoid.into_iter())? })
+    }
+}
+
+impl crate::vrm::expressions::Parameters for Evaluated {
+    fn get(&self, name: &str) -> f32 {
+        self.evaluator.animator().get(name).unwrap_or(0.0)
+    }
+
+    fn set(&mut self, name: &str, value: f32) {
+        self.evaluator.set(name, value)
+    }
 }
 
 impl Evaluated {
@@ -180,7 +216,15 @@ impl Evaluated {
             .enumerate()
             .map(|(id, (_, tags))| Sender { id: id as u64, at: Transform::IDENTITY, shape: ContactShape::Sphere { radius: 0.0 }, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY), tags: tags.iter().map(|tag| tag.to_string()).collect(), owner: Toucher::Other })
             .collect();
-        Ok(Evaluated { evaluator, targets, posed, mouth, tips, bones, given: Vec::new(), senders })
+        let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
+        Ok(Evaluated { evaluator, targets, posed, mouth, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new() })
+    }
+
+    /// Sets every expression parameter as `remembered` keeps it, the rest at the file's value.
+    pub fn restore(&mut self, remembered: &crate::vrm::expressions::Configuration) {
+        for (name, value) in &self.defaults {
+            self.evaluator.set(name, remembered.parameters.get(name).copied().unwrap_or(*value));
+        }
     }
 
     /// Evaluates a frame of `delta` seconds and lays it over the figure: the overlay's own pose of the humanoid bones
@@ -261,6 +305,82 @@ impl Evaluated {
     }
 }
 
+/// Along each radial's bar of `avatar`'s menu, the colour each of `samples` evenly spaced values of its parameter
+/// gives the materials that parameter recolours, its other parameters at their defaults. A radial that recolours
+/// nothing has no strip.
+fn swatches(avatar: &avatar_core::Avatar, samples: usize) -> Result<HashMap<String, Vec<[u8; 4]>>, String> {
+    fn radials(menu: &avatar_core::model::Menu, out: &mut Vec<String>) {
+        for control in &menu.controls {
+            match &control.kind {
+                avatar_core::model::ControlKind::RadialPuppet { sub_parameter: Some(parameter), .. } => out.push(parameter.clone()),
+                avatar_core::model::ControlKind::SubMenu { sub_menu: Some(menu), .. } => radials(menu, out),
+                _ => {}
+            }
+        }
+    }
+    let mut parameters = Vec::new();
+    radials(&avatar.model.menu, &mut parameters);
+    parameters.sort();
+    parameters.dedup();
+    let mut out = HashMap::new();
+    if parameters.is_empty() {
+        return Ok(out);
+    }
+    let mut trial = Evaluator::new(avatar).map_err(|error| format!("the core's evaluator: {error:?}"))?;
+    let colours: Vec<(usize, u32, usize)> = trial.output().materials.iter().enumerate().filter_map(|(at, (node, bound, _))| match crate::vrm::material_records::component(bound) {
+        ("_Color", Some(component)) if component < 3 => Some((at, *node, component)),
+        _ => None,
+    }).collect();
+    if colours.is_empty() {
+        return Ok(out);
+    }
+    let evaluate = |trial: &mut Evaluator, frames: usize| {
+        for _ in 0..frames {
+            trial.evaluate(&Input { dt: SWATCH_DELTA, root: Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
+        }
+        colours.iter().map(|&(at, _, _)| trial.output().materials[at].2).collect::<Vec<f32>>()
+    };
+    for parameter in parameters {
+        let rest = trial.animator().get(&parameter).unwrap_or(0.0);
+        let values: Vec<Vec<f32>> = (0..samples).map(|sample| {
+            trial.set(&parameter, (sample as f32 + 0.5) / samples as f32);
+            evaluate(&mut trial, SWATCH_FRAMES)
+        }).collect();
+        trial.set(&parameter, rest);
+        evaluate(&mut trial, SWATCH_SETTLE);
+        let moved: std::collections::HashSet<u32> = colours.iter().enumerate().filter(|&(at, _)| values.iter().any(|sample| sample[at] != values[0][at])).map(|(_, &(_, node, _))| node).collect();
+        if moved.is_empty() {
+            continue;
+        }
+        let strip = values.iter().map(|sample| {
+            let mut sum = [0.0f32; 3];
+            for &node in &moved {
+                let mut colour = [1.0f32; 3];
+                for (at, &(_, _, component)) in colours.iter().enumerate().filter(|&(_, &(_, of, _))| of == node) {
+                    colour[component] = sample[at];
+                }
+                for (sum, channel) in sum.iter_mut().zip(colour) {
+                    *sum += channel;
+                }
+            }
+            // A colour brighter than white keeps its hue on the bar.
+            let bright = sum.into_iter().fold(moved.len() as f32, f32::max);
+            let [r, g, b] = sum.map(|channel| ((channel / bright).max(0.0) * 255.0).round() as u8);
+            [r, g, b, 255]
+        }).collect::<Vec<_>>();
+        if strip.iter().any(|&colour| colour != strip[0]) {
+            out.insert(parameter, strip);
+        }
+    }
+    Ok(out)
+}
+
+/// The frames a swatch's evaluator runs after its parameter is set, for the animator to reach the value's state.
+const SWATCH_FRAMES: usize = 3;
+/// The frames a swatch's evaluator runs after a radial returns to its value, for what it moved to settle before the next.
+const SWATCH_SETTLE: usize = 45;
+const SWATCH_DELTA: f32 = 1.0 / 90.0;
+
 /// Switches and sets `particles` as `evaluator`'s last frame leaves the file's particle systems.
 pub fn drive_particles(evaluator: &Evaluator, particles: &mut crate::vrm::particles::Particles) {
     let output = evaluator.output();
@@ -298,6 +418,11 @@ mod tests {
 
     const DELTA: f32 = 1.0 / 90.0;
 
+    fn worn(bytes: &[u8]) -> (Model, Option<Evaluated>) {
+        let (model, worn) = Model::worn(bytes).unwrap();
+        (model, worn.map(|worn| worn.build().unwrap()))
+    }
+
     fn fixture() -> Vec<u8> {
         let synthetic = std::path::PathBuf::from(std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it"));
         std::fs::read(synthetic.with_file_name("unity-synthetic.glb")).unwrap()
@@ -315,7 +440,7 @@ mod tests {
     #[test]
     fn a_figure_carried_steadily_at_hand_size_moves_as_the_core_moves_it_at_its_own_size() {
         let bytes = fixture();
-        let (model, live) = Model::worn(&bytes).unwrap();
+        let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         assert!(!live.tips.is_empty(), "the fixture's PhysBones end in tips");
         let (mut own, mut metres) = (reference(&bytes), reference(&bytes));
@@ -348,7 +473,7 @@ mod tests {
     #[test]
     fn a_humanoid_bone_the_overlay_poses_is_drawn_where_it_posed_it() {
         let bytes = fixture();
-        let (model, live) = Model::worn(&bytes).unwrap();
+        let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let mut standing = model.standing();
         let raised = Quat::from_rotation_z(1.2);
@@ -368,8 +493,8 @@ mod tests {
     #[test]
     fn the_wearers_fingertip_pushes_a_tip_it_reaches_into() {
         let bytes = fixture();
-        let (model, touched) = Model::worn(&bytes).unwrap();
-        let (mut touched, mut alone) = (touched.unwrap(), Model::worn(&bytes).unwrap().1.unwrap());
+        let (model, touched) = worn(&bytes);
+        let (mut touched, mut alone) = (touched.unwrap(), worn(&bytes).1.unwrap());
         let size = 0.2;
         let body = Mat4::from_scale(Vec3::splat(size));
         let mut hidden = HashSet::new();
@@ -395,7 +520,7 @@ mod tests {
     #[test]
     fn the_mouth_opens_the_descriptors_aa_viseme_by_its_level() {
         let bytes = fixture();
-        let (model, live) = Model::worn(&bytes).unwrap();
+        let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let (mesh, target) = live.mouth.expect("the fixture's descriptor names an aa viseme");
         let mut hidden = HashSet::new();
@@ -409,5 +534,55 @@ mod tests {
         };
         assert!((weight(0.4) - 0.4).abs() < 1e-5, "a mouth at 0.4 opens aa to 0.4");
         assert_eq!(weight(0.0), 0.0, "a closed mouth closes it");
+    }
+
+    #[test]
+    fn the_menu_sets_the_evaluator_and_a_kept_setting_returns_on_the_next_wear() {
+        use crate::vrm::expressions::{Configuration, Kind};
+        let bytes = fixture();
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        let menu = &model.controls.as_ref().expect("an exporter file's menu reaches the board").menu;
+        let hat = menu.iter().find(|control| control.name == "Hat").unwrap();
+        assert_eq!((hat.kind, hat.parameter.as_str()), (Kind::Toggle, "Hat"));
+        let drawn = |live: &mut Evaluated| {
+            let mut hidden = HashSet::new();
+            let mut pose = model.rest();
+            for _ in 0..30 {
+                pose = model.rest();
+                live.step(&model, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, DELTA, &mut hidden);
+            }
+            let mut hidden: Vec<usize> = hidden.into_iter().collect();
+            hidden.sort();
+            (hidden, pose.weights)
+        };
+        let fresh = || worn(&bytes).1.unwrap();
+        let before = drawn(&mut live);
+        let mut toggled = fresh();
+        crate::operate(&mut toggled, hat, [0.5, 0.5]);
+        let after = drawn(&mut toggled);
+        assert_ne!(before, after, "the toggle changes what the figure draws");
+        let kept = Configuration::of(crate::settings::shown(menu, &toggled));
+        assert_eq!(kept.parameters.get("Hat"), Some(&hat.value));
+        let mut again = fresh();
+        again.restore(&kept);
+        assert_eq!(drawn(&mut again), after, "worn again with the kept setting");
+        let mut reset = fresh();
+        crate::operate(&mut reset, hat, [0.5, 0.5]);
+        reset.restore(&Configuration::default());
+        assert_eq!(drawn(&mut reset), before, "the defaults return to the file's values");
+    }
+
+    #[test]
+    fn a_radial_that_recolours_shows_the_hues_it_sweeps_and_one_that_does_not_has_no_strip() {
+        let avatar = avatar_core::read(&fixture()).unwrap();
+        let strips = swatches(&avatar, 6).unwrap();
+        let hue = &strips["Hue"];
+        let reddest = |colour: &[u8; 4]| colour[0] as i32 - colour[1].max(colour[2]) as i32;
+        let greenest = |colour: &[u8; 4]| colour[1] as i32 - colour[0].max(colour[2]) as i32;
+        let bluest = |colour: &[u8; 4]| colour[2] as i32 - colour[0].max(colour[1]) as i32;
+        assert!(reddest(&hue[0]) > 0 && greenest(&hue[2]) > 0 && bluest(&hue[4]) > 0, "red, then green, then blue along the bar: {hue:?}");
+        assert!(hue.iter().all(|colour| colour[..3].iter().any(|&channel| channel == 255)), "a tint brighter than white keeps its hue: {hue:?}");
+        assert!(!strips.contains_key("Smile"), "a radial that moves only a face has no strip");
     }
 }

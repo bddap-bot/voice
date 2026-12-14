@@ -49,7 +49,7 @@ use placement::{beside, facing, local_tip, marker, under_controller, window, Anc
 use gaze::Gaze;
 use motion::{Animator, Clip, Random, IDLE};
 use gesture::{Recognizer, Templates};
-use relay::{Avatar, Relay, Token};
+use relay::{Relay, Token};
 use reveal::Reveal;
 use voice::Voice;
 use render::{eye_projection, Appearance, Renderer};
@@ -170,12 +170,13 @@ struct Puppet {
 }
 
 /// Colours across a radial's bar, enough that each authored step of a stepped one shows.
-const SWATCHES: usize = 48;
+pub const SWATCHES: usize = 48;
 
 /// An appearance as the server holds it now, with its played clips: everything a pick needs before the frame loop dresses it.
 struct Fetched {
     model: Model,
     clips: HashMap<String, Clip>,
+    core: Option<evaluated::Unbuilt>,
 }
 
 /// Fetches appearance `id` from the catalog the server serves now: one read when the host started names the files of that moment, so a republish since would be refused or worn stale.
@@ -188,7 +189,7 @@ fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     if spread.clips != measured {
         return Err(format!("{id}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
     }
-    Ok(Fetched { model, clips })
+    Ok(Fetched { model, clips, core: None })
 }
 
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
@@ -249,19 +250,20 @@ fn fetch_aside(connect: impl FnOnce() -> Result<Relay, String> + Send + 'static,
 }
 
 fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
-    let fetched = fetch(relay, id)?;
-    dressed(fetched.model, fetched.clips, id, renderer, remembered)
+    dressed(fetch(relay, id)?, id, renderer, remembered)
 }
 
 /// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
 fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
     let (model, core) = Model::worn(&relay.exporter(avatar)?).map_err(|error| format!("{}: {error}", avatar.id))?;
     let (clips, _, _) = served(relay, &model)?;
-    Ok(Puppet { core, ..dressed(model, clips, &avatar.id, renderer, &Default::default())? })
+    dressed(Fetched { model, clips, core }, &avatar.id, renderer, &Default::default())
 }
 
-/// A puppet of `model` with its played `clips`, as `id`.
-fn dressed(mut model: Model, mut clips: HashMap<String, Clip>, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+/// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
+fn dressed(Fetched { mut model, mut clips, core }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+    // Built before the upload: the file it is built from is let go before the figure's textures are copied to the GPU.
+    let mut core = core.map(evaluated::Unbuilt::build).transpose()?;
     let standing = model.standing();
     clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, model.version, model.rest_hips())?);
     let idles = clips.keys().filter(|name| motion::family(name) == IDLE).count();
@@ -276,9 +278,12 @@ fn dressed(mut model: Model, mut clips: HashMap<String, Clip>, id: &str, rendere
     if model.menu.is_none() {
         model.images = Vec::new();
     }
-    let controller = model.menu.as_ref().map(|menu| Controller::new(menu, remembered));
+    let controller = model.menu.as_ref().filter(|_| core.is_none()).map(|menu| Controller::new(menu, remembered));
+    if let Some(core) = &mut core {
+        core.restore(remembered);
+    }
     let particles = vrm::particles::Particles::new(&model.particles, model.menu.as_ref());
-    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new(), core: None })
+    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new(), core })
 }
 
 impl Puppet {
@@ -404,19 +409,49 @@ const BUTTON_HOLD: Duration = Duration::from_millis(400);
 
 impl Puppet {
     fn defaults(&mut self) {
-        self.controller = self.model.menu.as_ref().map(|menu| Controller::new(menu, &vrm::expressions::Configuration::default()));
+        self.restore(&vrm::expressions::Configuration::default());
+    }
+
+    /// Sets the menu as `remembered` left it, the rest at the file's values.
+    fn restore(&mut self, remembered: &vrm::expressions::Configuration) {
+        match &mut self.core {
+            Some(core) => core.restore(remembered),
+            None => self.controller = self.model.menu.as_ref().map(|menu| Controller::new(menu, remembered)),
+        }
+    }
+
+    /// The menu's controls, and what they read and set: the core's evaluator for an exporter file, else the `.vrm`'s controller.
+    fn parameters(&mut self) -> Option<(&[vrm::expressions::Control], &mut dyn vrm::expressions::Parameters)> {
+        match (&mut self.core, &self.model.controls, &self.model.menu, &mut self.controller) {
+            (Some(core), Some(controls), _, _) => Some((&controls.menu, core)),
+            (None, _, Some(menu), Some(controller)) => Some((&menu.menu, controller)),
+            _ => None,
+        }
     }
 
     fn menu(&self) -> Option<board::Worn> {
+        if let (Some(core), Some(controls)) = (&self.core, &self.model.controls) {
+            return Some((controls.menu.clone(), controls.icons.clone(), core.strips.clone()));
+        }
         let menu = self.model.menu.as_ref()?;
         let strips = self.controller.as_ref().map(|controller| self.skinned.swatches(&self.model, menu, controller, SWATCHES)).unwrap_or_default();
         Some((menu.menu.clone(), menu.icons.clone(), strips))
     }
 
     fn settings(&self) -> HashMap<String, f32> {
-        match (&self.model.menu, &self.controller) {
-            (Some(menu), Some(controller)) => settings::shown(&menu.menu, controller),
+        match (&self.core, &self.model.controls, &self.model.menu, &self.controller) {
+            (Some(core), Some(controls), _, _) => settings::shown(&controls.menu, core),
+            (None, _, Some(menu), Some(controller)) => settings::shown(&menu.menu, controller),
             _ => HashMap::new(),
+        }
+    }
+
+    /// What the saved settings keep of the menu as it stands.
+    fn configuration(&self) -> Option<vrm::expressions::Configuration> {
+        match (&self.controller, &self.core) {
+            (Some(controller), None) => Some(controller.configuration(self.settings())),
+            (None, Some(_)) => Some(vrm::expressions::Configuration::of(self.settings())),
+            _ => None,
         }
     }
 }
@@ -436,7 +471,7 @@ fn touching(hands: &[HandPose], tip: Vec3, outlines: &HashMap<Hand, (glam::Vec3,
     touching
 }
 
-fn operate(controller: &mut Controller, control: &vrm::expressions::Control, [x, y]: [f32; 2]) -> Option<String> {
+fn operate(controller: &mut dyn vrm::expressions::Parameters, control: &vrm::expressions::Control, [x, y]: [f32; 2]) -> Option<String> {
     let axis = |at: usize| control.axes.get(at).map_or("", String::as_str);
     match control.kind {
         Kind::Toggle => {
@@ -586,7 +621,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 arrived => {
                     let id = &catalog.avatars[index].id;
                     let dressing = Instant::now();
-                    match arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())).and_then(|fetched| dressed(fetched.model, fetched.clips, id, &mut renderer, &settings.of(id))) {
+                    match arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())).and_then(|fetched| dressed(fetched, id, &mut renderer, &settings.of(id))) {
                         Ok(loaded) => {
                             puppet = loaded;
                             listener = listen(&puppet.model, &voice);
@@ -813,8 +848,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             Some(Press::Log) => board.toggle_log(),
             Some(Press::SetDown) => anchor.toggle(started),
             Some(Press::Appearance(index)) if index != board.active => {
-                if let Some(controller) = &puppet.controller {
-                    if let Err(error) = settings.keep(&catalog.avatars[board.active].id, puppet.model.menu.as_ref().map_or(&[][..], |menu| &menu.menu), controller) {
+                if let Some(configuration) = puppet.configuration() {
+                    if let Err(error) = settings.keep(&catalog.avatars[board.active].id, configuration) {
                         tracing::warn!("menu settings not kept: {error}");
                     }
                 }
@@ -839,28 +874,28 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             }
             Some(Press::Control(index)) => {
                 let at = touch.crossing.map(|crossing| board.place_on(index, crossing)).unwrap_or([0.5; 2]);
-                if let (Some(control), Some(controller)) = (board.control(index), puppet.controller.as_mut()) {
+                if let (Some(control), Some((_, controller))) = (board.control(index), puppet.parameters()) {
                     tracing::info!("menu {:?} {:?} at {at:.2?}", control.kind, control.name);
                     if let Some(button) = operate(controller, &control, at) {
                         released = Some((started + BUTTON_HOLD, button));
                     }
-                    if let Err(error) = settings.keep(&catalog.avatars[board.active].id, puppet.model.menu.as_ref().map_or(&[][..], |menu| &menu.menu), controller) {
+                    if let Err(error) = puppet.configuration().map_or(Ok(()), |configuration| settings.keep(&catalog.avatars[board.active].id, configuration)) {
                         tracing::warn!("menu settings not kept: {error}");
                     }
                 }
             }
             _ => {}
         }
-        if let (Some((control, at)), Some(controller)) = (&touch.slide, puppet.controller.as_mut()) {
+        if let (Some((control, at)), Some((_, controller))) = (&touch.slide, puppet.parameters()) {
             operate(controller, control, *at);
         }
-        if let (Some(_), Some(controller)) = (&touch.let_go, puppet.controller.as_ref()) {
-            if let Err(error) = settings.keep(&catalog.avatars[board.active].id, puppet.model.menu.as_ref().map_or(&[][..], |menu| &menu.menu), controller) {
+        if let (Some(_), Some(configuration)) = (&touch.let_go, puppet.configuration()) {
+            if let Err(error) = settings.keep(&catalog.avatars[board.active].id, configuration) {
                 tracing::warn!("menu settings not kept: {error}");
             }
         }
         if let Some((_, parameter)) = released.take_if(|(at, _)| started >= *at) {
-            if let Some(controller) = puppet.controller.as_mut() {
+            if let Some((_, controller)) = puppet.parameters() {
                 controller.set(&parameter, 0.0);
             }
         }
@@ -1134,6 +1169,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::relay::Avatar;
     use crate::placement::sub;
     use crate::vulkan::Gpu;
 

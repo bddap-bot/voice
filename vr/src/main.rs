@@ -59,6 +59,9 @@ use vrm::{Fit, Humanoid, Model, Skinned};
 
 const QUAD: f32 = 0.4;
 const HEIGHT: f32 = 0.3;
+/// Frames a figure stands still, `DELTA` seconds each, for its animator's transitions and its springs to come to rest.
+const SETTLE: usize = 90;
+const DELTA: f32 = 0.011_111;
 const MARGIN: f32 = 0.03;
 const FLOOR: f32 = -QUAD / 2.0 + MARGIN;
 /// The fingertip at the right controller's pressing point, which touches the puppet's springs beside the controller's own drawn shape.

@@ -12,9 +12,6 @@ use crate::vrm::{Fit, Model, Skinned};
 use crate::vulkan::Gpu;
 
 const TEXELS: u32 = 640;
-/// How long an exporter file's evaluator stands before its state is measured, for its animator's transitions and its PhysBones to come to rest.
-const SETTLE: f32 = 1.5;
-const FRAME: f32 = 1.0 / 90.0;
 /// Each capture's views: its turn from facing the viewer, and the square it frames in figure heights with that square's centre.
 const VIEWS: [(f32, f32, f32); 3] = [(0.0, 0.5, 0.47), (0.7, 0.5, 0.47), (0.0, 1.05, 0.5)];
 
@@ -61,18 +58,15 @@ fn staged_entries(dir: &Path) -> Result<Vec<ClipEntry>, String> {
     Ok(entries)
 }
 
-/// A figure file as the host draws it standing: an exporter file in the state its evaluator holds it, its skin moved by
-/// the blendshape weights it rests at.
+/// A figure file as the host draws it standing: an exporter file as its evaluator holds it, its skin moved by the
+/// blendshape weights it rests at.
 fn figure(path: &str) -> Result<(Vec<u8>, Model, Skinned), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-    let (mut model, core) = Model::worn(&bytes).map_err(|error| format!("{path}: {error}"))?;
-    if let Some(core) = core {
-        model.rest_as_drawn(&mut core.build().map_err(|error| format!("{path}: {error}"))?, (SETTLE / FRAME) as usize, FRAME);
-    }
+    let model = Model::standing_drawn(&bytes).map_err(|error| format!("{path}: {error}"))?;
     let mut skinned = model.skinned().map_err(|error| format!("{path}: {error}"))?;
-    let mut rest = model.rest();
-    model.hidden_by_default(&mut rest);
-    skinned.morph(&rest.weights);
+    if model.exporter {
+        skinned.morph(&model.rest().weights);
+    }
     Ok((bytes, model, skinned))
 }
 

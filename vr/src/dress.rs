@@ -12,10 +12,8 @@ use crate::render::{eye_projection, Lights, Renderer, PAGE_HEIGHT};
 use crate::settings::Settings;
 use crate::vrm::expressions::{Control, Kind};
 use crate::vulkan::{Flat, Gpu};
-use crate::{load, operate, Puppet, FLOOR, HEIGHT, QUAD};
+use crate::{load, operate, Puppet, DELTA, FLOOR, HEIGHT, QUAD, SETTLE};
 
-const SETTLE: usize = 90;
-const DELTA: f32 = 0.011_111;
 const MOVED: u8 = 8;
 
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {

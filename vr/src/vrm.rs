@@ -1041,7 +1041,7 @@ impl Model {
                 node.slots = renderer.materials.iter().map(|material| material.0 as usize).collect();
             }
             // Clips turn a humanoid bone from the T-pose Unity built the humanoid on, which the file's own rest need not hold.
-            let posed: HashSet<usize> = avatar.humanoid.bones.values().map(|bone| bone.node.0 as usize).collect();
+            let posed: HashSet<usize> = humanoid.iter().map(|(_, node)| node).collect();
             for bone in avatar.humanoid.skeleton.iter().filter(|bone| posed.contains(&(bone.node.0 as usize))) {
                 nodes.get_mut(bone.node.0 as usize).ok_or("a humanoid skeleton bone's node is out of range")?.rotation = Quat::from_array(bone.rotation);
             }
@@ -1497,29 +1497,33 @@ impl Model {
         self.rest_hips = self.humanoid.at(Bone::HIPS).map(|hips| worlds[hips].w_axis.truncate());
     }
 
-    /// Takes as its rest the body an exporter file's `core` draws once it has stood in the standing pose for `settle`
-    /// frames of `frame` seconds: every node it places but the humanoid's, each blendshape's weight, and the renderers
-    /// it shows.
-    pub fn rest_as_drawn(&mut self, core: &mut crate::evaluated::Evaluated, settle: usize, frame: f32) {
-        let standing = self.pose_spread(&self.standing(), 0.0);
+    /// A figure file whose rest is the body the host draws standing still. An exporter file's is the one its evaluator
+    /// lays out once it has stood `SETTLE` frames: every node it places but the humanoid's, each blendshape's weight,
+    /// and the renderers it shows, which its nodes then hold in place of what the file holds.
+    pub fn standing_drawn(bytes: &[u8]) -> Result<Model, String> {
+        let (mut model, core) = Model::worn(bytes)?;
+        let Some(core) = core else { return Ok(model) };
+        let mut core = core.build()?;
+        let standing = model.pose_spread(&model.standing(), 0.0);
         let mut pose = standing.clone();
         let mut hidden = HashSet::new();
-        for _ in 0..settle {
-            pose = standing.clone();
-            core.step(self, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, frame, &mut hidden);
+        for _ in 0..crate::SETTLE {
+            pose.clone_from(&standing);
+            core.step(&model, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, crate::DELTA, &mut hidden);
         }
         let posed: HashSet<usize> = core.posed().iter().copied().collect();
-        for (at, node) in self.nodes.iter_mut().enumerate() {
+        for (at, node) in model.nodes.iter_mut().enumerate() {
             if !posed.contains(&at) {
                 (node.translation, node.rotation, node.scale) = (pose.translations[at], pose.rotations[at], pose.scales[at]);
             }
             node.hidden = false;
             node.undrawn = hidden.contains(&at);
         }
-        for (at, mesh) in self.meshes.iter_mut().enumerate() {
+        for (at, mesh) in model.meshes.iter_mut().enumerate() {
             mesh.weights = pose.weights[at].to_vec();
         }
-        self.settle_rest();
+        model.settle_rest();
+        Ok(model)
     }
 
     pub fn pose(&self, humanoid: &Humanoid) -> Pose {
@@ -3206,19 +3210,25 @@ pub mod tests {
 
     #[test]
     fn an_exporter_file_rests_as_its_evaluator_draws_it_standing() {
-        let (mut model, core) = Model::worn(&exporter_fixture()).unwrap();
+        let bytes = exporter_fixture();
+        let (file, core) = Model::worn(&bytes).unwrap();
         let mut core = core.unwrap().build().unwrap();
-        let file = model.rest();
-        model.rest_as_drawn(&mut core, 90, 1.0 / 90.0);
-        let mut drawn = model.pose_spread(&model.standing(), 0.0);
-        let mut hidden = HashSet::new();
-        core.step(&model, &mut drawn, Mat4::IDENTITY, &[], 0.0, 0.0, 1.0 / 90.0, &mut hidden);
-        let rest = model.rest();
-        let unposed: Vec<usize> = (0..model.nodes.len()).filter(|node| !core.posed().contains(node)).collect();
-        let same = |a: &Pose, b: &Pose, node: usize| a.rotations[node].abs_diff_eq(b.rotations[node], 1e-3) && a.translations[node].abs_diff_eq(b.translations[node], 1e-4) && a.scales[node].abs_diff_eq(b.scales[node], 1e-4);
-        assert!(unposed.iter().any(|&node| !same(&rest, &file, node)), "the fixture's evaluator holds a node off the file's rest");
+        let standing = file.pose_spread(&file.standing(), 0.0);
+        let (mut drawn, mut hidden) = (standing.clone(), HashSet::new());
+        for _ in 0..crate::SETTLE {
+            drawn.clone_from(&standing);
+            core.step(&file, &mut drawn, Mat4::IDENTITY, &[], 0.0, 0.0, crate::DELTA, &mut hidden);
+        }
+        let model = Model::standing_drawn(&bytes).unwrap();
+        let (rest, at_file) = (model.rest(), file.rest());
+        let same = |a: &Pose, b: &Pose, node: usize| a.rotations[node].abs_diff_eq(b.rotations[node], 1e-5) && a.translations[node].abs_diff_eq(b.translations[node], 1e-5) && a.scales[node].abs_diff_eq(b.scales[node], 1e-5);
+        let (posed, unposed): (Vec<usize>, Vec<usize>) = (0..model.nodes.len()).partition(|node| core.posed().contains(node));
+        assert!(unposed.iter().any(|&node| !same(&rest, &at_file, node)), "the fixture's evaluator holds a node off the file's rest");
         for node in unposed {
             assert!(same(&rest, &drawn, node), "node {node} rests where the host draws it");
+        }
+        for node in posed {
+            assert!(same(&rest, &at_file, node), "humanoid node {node} keeps its T-pose rest");
         }
         assert_eq!(rest.weights, drawn.weights);
         let meshes: HashSet<usize> = hidden.into_iter().filter(|&node| model.nodes[node].mesh.is_some()).collect();

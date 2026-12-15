@@ -819,13 +819,14 @@ async function applyVoiceFilter(attempt) {
   if (!attempt.released) await attempt.sender?.replaceTrack((attempt.gate?.stream ?? attempt.stream).getAudioTracks()[0]);
   tapTurns(attempt);
 }
-function turnHeard({ ended, error }) {
+function turnHeard({ ended, speechEnd, onset, error }) {
   if (error) {
     hold.ended(false);
     return recordPageError(new Error(error));
   }
+  if (onset !== undefined) return conversation?.audioOwner?.playback?.pause(onset);
   recordSession('turn-ended', JSON.stringify({ ended }));
-  hold.ended(ended);
+  hold.ended(ended, speechEnd);
 }
 function tapTurns(attempt) {
   const heard = attempt.released ? null : attempt.gate?.stream ?? attempt.stream;
@@ -1020,7 +1021,7 @@ function onLiveEvent(message, source) {
   if (event.type === 'delegation.created') delegate(event.item?.id, owner);
   else if (event.type === 'input_transcript.added') {
     const delta = event.item?.text ?? '';
-    const cutAt = speakerMs();
+    const cutAt = owner?.playback?.pausedAt ?? speakerMs();
     owner?.playback?.interrupt();
     if (hubTurn?.started) interruptHubReplies('barge-in', cutAt);
     recordSession('input_utterance', delta);
@@ -1366,7 +1367,7 @@ async function startConversation(redialed = false, renewing = null) {
     if (attempt.cancelled || (starting !== attempt && conversation?.audioOwner !== attempt)) return;
     recordPageError(error);
     stopConversation('Live playback failed');
-  }, $('speaker'));
+  }, $('speaker'), (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.offerId ?? null));
   starting = attempt;
   syncSpotter();
   if (!renewing) {

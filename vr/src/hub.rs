@@ -279,8 +279,12 @@ pub struct Hub {
     display: Option<Display>,
     held: Option<Held>,
     heard_at: Option<Instant>,
-    /// Whether the turn judge hears the speech so far as a finished turn.
+    /// Whether the turn judge hears the speech so far as a finished turn, and when its speech ended.
     finished: bool,
+    speech_end: Option<Instant>,
+    /// How long after the speech ended Live's last word of each recent turn arrived, and the end the newest was measured from: the page's `HandOffHold.lags` and `measured`.
+    lags: VecDeque<Duration>,
+    measured: Option<Instant>,
     watch: ReplyWatch,
     call_quiet: Option<CallQuiet>,
     model_turn_open: bool,
@@ -380,9 +384,27 @@ impl Hub {
         }
     }
 
-    /// The turn judge's newest call: whether the speech so far sounds like a finished turn.
-    pub fn turn_ended(&mut self, finished: bool) {
-        self.finished = finished;
+    /// The page's `HandOffHold.measure`.
+    fn measure(&mut self) {
+        let Some((end, lag)) = self.speech_end.zip(self.heard_at).and_then(|(end, heard)| heard.checked_duration_since(end).map(|lag| (end, lag))).filter(|(_, lag)| !lag.is_zero()) else { return };
+        match self.lags.back_mut() {
+            Some(last) if self.measured == Some(end) => *last = (*last).max(lag),
+            _ => {
+                self.lags.push_back(lag);
+                self.lags.drain(..self.lags.len().saturating_sub(crate::turn::lags()));
+            }
+        }
+        self.measured = Some(end);
+    }
+
+    /// The turn judge calls the speech so far unfinished.
+    pub fn turn_open(&mut self) {
+        (self.finished, self.speech_end) = (false, None);
+    }
+
+    /// The turn judge calls the speech so far a finished turn, which ended at `speech_end` if known.
+    pub fn turn_ended(&mut self, speech_end: Option<Instant>) {
+        (self.finished, self.speech_end) = (true, speech_end);
     }
 
     fn hand_off(&mut self, id: &str, trace: &mut Trace, now: Instant) {
@@ -434,6 +456,9 @@ impl Hub {
                 undelegated.prompted = false;
             }
             self.heard_at = Some(now);
+            if self.held.is_none() && self.speech_end.is_some() && self.measured == self.speech_end {
+                self.measure();
+            }
         }
         self.request_end = (trace.ends_request() && !self.sleeping).then_some(if self.held.is_some() { now } else { now + UNANSWERED });
         if !self.sleeping {
@@ -775,10 +800,15 @@ impl Hub {
             let id = self.held.take().map_or_else(|| format!("turn_{}", stamp()), |held| held.id);
             self.hand_off(&id, trace, now);
         }
-        let wait = if self.finished { settle() } else { crate::turn::quiet() };
-        if let Some(held) = self.held.as_ref().filter(|held| now >= self.heard_at.unwrap_or(held.since) + wait) {
+        let Some(held) = &self.held else { return };
+        let heard = self.heard_at.unwrap_or(held.since);
+        let settled = heard + settle();
+        let lagged = self.speech_end.zip(self.lags.iter().max()).map(|(end, lag)| end + *lag + crate::turn::margin()).filter(|at| heard <= *at && *at < settled);
+        let at = if !self.finished { heard + crate::turn::quiet() } else { lagged.unwrap_or(settled) };
+        if now >= at {
             let id = held.id.clone();
-            tracing::info!("handing off {id}: {} ms of quiet after {}", wait.as_millis(), if self.finished { "the turn ended" } else { "the last word" });
+            self.measure();
+            tracing::info!("handing off {id}: {}", if !self.finished { "quiet after the last word" } else if lagged.is_some() { "Live's measured lag after the speech ended" } else { "the transcript settled after the turn ended" });
             self.hand_off(&id, trace, now);
         }
     }
@@ -813,7 +843,11 @@ mod tests {
             self.listens += usize::from(self.hub.take_listen());
         }
         fn ended(&mut self, finished: bool) {
-            self.hub.turn_ended(finished);
+            if finished {
+                self.hub.turn_ended(None);
+            } else {
+                self.hub.turn_open();
+            }
             self.collect();
         }
         fn hear(&mut self, delta: &str) {
@@ -1544,6 +1578,30 @@ mod tests {
         assert!(f.frames("delegate").is_empty());
         f.wait(Duration::from_millis(1), false);
         assert_eq!(f.frames("delegate"), [json!({ "id": "item_size", "text": "How big is it?", "context": [], "duration_ms": settle().as_millis() as u64 })]);
+    }
+
+    #[test]
+    fn once_a_turns_lag_is_measured_an_ended_turn_goes_that_long_and_the_margin_after_its_speech_ended() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
+        f.hear("How big is it?");
+        f.delegate("item_size");
+        f.hub.turn_ended(Some(f.now));
+        f.wait(Duration::from_millis(800), false);
+        f.hear(" Roughly?");
+        f.wait(settle() - Duration::from_millis(1), false);
+        assert!(f.frames("delegate").is_empty(), "before any measured turn the settle decides");
+        f.wait(Duration::from_millis(1), false);
+        assert_eq!(f.frames("delegate").len(), 1);
+        f.ended(false);
+        f.hear("Check on the backup");
+        f.delegate("item_check");
+        f.hub.turn_ended(Some(f.now));
+        f.wait(Duration::from_millis(500), false);
+        f.hear(" job.");
+        f.wait(Duration::from_millis(800) + crate::turn::margin() - Duration::from_millis(500) - Duration::from_millis(1), false);
+        assert_eq!(f.frames("delegate").len(), 1);
+        f.wait(Duration::from_millis(1), false);
+        assert_eq!(f.frames("delegate")[1]["text"], "Check on the backup job.", "well before the settle after the last word");
     }
 
     #[test]

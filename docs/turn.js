@@ -6,8 +6,19 @@ export const TURN = {
   ended: 0.9,
   // Longer than the gap between two words of Live's transcript, 0.73 s at most in recorded sessions, so a hand-off carries the whole request.
   settleMs: 1000,
+  // How much later than the latest of the last LAGS turns Live's last word of a turn may arrive after the speech ended: 0.2 s at most between turns of recorded sessions.
+  marginMs: 300,
+  lags: 8,
   // Longer than the pause between the sentences of one spoken request.
   quietMs: 3000,
+  // Speech starting over Live's pauses it this long: longer than Live takes to transcribe the first words of an interruption, 1.6 s at most in recorded sessions, so a real one is discarded before it would play on.
+  pauseMs: 2000,
+  // Live's speech this recent, or queued, is being talked over; its loudest over about this long is what its echo is weighed against.
+  overMs: 500,
+  // Speech at the microphone quieter than this against Live's is taken for what echo cancellation left of Live's own voice.
+  echoDb: 0,
+  // The judge's P(speech) is for the frame three back, so the level of speech it hears start is read over the newest four.
+  onsetFrames: 4,
 };
 export const RATE = 16000;
 export const FRAME = 640;
@@ -69,12 +80,16 @@ export function turnStream(ort, session) {
   };
 }
 
+// Holds a hand-off until the turn sounds ended and Live's transcript holds all of it. Live's last word of a turn arrives a steady time after the speech ends, measured on each turn: once the judge says where the speech ended, the hand-off goes that long plus a margin after it, but never later than the settle after the last word, which decides alone before any turn has been measured, without that end, or after a word later than the lag; a turn never called ended goes after the quiet.
 export class HandOffHold {
   constructor({ handOff, now = () => Date.now(), later = (...args) => globalThis.setTimeout(...args), cancel = (timer) => globalThis.clearTimeout(timer), log = () => {} }) {
     Object.assign(this, { handOff, now, later, cancel, log });
     this.held = null;
     this.heardAt = null;
     this.finished = false;
+    this.speechEnd = null;
+    this.lags = [];
+    this.measured = null;
     this.timer = null;
   }
   due(id, owned) {
@@ -87,10 +102,12 @@ export class HandOffHold {
   }
   heard() {
     this.heardAt = this.now();
+    if (!this.held && this.speechEnd !== null && this.measured === this.speechEnd) this.measure();
     this.step();
   }
-  ended(finished) {
+  ended(finished, speechEnd = null) {
     this.finished = finished;
+    this.speechEnd = finished && Number.isFinite(speechEnd) ? speechEnd : null;
     this.step();
   }
   take() {
@@ -103,14 +120,26 @@ export class HandOffHold {
     this.cancel(this.timer);
     this.timer = null;
   }
+  // A word arriving after the hand-off went, before the speech resumed, was still that turn's.
+  measure() {
+    if (this.speechEnd === null || !(this.heardAt > this.speechEnd)) return;
+    const lag = this.heardAt - this.speechEnd;
+    if (this.measured === this.speechEnd) this.lags[this.lags.length - 1] = Math.max(this.lags.at(-1), lag);
+    else this.lags = [...this.lags, lag].slice(-TURN.lags);
+    this.measured = this.speechEnd;
+  }
   step() {
     this.cancel(this.timer);
     this.timer = null;
     const held = this.held;
     if (!held) return;
-    const at = (this.heardAt ?? held.since) + (this.finished ? TURN.settleMs : TURN.quietMs);
+    const heard = this.heardAt ?? held.since;
+    const lag = this.speechEnd !== null && this.lags.length ? this.speechEnd + Math.max(...this.lags) + TURN.marginMs : null;
+    const settled = heard + TURN.settleMs;
+    const at = !this.finished ? heard + TURN.quietMs : lag === null || heard > lag ? settled : Math.min(lag, settled);
     this.timer = this.later(() => {
-      this.log('released', { id: held.id, ended: this.finished });
+      this.measure();
+      this.log('released', { id: held.id, ended: this.finished, lagged: at === lag });
       this.handOff(held.id);
     }, Math.max(0, at - this.now()));
   }
@@ -137,7 +166,7 @@ export function prepareTurn() {
   turnWorker().postMessage({ load: true });
 }
 
-// `heard` receives `{ ended }` each time the speech so far starts or stops sounding like a finished turn, and `{ error }` when the judge fails.
+// `heard` receives `{ ended, speechEnd }` each time the speech so far starts or stops sounding like a finished turn, with the wall time its speech ended once ended, `{ onset }` with the RMS level of speech each time it starts, and `{ error }` when the judge fails.
 export async function listenForTurns(stream, heard) {
   const context = new AudioContext({ sampleRate: RATE });
   try {

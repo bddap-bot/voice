@@ -95,3 +95,56 @@ test('silenced audio of the current turn is held, played on a release that repla
   buffer.silence(false);
   assert.deepEqual(played(buffer, 3), []);
 });
+
+test('a pause stops speech now playing, keeps what arrives and plays it on from where it stopped, unless a clear discards it', () => {
+  const buffer = new PlaybackBuffer(64, 0, { recent: 2, window: 1, pause: 4, floor: 1 });
+  const output = new Float32Array(2);
+  assert.equal(buffer.pause(1), false, 'nothing plays, so nothing is paused');
+  buffer.process([0.5, 0.5], output);
+  assert.equal(buffer.pause(0.4), false, 'speech quieter than what plays is its echo');
+  assert.equal(buffer.pause(0.6), true);
+  assert.equal(buffer.pause(1), false, 'a running pause is not extended');
+  buffer.process([0.3, 0.4], output);
+  assert.deepEqual([...output], [0, 0]);
+  buffer.process([0.5, 0.6], output);
+  assert.deepEqual([...output], [0, 0]);
+  buffer.process([0.7, 0.8], output);
+  assert.deepEqual([...output].map((value) => +value.toFixed(1)), [0.3, 0.4]);
+  assert.equal(buffer.pause(1), true);
+  buffer.clear();
+  buffer.process([0.9, 0.9], output);
+  assert.deepEqual([...output].map((value) => +value.toFixed(1)), [0.9, 0.9]);
+  buffer.process([0, 0], output);
+  buffer.process([0, 0], output);
+  assert.equal(buffer.pause(1), false, 'speech further back than the recent window is not talked over');
+  buffer.process([0.2, 0], output);
+  assert.equal(buffer.pause(1), true, 'speech within it is');
+});
+
+test('speech queued to play is talked over before it sounds', () => {
+  const buffer = new PlaybackBuffer(64, 4, { recent: 2, window: 1, pause: 4, floor: 1 });
+  const output = new Float32Array(2);
+  buffer.process([0, 0], output);
+  buffer.process([0, 0], output);
+  assert.equal(buffer.pause(1), false);
+  buffer.process([0.5, 0.5], output);
+  assert.deepEqual([...output], [0, 0]);
+  assert.equal(buffer.pause(1), true);
+});
+
+test('the echo floor is the level of what played, against the level of the speech', () => {
+  const buffer = new PlaybackBuffer(64, 0, { recent: 8, window: 0.01, pause: 4, floor: 0.5 });
+  const output = new Float32Array(2);
+  buffer.process([0.4, 0.4], output);
+  assert.equal(buffer.pause(0.19), false);
+  assert.equal(buffer.pause(0.21), true);
+});
+
+test('the loudest of what recently played, not its latest, sets the echo floor', () => {
+  const buffer = new PlaybackBuffer(64, 0, { recent: 8, window: 1, pause: 4, floor: 1 });
+  const output = new Float32Array(2);
+  buffer.process([0.8, 0.8], output);
+  buffer.process([0.1, 0.1], output);
+  assert.equal(buffer.pause(0.5), false);
+  assert.equal(buffer.pause(0.8), true);
+});

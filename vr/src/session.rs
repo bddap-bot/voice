@@ -95,6 +95,13 @@ impl Session {
         self.played.lock().unwrap().silence(on);
     }
 
+    /// Live's transcript of speech over its own comes over a second after it starts, so speech starting at `level` (RMS) pauses Live's at once; the transcript discards what was paused, otherwise it plays on.
+    pub fn pause(&self, level: f32) {
+        if self.played.lock().unwrap().pause(level) {
+            tracing::info!("barge-pause");
+        }
+    }
+
     pub fn turn_started(&self) {
         self.played.lock().unwrap().turn_started();
     }

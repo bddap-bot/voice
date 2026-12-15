@@ -1,7 +1,9 @@
 import { audioDiagnostics } from './audio-diagnostics.js';
 export class LivePlayback {
-  constructor(onError, speaker = null) {
+  constructor(onError, speaker = null, onPause = () => {}) {
     this.onError = onError;
+    this.onPause = onPause;
+    this.pausedAt = null;
     this.speaker = speaker;
     this.quietWaiters = [];
     this.closed = false;
@@ -14,6 +16,7 @@ export class LivePlayback {
     this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' });
     this.node.port.onmessage = ({ data }) => {
       if (data.error) this.onError(new Error(data.error));
+      if ('paused' in data) this.pausedChanged(data.paused);
       if (data.quiet) for (const resolve of this.quietWaiters.splice(0)) resolve();
     };
     this.sink = new Audio();
@@ -47,9 +50,19 @@ export class LivePlayback {
     });
   }
   interrupt() {
+    this.pausedAt = null;
     this.node?.port.postMessage({ type: 'clear' });
   }
+  pausedChanged(paused) {
+    this.pausedAt = paused && this.speaker ? this.speaker.currentTime * 1000 : null;
+    this.onPause(paused);
+  }
+  // Live's transcript of speech over its own comes over a second after it starts, so speech starting at `level` (RMS) pauses Live's at once; `interrupt` discards what was paused, otherwise it plays on from where it stopped.
+  pause(level) {
+    this.node?.port.postMessage({ type: 'pause', level });
+  }
   silence(on) {
+    if (on) this.pausedAt = null;
     this.node?.port.postMessage({ type: 'silence', on });
   }
   replay() {

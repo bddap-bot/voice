@@ -3232,6 +3232,45 @@ test('each hub reply the model was handed in a turn of its own reports whether i
   ]);
 });
 
+test('speech starting over Live pauses what plays, and a barge-in it confirms cuts a follow-up after the words whose audio began before the pause', async () => {
+  const result = await runWakePage(`
+    const { LivePlayback } = await import('/live-playback.js');
+    const quiet = [];
+    const pauses = [];
+    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
+    let playback;
+    LivePlayback.prototype.pause = function (level) { pauses.push(level); playback = this; this.pausedChanged(true); };
+    let audioAt = 0;
+    Object.defineProperty(document.getElementById('speaker'), 'currentTime', { get: () => audioAt / 1000 });
+    const replies = () => told(({ channel }) => channel === 'speakable').length;
+    hear('Check the test beacon.');
+    delegateTurn('first');
+    await until(() => count('delegate'));
+    replyFromHub('first', 'first_stamp', ['Checking.'], 5, { first: true });
+    replyFromHub('first', 'cut', ['The beacon was violet until noon, then it turned silver.']);
+    await until(() => globalThis.hubAcks?.includes('cut'));
+    say('Checking.', 0, 800);
+    quiet.shift()();
+    await until(() => replies() === 2);
+    say('The beacon was violet', 1000, 2200);
+    say(' until noon,', 2200, 3000);
+    say(' then it turned silver.', 3000, 4500);
+    audioAt = 2100;
+    turnTaps.at(-1).heard({ onset: 0.2 });
+    audioAt = 3400;
+    hear('Wait.');
+    await until(() => globalThis.heardFrames?.length === 2 && sessionEvents('barge-pause').length);
+    return { pauses, heard: globalThis.heardFrames, events: sessionEvents('barge-pause').length, after: playback.pausedAt };
+  `);
+  assert.deepEqual(result.pauses, [0.2]);
+  assert.equal(result.after, null, 'the barge-in that discarded the pause ends it');
+  assert.equal(result.events, 1);
+  assert.deepEqual(result.heard, [
+    { id: 'first', stamp: 'first_stamp', heard: 'spoken', said: 'Checking.' },
+    { id: 'first', stamp: 'cut', heard: 'cut', said: 'The beacon was violet', reason: 'barge-in' },
+  ]);
+});
+
 test('a hub instruction reaches Live as its own silent developer append only after the reply beside it has been spoken, and an instructions-only reply ends the wait silently', async () => {
   const result = await runWakePage(`
     const { LivePlayback } = await import('/live-playback.js');

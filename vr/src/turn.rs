@@ -8,6 +8,7 @@ use tract_onnx::prelude::*;
 use crate::speaker::Decimator;
 
 const FRAME: usize = 640;
+const RATE: usize = crate::audio::RATE as usize / crate::speaker::DECIMATION;
 const SOURCE: &str = include_str!("../../docs/turn.js");
 /// A judge further behind the microphone than this hands off on a stale call.
 const LAG: Duration = Duration::from_millis(200);
@@ -34,6 +35,44 @@ pub fn quiet() -> Duration {
 /// The quiet after the last word that releases a held hand-off once the judge calls the turn ended.
 pub fn settle() -> Duration {
     Duration::from_millis(constant("settleMs") as u64)
+}
+
+/// How much later than the latest of the last `lags()` measured turns Live's last word of a turn may arrive.
+pub fn margin() -> Duration {
+    Duration::from_millis(constant("marginMs") as u64)
+}
+
+pub fn lags() -> usize {
+    constant("lags") as usize
+}
+
+pub fn pause() -> Duration {
+    Duration::from_millis(constant("pauseMs") as u64)
+}
+
+pub fn over() -> Duration {
+    Duration::from_millis(constant("overMs") as u64)
+}
+
+/// As an amplitude ratio.
+pub fn echo() -> f32 {
+    10f32.powf(constant("echoDb") as f32 / 20.0)
+}
+
+fn onset_frames() -> usize {
+    constant("onsetFrames") as usize
+}
+
+/// The window the level of speech starting is read over.
+pub fn onset_window() -> Duration {
+    Duration::from_secs_f64((onset_frames() * FRAME) as f64 / RATE as f64)
+}
+
+/// What the judge reports: the turn opening again, the turn ending with when its speech ended, or speech starting with its RMS level over the newest `onset_frames()`.
+pub enum Call {
+    Open,
+    Ended(Instant),
+    Onset(f32),
 }
 
 /// The page's `TurnEnd`: a turn ends once speech was heard and the model calls the pause after it the end of a turn, and opens again on speech.
@@ -169,10 +208,10 @@ impl Tap {
     }
 }
 
-/// SAVA on its own thread, streaming what Live hears, so a verdict never holds up a rendered frame; it reports each change of whether the turn has ended.
+/// SAVA on its own thread, streaming what Live hears, so a verdict never holds up a rendered frame; it reports each change of whether the turn has ended, and each start of speech.
 pub struct Judge {
     heard: mpsc::Sender<Heard>,
-    calls: mpsc::Receiver<bool>,
+    calls: mpsc::Receiver<Call>,
     sessions: AtomicU64,
 }
 
@@ -190,19 +229,27 @@ impl Judge {
             let mut stream = None;
             let mut current = 0;
             let mut ended = false;
+            let mut voiced = false;
+            let speech = constant("speech") as f32;
+            let mut recent: std::collections::VecDeque<f32> = std::collections::VecDeque::with_capacity(onset_frames() * FRAME);
+            let onset = onset_frames() * FRAME;
+            let (mut received, mut heard_at, mut frames, mut voiced_to) = (0usize, Instant::now(), 0usize, 0usize);
             let mut behind = false;
             while let Ok(heard) = hearing.recv() {
                 let samples = match heard {
                     Heard::Start(session) => {
                         current = session;
                         stream = Some(model.stream());
-                        ended = false;
-                        if call.send(false).is_err() {
+                        (ended, voiced) = (false, false);
+                        (received, frames, voiced_to) = (0, 0, 0);
+                        if call.send(Call::Open).is_err() {
                             return;
                         }
                         continue;
                     }
                     Heard::Audio(session, at, samples) if session == current => {
+                        received += samples.len();
+                        heard_at = at;
                         let lag = at.elapsed();
                         if (lag > LAG) != behind {
                             behind = lag > LAG;
@@ -213,25 +260,38 @@ impl Judge {
                     Heard::Audio(..) => continue,
                 };
                 let Some(live) = &mut stream else { continue };
-                let frames = match live.push(&samples) {
-                    Ok(frames) => frames,
+                recent.extend(&samples);
+                recent.drain(..recent.len().saturating_sub(onset));
+                let verdicts = match live.push(&samples) {
+                    Ok(verdicts) => verdicts,
                     Err(error) => {
                         tracing::warn!("{error}: hand-offs wait for the quiet until the next session");
                         stream = None;
-                        ended = false;
-                        if call.send(false).is_err() {
+                        (ended, voiced) = (false, false);
+                        if call.send(Call::Open).is_err() {
                             return;
                         }
                         continue;
                     }
                 };
-                for frame in frames {
+                for frame in verdicts {
+                    let index = frames;
+                    frames += 1;
+                    let starts = frame.speech >= speech && !voiced;
+                    voiced = frame.speech >= speech;
+                    if voiced {
+                        voiced_to = index.saturating_sub(2) * FRAME;
+                    }
+                    if starts && call.send(Call::Onset(crate::audio::level(recent.make_contiguous()))).is_err() {
+                        return;
+                    }
                     if frame.ended == ended {
                         continue;
                     }
                     ended = frame.ended;
                     tracing::info!("turn {}", if ended { "ended" } else { "open" });
-                    if call.send(ended).is_err() {
+                    let end = heard_at.checked_sub(Duration::from_secs_f64((received - voiced_to) as f64 / RATE as f64)).unwrap_or(heard_at);
+                    if call.send(if ended { Call::Ended(end) } else { Call::Open }).is_err() {
                         return;
                     }
                 }
@@ -247,8 +307,8 @@ impl Judge {
         Tap { decimator: Decimator::new(), heard: self.heard.clone(), session }
     }
 
-    /// Each change since the last call of whether the turn has ended.
-    pub fn calls(&self) -> Vec<bool> {
+    /// Each change since the last call of whether the turn has ended, and each start of speech.
+    pub fn calls(&self) -> Vec<Call> {
         self.calls.try_iter().collect()
     }
 }
@@ -285,7 +345,8 @@ mod tests {
 
     #[test]
     fn the_page_constants_parse() {
-        assert_eq!((quiet(), settle(), constant("speech"), constant("ended"), name("GRAPH")), (Duration::from_secs(3), Duration::from_secs(1), 0.5, 0.9, "sava.onnx"));
+        assert_eq!((margin(), lags(), onset_window()), (Duration::from_millis(300), 8, Duration::from_millis(160)));
+        assert_eq!((quiet(), settle(), pause(), over(), constant("echoDb"), constant("speech"), constant("ended"), name("GRAPH")), (Duration::from_secs(3), Duration::from_secs(1), Duration::from_secs(2), Duration::from_millis(500), 0.0, 0.5, 0.9, "sava.onnx"));
     }
 
     #[test]

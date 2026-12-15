@@ -10,7 +10,7 @@ use crate::identity::{identity, includes_phrase};
 use crate::relay::{Relay, Token};
 use crate::session::{self, Session};
 use crate::speaker::{self, Hearing, Mode, Report, Stored};
-use crate::turn::Judge;
+use crate::turn::{Call, Judge};
 
 /// The page's wait for quiet after the sign-off.
 const SIGN_OFF_QUIET: Duration = Duration::from_secs(2);
@@ -244,8 +244,12 @@ impl Voice {
             }
             return;
         }
-        for finished in calls {
-            awake.hub.turn_ended(finished);
+        for call in calls {
+            match call {
+                Call::Open => awake.hub.turn_open(),
+                Call::Ended(speech_end) => awake.hub.turn_ended(Some(speech_end)),
+                Call::Onset(level) => awake.session.pause(level),
+            }
         }
         let sign_off = &identity().sign_off;
         let mut ended = None;

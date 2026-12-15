@@ -56,14 +56,23 @@ pub struct PlaybackBuffer {
     since_push: usize,
     level: f32,
     silenced: bool,
+    paused: usize,
+    since_sound: usize,
+    energy: f32,
+    loudest: f32,
     /// Silenced audio of the model's current turn, so a sign-off heard while silenced plays from its first word.
     held: VecDeque<f32>,
 }
 
 impl Default for PlaybackBuffer {
     fn default() -> Self {
-        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, held: VecDeque::new() }
+        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, held: VecDeque::new() }
     }
+}
+
+/// `Duration` as samples of output.
+fn samples(duration: std::time::Duration) -> f32 {
+    duration.as_secs_f32() * RATE as f32
 }
 
 impl PlaybackBuffer {
@@ -105,6 +114,17 @@ impl PlaybackBuffer {
 
     pub fn clear(&mut self) {
         self.samples.clear();
+        self.paused = 0;
+    }
+
+    /// The page's `pause`: true if it paused.
+    pub fn pause(&mut self, level: f32) -> bool {
+        use crate::turn::{echo, over, pause};
+        if self.paused > 0 || level < echo() * self.loudest.sqrt() || (self.since_sound as f32 > samples(over()) && self.samples.iter().all(|sample| sample.abs() <= SILENT)) {
+            return false;
+        }
+        self.paused = samples(pause()) as usize;
+        true
     }
 
     /// The page's `silence`: while on, incoming audio is held unplayed with what was queued dropped, and counts as quiet.
@@ -130,6 +150,14 @@ impl PlaybackBuffer {
 
     pub fn pull(&mut self, output: &mut [f32]) {
         output.fill(0.0);
+        if self.paused > 0 {
+            self.paused = self.paused.saturating_sub(output.len());
+            self.level = 0.0;
+            if self.paused == 0 {
+                tracing::info!("barge-resume: no transcript came, playing on");
+            }
+            return;
+        }
         let delay = if self.since_push >= DELAY { 0 } else { DELAY };
         while self.samples.len() > delay + output.len() && self.samples.iter().take(output.len()).all(|sample| sample.abs() <= SILENT) {
             self.samples.drain(..output.len());
@@ -142,6 +170,10 @@ impl PlaybackBuffer {
         if self.samples.is_empty() {
             self.silent_run += output.len() - written;
         }
+        self.since_sound = if output[..written].iter().any(|sample| sample.abs() > SILENT) { 0 } else { self.since_sound.saturating_add(output.len()) };
+        let kept = (-(output.len() as f32) / samples(crate::turn::onset_window())).exp();
+        self.energy = kept * self.energy + (1.0 - kept) * output.iter().map(|sample| sample * sample).sum::<f32>() / output.len().max(1) as f32;
+        self.loudest = self.energy.max(self.loudest * (-(output.len() as f32) / samples(crate::turn::over())).exp());
         self.since_push += output.len();
         let window = &output[output.len().saturating_sub(WINDOW)..];
         self.level = level(window);
@@ -330,6 +362,32 @@ mod tests {
         let mut output = vec![0.0; 128];
         buffer.pull(&mut output);
         assert!(output.iter().all(|&sample| sample != 0.0), "the leading silence was dropped");
+    }
+
+    #[test]
+    fn a_pause_stops_speech_now_playing_keeps_what_arrives_and_plays_it_on_unless_cleared() {
+        let mut buffer = PlaybackBuffer::default();
+        assert!(!buffer.pause(1.0), "nothing plays, so nothing is paused");
+        buffer.push(&tone(DELAY + 256));
+        let mut output = vec![0.0; 128];
+        buffer.pull(&mut output);
+        assert!(!buffer.pause(0.001), "speech far quieter than what plays is its echo");
+        assert!(buffer.pause(1.0));
+        assert!(!buffer.pause(1.0), "a running pause is not extended");
+        buffer.push(&tone(128));
+        buffer.pull(&mut output);
+        assert!(output.iter().all(|&sample| sample == 0.0));
+        while buffer.paused > 0 {
+            buffer.pull(&mut output);
+        }
+        buffer.push(&tone(DELAY));
+        buffer.pull(&mut output);
+        assert!(output.iter().all(|&sample| sample != 0.0), "a pause that ran out plays on from where it stopped");
+        assert!(buffer.pause(1.0));
+        buffer.clear();
+        buffer.push(&tone(DELAY + 128));
+        buffer.pull(&mut output);
+        assert!(output.iter().all(|&sample| sample != 0.0), "a clear ends the pause");
     }
 
     #[test]

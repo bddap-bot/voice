@@ -5,7 +5,7 @@ const out = new URL('../vr/golden/speaker.json', import.meta.url).pathname;
 const tone = (hz, seconds, level = 0.3) => Float32Array.from({ length: Math.round(seconds * RATE) }, (_, index) => level * Math.sin((2 * Math.PI * hz * index) / RATE));
 const softly = (samples) => Float32Array.from(samples, (value, index) => value * Math.min(1, 10 ** ((index / (0.2 * RATE) - 1) * 3.5)));
 const silence = (seconds) => Float32Array.from({ length: Math.round(seconds * RATE) }, (_, index) => 1e-4 * Math.sin(index * 12.9898) * Math.cos(index * 78.233));
-const parts = [silence(1), tone(2500, 1.6), silence(1), softly(tone(300, 1.6)), silence(1.5), tone(300, 2), tone(2500, 3), silence(1.5)];
+const parts = [silence(1), tone(2500, 1.6), silence(1), softly(tone(300, 1.6)), silence(1.5), tone(300, 2), tone(2500, 3), silence(1.5), tone(2500, 3.5), tone(300, 2), silence(1.5)];
 const audio = Float32Array.from(parts.flatMap((part) => [...part]));
 
 const embed = async (features, frames) => {

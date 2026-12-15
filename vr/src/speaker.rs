@@ -369,7 +369,8 @@ enum State {
 struct Segment {
     start: i64,
     state: State,
-    scored: bool,
+    /// The start of the last window scored, from which a voice verified only later may have begun.
+    scored: Option<i64>,
     due: Option<i64>,
     end: Option<i64>,
 }
@@ -402,7 +403,7 @@ impl Gate {
         let Constants { preroll, every, tail, shortest, hop, .. } = *page();
         if let Some(back) = detection.start {
             let start = (now - back - preroll).max(0);
-            self.segments.push(Segment { start, state: State::Waiting, scored: false, due: Some(start + every), end: None });
+            self.segments.push(Segment { start, state: State::Waiting, scored: None, due: Some(start + every), end: None });
         }
         let (Some(back), Some(segment)) = (detection.end, self.segments.last_mut()) else { return };
         if segment.end.is_some() {
@@ -413,7 +414,7 @@ impl Gate {
         if segment.state == State::Open {
             send(Report::Close(end * hop as i64));
         }
-        segment.due = (segment.state == State::Waiting && !segment.scored && end - segment.start >= shortest).then_some(now);
+        segment.due = (segment.state == State::Waiting && segment.scored.is_none() && end - segment.start >= shortest).then_some(now);
     }
 
     fn decide(&mut self, embed: &mut Embed, send: &mut dyn FnMut(Report)) -> Result<(), String> {
@@ -432,14 +433,15 @@ impl Gate {
             send(Report::Score { score: (score * 1000.0).round() / 1000.0, from: from * hop, to: to * hop, ms: started.elapsed().as_millis() });
             let next = segment.end.is_none().then_some(self.frames.count + every);
             let segment = &mut self.segments[index];
-            segment.scored = true;
+            let tried = segment.scored.unwrap_or(from);
+            segment.scored = Some(from);
             let matched = score >= threshold;
             if segment.state == State::Open && !matched {
                 send(Report::Close((from + to + 1) / 2 * hop));
                 segment.state = State::Waiting;
                 segment.start = to;
             } else if segment.state == State::Waiting && matched {
-                send(Report::Open(from * hop));
+                send(Report::Open(segment.start.max(tried) * hop));
                 if let Some(end) = segment.end {
                     send(Report::Close(end * hop));
                 }
@@ -863,7 +865,7 @@ mod tests {
     #[test]
     fn features_detections_and_gate_decisions_match_the_page_s_golden() {
         let golden: Value = serde_json::from_str(include_str!("../golden/speaker.json")).unwrap();
-        let audio = join(&[quiet(1.0), tone(OTHER_HZ, 1.6), quiet(1.0), softly(tone(OWNER_HZ, 1.6)), quiet(1.5), tone(OWNER_HZ, 2.0), tone(OTHER_HZ, 3.0), quiet(1.5)]);
+        let audio = join(&[quiet(1.0), tone(OTHER_HZ, 1.6), quiet(1.0), softly(tone(OWNER_HZ, 1.6)), quiet(1.5), tone(OWNER_HZ, 2.0), tone(OTHER_HZ, 3.0), quiet(1.5), tone(OTHER_HZ, 3.5), tone(OWNER_HZ, 2.0), quiet(1.5)]);
         let stride = golden["stride"].as_u64().unwrap() as usize;
         let features = fbank(&audio);
         let expected: Vec<f64> = golden["features"].as_array().unwrap().iter().map(|value| value.as_f64().unwrap()).collect();
@@ -1146,7 +1148,7 @@ mod tests {
         assert_eq!(open, conversation, "voice ID off: Live hears everyone, untouched");
     }
 
-    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops or over that voice leaking back into the microphone at -20 dB.
+    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops or over that voice leaking back into the microphone at -20 dB, or at -10 dB where, as here, three seconds of the two together verify it.
     #[test]
     fn the_first_words_of_an_interruption_reach_live_with_voice_id_on() {
         let capture = crate::audio::RATE as f64;
@@ -1159,7 +1161,7 @@ mod tests {
         let frame = (capture / 50.0) as usize;
         let onset = enrolled.chunks(frame).position(|chunk| (chunk.iter().map(|&sample| sample * sample).sum::<f32>() / chunk.len() as f32).sqrt() > 0.01).unwrap() * frame;
         let lead = (1.0 * capture) as usize;
-        for (case, leak) in [("right after the other voice stops", None), ("over the other voice at -20 dB", Some(0.1))] {
+        for (case, leak) in [("right after the other voice stops", None), ("over the other voice at -20 dB", Some(0.1)), ("over the other voice at -10 dB", Some(0.316))] {
             let mut audio = join(&[silence(1.0, capture), model.clone(), silence(3.0, capture)]);
             let start = match leak {
                 None => lead + model.len(),

@@ -240,13 +240,13 @@ export class SpeakerGate {
   step(event, now) {
     if (event.start !== undefined) {
       const start = Math.max(0, now - event.start - GATE.preroll);
-      this.segments.push({ start, state: 'waiting', scored: false, due: start + GATE.every, end: null });
+      this.segments.push({ start, state: 'waiting', scored: null, due: start + GATE.every, end: null });
     }
     const segment = this.segments.at(-1);
     if (event.end === undefined || !segment || segment.end !== null) return;
     segment.end = now - event.end + GATE.tail;
     if (segment.state === 'open') this.send({ close: segment.end * HOP });
-    segment.due = segment.state === 'waiting' && !segment.scored && segment.end - segment.start >= GATE.shortest ? now : null;
+    segment.due = segment.state === 'waiting' && segment.scored === null && segment.end - segment.start >= GATE.shortest ? now : null;
   }
   decide() {
     if (this.pending) return;
@@ -267,12 +267,13 @@ export class SpeakerGate {
   }
   verdict(segment, match, from, to) {
     const next = segment.end === null ? this.frames.count + GATE.every : null;
-    segment.scored = true;
+    const tried = segment.scored ?? from;
+    segment.scored = from;
     if (segment.state === 'open' && !match) {
       this.send({ close: Math.round((from + to) / 2) * HOP });
       Object.assign(segment, { state: 'waiting', start: to });
     } else if (segment.state === 'waiting' && match) {
-      this.send({ open: from * HOP });
+      this.send({ open: Math.max(segment.start, tried) * HOP });
       if (segment.end !== null) this.send({ close: segment.end * HOP });
       segment.state = 'open';
     }

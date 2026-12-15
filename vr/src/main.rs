@@ -10,6 +10,7 @@ mod playback;
 mod conversation;
 mod device;
 mod dress;
+mod echo;
 mod evaluated;
 mod gaze;
 mod identity;

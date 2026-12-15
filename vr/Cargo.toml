@@ -24,6 +24,7 @@ futures = "0.3"
 fastrand = "2"
 tract-onnx = "0.21"
 sha2 = "0.10"
+sonora = "0.3"
 regex = "1"
 unicode-normalization = "0.1"
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }

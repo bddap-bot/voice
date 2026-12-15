@@ -1148,7 +1148,31 @@ mod tests {
         assert_eq!(open, conversation, "voice ID off: Live hears everyone, untouched");
     }
 
-    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops or over that voice leaking back into the microphone at -20 dB, or at -10 dB where, as here, three seconds of the two together verify it.
+    /// The session's path with the overlay's own playback: the sound device takes `played` 40 ms at a time, ahead of
+    /// each pair of 20 ms frames, and the microphone hears `heard` plus it at `leak`, 40 ms late, which the canceller
+    /// takes out before the ear. Returns what the canceller passed on and what reached Live.
+    fn through_echo(ear: &mut Ear, (echo, device): &mut (crate::echo::Echo, crate::echo::Played), heard: &[f32], played: &[f32], leak: f32) -> (Vec<f32>, Vec<f32>) {
+        let frame = crate::audio::RATE as usize / 50;
+        let late = crate::audio::RATE as usize / 25;
+        let (mut cleaned, mut out) = (Vec::with_capacity(heard.len()), Vec::with_capacity(heard.len()));
+        for (index, chunk) in heard.chunks(frame).enumerate() {
+            let at = index * frame;
+            if index % 2 == 0 {
+                device.feed(&played[at..played.len().min(at + 2 * frame)]);
+            }
+            let mut samples: Vec<f32> = chunk.iter().enumerate().map(|(offset, &sample)| sample + leak * (at + offset).checked_sub(late).map_or(0.0, |from| played[from])).collect();
+            samples.resize(frame, 0.0);
+            echo.cancel(&mut samples);
+            samples.truncate(chunk.len());
+            cleaned.extend_from_slice(&samples);
+            ear.hear(&mut samples);
+            ear.settle();
+            out.extend(samples);
+        }
+        (cleaned, out)
+    }
+
+    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops, or over Live's own voice leaking back into the microphone at -20 dB or at -10 dB, wherever in that voice it starts, once the canceller has heard earlier replies, as the session's has.
     #[test]
     fn the_first_words_of_an_interruption_reach_live_with_voice_id_on() {
         let capture = crate::audio::RATE as f64;
@@ -1161,23 +1185,31 @@ mod tests {
         let frame = (capture / 50.0) as usize;
         let onset = enrolled.chunks(frame).position(|chunk| (chunk.iter().map(|&sample| sample * sample).sum::<f32>() / chunk.len() as f32).sqrt() > 0.01).unwrap() * frame;
         let lead = (1.0 * capture) as usize;
-        for (case, leak) in [("right after the other voice stops", None), ("over the other voice at -20 dB", Some(0.1)), ("over the other voice at -10 dB", Some(0.316))] {
-            let mut audio = join(&[silence(1.0, capture), model.clone(), silence(3.0, capture)]);
-            let start = match leak {
-                None => lead + model.len(),
-                Some(leak) => {
-                    audio[lead..][..model.len()].iter_mut().for_each(|sample| *sample *= leak);
-                    lead + (1.5 * capture) as usize
-                }
-            };
-            audio.resize(audio.len().max(start + enrolled.len() + (3.0 * capture) as usize), 0.0);
-            audio[start..][..enrolled.len()].iter_mut().zip(&enrolled).for_each(|(sample, &voice)| *sample += voice);
-            let heard = through(&mut ear, &audio);
-            let words = &audio[start + onset..][..(0.75 * capture) as usize];
+        let over = |leak: f32, seconds: f64| (format!("over Live's voice at {:.0} dB, {seconds:.2} s in", 20.0 * leak.log10()), Some(leak), lead + (seconds * capture) as usize);
+        let cases = std::iter::once(("right after another voice stops".to_owned(), None, lead + model.len())).chain(std::iter::once(over(0.1, 1.5))).chain((0..6).map(|k| over(0.316, 1.5 + k as f64 * 0.17)));
+        let mut echo = crate::echo::Echo::new();
+        echo.1.feed(&vec![0.0; crate::audio::RATE as usize]);
+        let mut lost = Vec::new();
+        for (case, leak, start) in cases {
+            let voice = join(&[silence(1.0, capture), model.clone(), silence(3.0, capture)]);
+            let quiet = silence(voice.len() as f64 / capture, capture);
+            let (mut room, mut played) = if leak.is_some() { (quiet, voice) } else { (voice, vec![0.0; quiet.len()]) };
+            let length = room.len().max(start + enrolled.len() + (3.0 * capture) as usize);
+            room.resize(length, 0.0);
+            played.resize(length, 0.0);
+            room[start..][..enrolled.len()].iter_mut().zip(&enrolled).for_each(|(sample, &voice)| *sample += voice);
+            let (cleaned, heard) = through_echo(&mut ear, &mut echo, &room, &played, leak.unwrap_or(0.0));
+            let words = &cleaned[start + onset..][..(0.75 * capture) as usize];
             let spans: Vec<bool> = words.chunks_exact(12000).map(|span| located(&heard, span).is_some()).collect();
-            eprintln!("interruption {case}: first three quarter-seconds forwarded {spans:?}");
-            assert!(spans.iter().all(|&forwarded| forwarded), "{case}: the first words were lost: {spans:?}");
-            through(&mut ear, &silence(3.0, capture));
+            let energy = |samples: &[f32]| samples.iter().map(|&sample| sample * sample).sum::<f32>();
+            let kept = 10.0 * (energy(words) / energy(&enrolled[onset..][..words.len()])).log10();
+            eprintln!("interruption {case}: first three quarter-seconds forwarded {spans:?}, at {kept:.1} dB of the voice alone");
+            if !spans.iter().all(|&forwarded| forwarded) || kept < -6.0 {
+                lost.push(format!("{case}: {spans:?}, {kept:.1} dB"));
+            }
+            let after = silence(3.0, capture);
+            through_echo(&mut ear, &mut echo, &after, &vec![0.0; after.len()], 0.0);
         }
+        assert!(lost.is_empty(), "the first words were lost: {lost:?}");
     }
 }

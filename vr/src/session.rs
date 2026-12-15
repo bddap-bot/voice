@@ -405,6 +405,7 @@ impl Link {
                         }
                     }
                 }
+                audio.echo.cancel(&mut frame);
                 if *capturing {
                     ear.hear(&mut frame);
                 }

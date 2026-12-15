@@ -167,16 +167,19 @@ pub struct Audio {
     playback: Option<pulseaudio::PlaybackStream>,
     capture: Option<pulseaudio::RecordStream>,
     pub captured: Arc<Mutex<VecDeque<f32>>>,
+    pub echo: crate::echo::Echo,
 }
 
 impl Audio {
     pub fn open(played: Arc<Mutex<PlaybackBuffer>>, ring: crate::audio_link::Ring) -> Result<Audio, String> {
         let client = pulseaudio::Client::from_env(c"voice-vr").map_err(|error| format!("sound server: {error}"))?;
         let source = played;
+        let (echo, device) = crate::echo::Echo::new();
         let fill = move |data: &mut [u8]| {
             let mut samples = vec![0.0; data.len() / 4];
             source.lock().unwrap().pull(&mut samples);
             ring.feed(&samples);
+            device.feed(&samples);
             for (chunk, sample) in data.chunks_exact_mut(4).zip(samples) {
                 chunk.copy_from_slice(&sample.to_le_bytes());
             }
@@ -192,7 +195,7 @@ impl Audio {
             ..Default::default()
         };
         let playback = futures::executor::block_on(client.create_playback_stream(params, pulseaudio::AsPlaybackSource::as_playback_source(fill))).map_err(|error| format!("playback: {error}"))?;
-        Ok(Audio { client, playback: Some(playback), capture: None, captured: Arc::new(Mutex::new(VecDeque::new())) })
+        Ok(Audio { client, playback: Some(playback), capture: None, captured: Arc::new(Mutex::new(VecDeque::new())), echo })
     }
 
     /// Opens the default capture source, or releases it so the device is free.

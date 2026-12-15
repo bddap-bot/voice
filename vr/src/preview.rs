@@ -163,9 +163,9 @@ mod tests {
     fn one_appearance_failing_midway_leaves_the_rest_of_the_library_drawn() {
         let cache = std::env::temp_dir().join(format!("voice-vr-previews-{}", std::process::id()));
         let figure = include_bytes!("../golden/figure.vrm");
-        let (a, _) = crate::relay::served("puppet", "a", b"cut short");
+        let (a, _) = crate::relay::served("puppet", "a", b"cut short", true);
         let a_hash = a.clone();
-        let (b, frames) = crate::relay::served("puppet", "b", figure);
+        let (b, frames) = crate::relay::served("puppet", "b", figure, true);
         let catalog = serde_json::json!({ "avatars": [{ "id": "a", "contentHash": a_hash }, { "id": "b", "contentHash": b }] });
         let connect = || {
             let (catalog, frames, a) = (catalog.clone(), frames.clone(), a.clone());

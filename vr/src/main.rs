@@ -183,27 +183,25 @@ struct Fetched {
 }
 
 /// Fetches appearance `id` from the catalog the server serves now: one read when the host started names the files of that moment, so a republish since would be refused or worn stale.
+/// An appearance the catalog serves an exporter file for is worn from it, moved by the core's evaluator; any other from its `.vrm`.
 /// Refuses a figure whose arm spread is missing, or was measured on another body or against other clips than the server plays now.
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
-    let model = Model::parse(&relay.puppet(&avatar)?).map_err(|error| format!("{id}: {error}"))?;
-    let clips = served_with_spread(relay, &model, id)?;
-    Ok(Fetched { model, clips, core: None })
-}
-
-fn worn_exporter(relay: &mut Relay, id: &str, bytes: &[u8]) -> Result<Fetched, String> {
-    let (model, core) = Model::worn(bytes).map_err(|error| format!("{id} exporter file: {error}"))?;
-    let clips = served_with_spread(relay, &model, &format!("{id} exporter file"))?;
-    Ok(Fetched { model, clips, core })
-}
-
-fn served_with_spread(relay: &mut Relay, model: &Model, label: &str) -> Result<HashMap<String, Clip>, String> {
-    let (clips, measured, _) = served(relay, model)?;
+    let (model, core, label) = match avatar.exporter {
+        Some(_) => {
+            let label = format!("{id} exporter file");
+            let (model, core) = Model::worn(&relay.exporter(&avatar)?).map_err(|error| format!("{label}: {error}"))?;
+            let core = core.ok_or_else(|| format!("{label}: no {}", vrm::EXPORTER))?;
+            (model, Some(core), label)
+        }
+        None => (Model::parse(&relay.puppet(&avatar)?).map_err(|error| format!("{id}: {error}"))?, None, id.to_owned()),
+    };
+    let (clips, measured, _) = served(relay, &model)?;
     let spread = model.arms.as_ref().map_err(|why| format!("{label}: {why}"))?;
     if spread.clips != measured {
         return Err(format!("{label}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
     }
-    Ok(clips)
+    Ok(Fetched { model, clips, core })
 }
 
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
@@ -265,12 +263,6 @@ fn fetch_aside(connect: impl FnOnce() -> Result<Relay, String> + Send + 'static,
 
 fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
     dressed(fetch(relay, id)?, id, renderer, remembered)
-}
-
-/// A puppet of `avatar` drawn from its exporter file, with the catalog clips it plays.
-fn load_exporter(relay: &mut Relay, avatar: &relay::Avatar, renderer: &mut Renderer) -> Result<Puppet, String> {
-    let bytes = relay.exporter(avatar)?;
-    dressed(worn_exporter(relay, &avatar.id, &bytes)?, &avatar.id, renderer, &Default::default())
 }
 
 /// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
@@ -1348,7 +1340,7 @@ mod tests {
     }
 
     fn serving(cache: &std::path::Path, figure: &[u8]) -> (String, Relay) {
-        let (hash, frames) = relay::served("puppet", "a", figure);
+        let (hash, frames) = relay::served("puppet", "a", figure, true);
         let catalog = serde_json::json!({ "avatars": [{ "id": "a", "contentHash": hash }] });
         (hash, relay::scripted(cache, move |verb, _| match verb {
             "puppets" => vec![format!("puppets\n{catalog}").into_bytes()],
@@ -1384,21 +1376,46 @@ mod tests {
         }
     }
 
+    /// A server whose catalog serves `figure` as `.vrm` appearances "a" and "b", and `exporter` as the exporter file of "a" alone, with no clips.
+    fn serving_exporter(cache: &std::path::Path, figure: &[u8], exporter: &[u8]) -> Relay {
+        let (figure_hash, puppet) = relay::served("puppet", "b", figure, true);
+        let (exporter_hash, stored) = relay::served("exporter", "a", exporter, false);
+        let catalog = serde_json::json!({ "avatars": [
+            { "id": "a", "contentHash": figure_hash, "exporter": { "contentHash": exporter_hash } },
+            { "id": "b", "contentHash": figure_hash },
+        ] });
+        relay::scripted(cache, move |verb, request| match verb {
+            "puppets" => vec![format!("puppets\n{catalog}").into_bytes()],
+            "clips" => vec![b"clips\n{\"clips\":[]}".to_vec()],
+            "puppet" if request["id"] == "b" => puppet.clone(),
+            "exporter" if request["id"] == "a" => stored.clone(),
+            _ => Vec::new(),
+        })
+    }
+
+    #[test]
+    fn an_appearance_the_catalog_serves_an_exporter_file_for_is_worn_from_it_and_any_other_from_its_vrm() {
+        let served = vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())]);
+        let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
+        let cache = std::env::temp_dir().join(format!("voice-vr-worn-exporter-{}", std::process::id()));
+        let mut relay = serving_exporter(&cache, &figure, &vrm::arms::measured(&vrm::tests::exporter_fixture(), 0.1, &served));
+        let worn = ["a", "b"].map(|id| fetch(&mut relay, id).map(|fetched| (fetched.model.exporter, fetched.core.is_some())));
+        std::fs::remove_dir_all(&cache).ok();
+        assert_eq!(worn, [Ok((true, true)), Ok((false, false))]);
+    }
+
     #[test]
     fn an_exporter_file_is_worn_only_with_a_spread_measured_on_its_body_against_the_served_clips() {
         let exporter = vrm::tests::exporter_fixture();
         let served = vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())]);
+        let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
         let measured = vrm::arms::measured(&exporter, 0.1, &served);
         let tampered = vrm::arms::rewritten(&measured, |json| json["extensions"][vrm::EXPORTER]["parameters"][0]["default"] = serde_json::json!({ "bool": true }));
-        let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}", std::process::id()));
-        let (_, mut relay) = republished(&cache);
-        let worn = worn_exporter(&mut relay, "a", &measured).map(|fetched| fetched.model.arms.unwrap().angle);
-        let refused: Vec<_> = [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body")]
-            .into_iter().map(|(bytes, refusal)| (refusal, worn_exporter(&mut relay, "a", &bytes).err())).collect();
-        std::fs::remove_dir_all(&cache).ok();
-        assert_eq!(worn, Ok(0.1));
-        for (refusal, error) in refused {
-            assert!(error.as_ref().is_some_and(|error| error.contains(refusal)), "{refusal}: {error:?}");
+        for (bytes, refusal) in [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body"), (figure.clone(), "no ")] {
+            let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}-{refusal}", std::process::id()));
+            let fetched = fetch(&mut serving_exporter(&cache, &figure, &bytes), "a");
+            std::fs::remove_dir_all(&cache).ok();
+            assert!(fetched.as_ref().err().is_some_and(|error| error.contains("exporter file") && error.contains(refusal)), "{refusal}: {:?}", fetched.err());
         }
     }
 

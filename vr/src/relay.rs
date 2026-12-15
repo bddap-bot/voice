@@ -484,17 +484,21 @@ pub fn sha256(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The frames the server sends `bytes` in as the `kind` transfer of `id`, and their content hash.
+/// The frames the server sends `bytes` in as the `kind` transfer of `id`, gzipped or as stored, and their content hash.
 #[cfg(test)]
-pub fn served(kind: &str, id: &str, bytes: &[u8]) -> (String, Vec<Vec<u8>>) {
+pub fn served(kind: &str, id: &str, bytes: &[u8], gzip: bool) -> (String, Vec<Vec<u8>>) {
     use std::io::Write;
     let hash = sha256(bytes);
-    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    gzip.write_all(bytes).unwrap();
-    let compressed = gzip.finish().unwrap();
-    let start = json!({ "id": id, "size": compressed.len(), "originalSize": bytes.len(), "contentHash": hash, "encoding": "gzip" });
+    let sent = if gzip {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    } else {
+        bytes.to_vec()
+    };
+    let start = json!({ "id": id, "size": sent.len(), "originalSize": bytes.len(), "contentHash": hash, "encoding": if gzip { "gzip" } else { "identity" } });
     let mut frames = vec![format!("{kind}-start\n{start}").into_bytes()];
-    for chunk in compressed.chunks(1000) {
+    for chunk in sent.chunks(1000) {
         frames.push([format!("{kind}-chunk\n{id}\n").as_bytes(), chunk].concat());
     }
     frames.push(format!("{kind}-end\n{id}").into_bytes());
@@ -533,7 +537,7 @@ mod tests {
     #[test]
     fn a_puppet_republished_since_the_catalog_was_read_arrives_as_the_server_now_serves_it() {
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-republished-{}", std::process::id()));
-        let (hash, frames) = served("puppet", "a", b"republished");
+        let (hash, frames) = served("puppet", "a", b"republished", true);
         let mut relay = scripted(&cache, move |verb, _| if verb == "puppet" { frames.clone() } else { Vec::new() });
         let read_before = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: None };
         assert_eq!(relay.puppet(&read_before).unwrap(), b"republished");
@@ -541,20 +545,11 @@ mod tests {
         std::fs::remove_dir_all(&cache).unwrap();
     }
 
-    /// An exporter file comes as stored, in the frames the server streams it in.
-    fn stored(id: &str, bytes: &[u8]) -> Vec<Vec<u8>> {
-        let start = json!({ "id": id, "size": bytes.len(), "originalSize": bytes.len(), "contentHash": sha256(bytes), "encoding": "identity" });
-        let mut frames = vec![format!("exporter-start\n{start}").into_bytes()];
-        frames.extend(bytes.chunks(4).map(|chunk| [format!("exporter-chunk\n{id}\n").as_bytes(), chunk].concat()));
-        frames.push(format!("exporter-end\n{id}").into_bytes());
-        frames
-    }
-
     #[test]
     fn an_exporter_file_is_fetched_as_stored_by_its_own_hash_and_cached_apart_from_the_figure() {
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-exporter-{}", std::process::id()));
         let hash = sha256(b"exported");
-        let frames = stored("a", b"exported");
+        let (_, frames) = served("exporter", "a", b"exported", false);
         let mut relay = scripted(&cache, move |verb, request| if verb == "exporter" && request == &json!({ "id": "a", "encodings": ["identity"] }) { frames.clone() } else { Vec::new() });
         let avatar = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: Some(Exporter { content_hash: hash.clone() }) };
         assert_eq!(relay.exporter(&avatar).unwrap(), b"exported");
@@ -568,8 +563,8 @@ mod tests {
     #[test]
     fn an_exporter_file_that_does_not_hash_to_its_start_s_hash_is_refused_and_not_cached() {
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-exporter-changed-{}", std::process::id()));
-        let mut frames = stored("a", b"exported");
-        frames[1] = b"exporter-chunk\na\nEXPO".to_vec();
+        let (_, mut frames) = served("exporter", "a", b"exported", false);
+        frames[1] = b"exporter-chunk\na\nEXPORTED".to_vec();
         let hash = sha256(b"exported");
         let mut relay = scripted(&cache, move |_, _| frames.clone());
         let avatar = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: Some(Exporter { content_hash: hash.clone() }) };
@@ -599,7 +594,7 @@ mod tests {
         }
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-timed-{}", std::process::id()));
         std::fs::create_dir_all(&cache).unwrap();
-        let (hash, mut frames) = served("puppet", "a", &(0..4000u64).scan(1u64, |x, _| { *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); Some((*x >> 56) as u8) }).collect::<Vec<_>>());
+        let (hash, mut frames) = served("puppet", "a", &(0..4000u64).scan(1u64, |x, _| { *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); Some((*x >> 56) as u8) }).collect::<Vec<_>>(), true);
         frames.insert(2, b"puppet-chunk
 b
 other".to_vec());
@@ -618,7 +613,7 @@ other".to_vec());
     #[test]
     fn a_transfer_given_up_midway_fails_the_next_request_at_once_instead_of_waiting_behind_its_frames() {
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-abandoned-{}", std::process::id()));
-        let (_, mut frames) = served("puppet", "a", &[7; 5000]);
+        let (_, mut frames) = served("puppet", "a", &[7; 5000], true);
         frames[0] = format!("puppet-start\n{}", json!({ "id": "a", "size": 9, "originalSize": 5000, "contentHash": "00", "encoding": "gzip" })).into_bytes();
         let requests = Arc::new(AtomicU64::new(0));
         let counted = requests.clone();

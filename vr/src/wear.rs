@@ -54,16 +54,12 @@ const GROUNDED_VIEW: f32 = 1.43;
 /// Standing at each stance's size before its first view, so what the change of size set swinging settles first.
 const GROUNDED_SETTLE: Duration = Duration::from_secs(2);
 
-/// Wears each named appearance of the catalog, or all of it (with `--exporter`, each from its exporter file), as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances in its standing pose, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
+/// Wears each named appearance of the catalog, or all of it, as the host does off any headset: with `--speech`, first speaking a 48 kHz mono float recording, its mouth following the recording's level as it follows a heard reply's; its idle, carried by a controller swinging and twisting it and then held still, touched by the other controller's hand sweeping through the back of its head, each gesture the page can reach while speaking, a point at a spot beside it, and, from each of `GROUNDED`'s distances in its standing pose, held hand size at eye level and standing full size on the floor, each frame posed, skinned and drawn for both eyes through the host's own path.
 /// Writes the revealed appearance library, a picture of each phase and a 30 frames a second clip of the hand-held run per appearance under the out directory, and reports each appearance's per-frame work and, where the kernel counts it, its GPU time, the hand-held run's and each grounded view's apart.
 /// Each of those views' pictures is the left eye as the display shows it: the window's image resampled to the display's density there.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
-    let usage = "usage: voice-vr wear <out-dir> [--exporter] [--speech <audio.f32>] [<catalog id>...]";
+    let usage = "usage: voice-vr wear <out-dir> [--speech <audio.f32>] [<catalog id>...]";
     let (out, mut ids) = args.split_first().ok_or(usage)?;
-    let exporter = ids.first().is_some_and(|flag| flag == "--exporter");
-    if exporter {
-        ids = &ids[1..];
-    }
     let speech = match ids {
         [flag, path, rest @ ..] if flag == "--speech" => {
             ids = rest;
@@ -91,7 +87,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let pictures = out.join(&avatar.id);
         let clip = pictures.join("clip");
         std::fs::create_dir_all(&clip).map_err(|error| format!("{}: {error}", clip.display()))?;
-        let mut puppet = if exporter { crate::load_exporter(&mut relay, avatar, &mut renderer)? } else { load(&mut relay, &avatar.id, &mut renderer, &Default::default())? };
+        let mut puppet = load(&mut relay, &avatar.id, &mut renderer, &Default::default())?;
         puppet.animator.reseed(crate::motion::Random(SEED));
         let mut pointing = Pointing::default();
         let mut work = Vec::new();
@@ -261,7 +257,10 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
-        let glided = if exporter { glide(&puppet, &relay.exporter(avatar)?)? } else { String::new() };
+        let glided = match &puppet.core {
+            Some(core) => glide(&puppet, core, &relay.exporter(avatar)?)?,
+            None => String::new(),
+        };
         // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
         puppet.animator = still();
         let mut grounded = Vec::new();
@@ -306,8 +305,7 @@ const GLIDING: Duration = Duration::from_secs(4);
 /// moves it, beside a second evaluator of its exporter file `bytes` given the same poses with its root carried at the
 /// figure's own scale, the hand-held size over its own: how far each PhysBone tip swings from where it stood, in its
 /// chain's length, in both, and how far the two part.
-fn glide(puppet: &crate::Puppet, bytes: &[u8]) -> Result<String, String> {
-    let core = puppet.core.as_ref().ok_or("an exporter puppet without the core's evaluator")?;
+fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8]) -> Result<String, String> {
     let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
     let mut carried = crate::evaluated::Evaluated::new(&avatar, &[], core.posed().iter().copied())?;
     let mut reference = crate::evaluated::Evaluated::new(&avatar, &[], std::iter::empty())?;

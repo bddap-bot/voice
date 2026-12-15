@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { assessLatency, audibleSpans, repliesHeard, summary, table, wordErrors } from './latency-measurements.js';
+import { HEARD_FOR_MS, assessLatency, audibleSpans, falseCuts, repliesHeard, summary, table, totals, wordErrors } from './latency-measurements.js';
 
 test('word errors count substitutions, insertions and deletions over normalized words', () => {
   assert.deepEqual(wordErrors('HE HOPED THERE WOULD BE STEW', 'He hoped there would be stew.'), { errors: 0, words: 6 });
@@ -24,6 +24,7 @@ const fixture = () => ({
   audible: [{ ch: 0, start: 1800, end: 3000 }, { ch: 0, start: 8500, end: 12700 }, { ch: 0, start: 14000, end: 15000 }],
   rt: [heard(0, 1200, 'Hello there.'), heard(0, 7300, 'He hoped there would be'), heard(0, 7400, ' stew.'), heard(0, 13300, 'Wait, hold on.')],
   frames: [{ at: 7900, dir: 'out', verb: 'delegate' }],
+  playback: [{ at: 12400, type: 'held' }, { at: 12650, type: 'clear' }],
 });
 
 test('each turn reads its first audio, hand-off, barge-in stop and heard words from the capture', () => {
@@ -37,6 +38,15 @@ test('each turn reads its first audio, hand-off, barge-in stop and heard words f
   assert.equal(totals.werRecorded.wer, 0);
   assert.equal(totals.firstAudioAlone.n, 1);
   assert.equal(totals.bargeInStop.median, 600);
+});
+
+test('a hand-off missing a word Live heard of its turn is counted', () => {
+  const data = fixture();
+  data.frames[0].text = 'He hoped there would be stew';
+  assert.equal(summary(assessLatency(data)).leftOut, 0);
+  data.frames[0].text = 'He hoped there would be';
+  assert.deepEqual(assessLatency(data).map(({ leftOut }) => leftOut), [null, 1, null]);
+  assert.equal(summary(assessLatency(data)).leftOut, 1);
 });
 
 test('a pleasantry the page hands to the hub counts as a relayed turn', () => {
@@ -54,9 +64,23 @@ test('a turn the speaker never answers, and a barge-in over silence, are reporte
   assert.deepEqual(totals.bargeInStop, { n: 0, missing: 1 });
 });
 
+test('a stop of audible speech while no scripted turn is said or being heard is a false cut, and one inside a turn is not', () => {
+  const data = fixture();
+  assert.deepEqual(falseCuts(data), { count: 0, cuts: [], exposureMs: 2080 });
+  data.audible.push({ ch: 0, start: 20000, end: 21000 });
+  data.playback.push({ at: 20500, type: 'held' }, { at: 21050, type: 'clear' }, { at: 21200, type: 'clear' }, { at: 30000, type: 'clear' });
+  const cuts = falseCuts(data);
+  assert.deepEqual(cuts.cuts, [{ ch: 0, at: 20500, type: 'held' }], 'one cut per stretch of speech, and a stop over silence cuts nothing');
+  assert.equal(cuts.exposureMs, 3080);
+  data.turns.push({ ch: 0, key: 'late', kind: 'alone', source: 'piper', text: 'Hi', sayAt: 19000, onsetAt: 19000, offsetAt: 20500 - HEARD_FOR_MS, untilAt: 22000 });
+  assert.equal(falseCuts(data).count, 1, 'the end of a turn\'s hearing still counts as heard');
+  data.turns.at(-1).offsetAt = 21050 - HEARD_FOR_MS;
+  assert.equal(falseCuts(data).count, 0);
+});
+
 test('the README table is the one the checked-in run computes', () => {
   const run = JSON.parse(fs.readFileSync(new URL('./fixtures/latency-run.json', import.meta.url), 'utf8'));
-  assert.ok(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(table(summary(assessLatency(run)))));
+  assert.ok(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(table(totals(run))));
 });
 
 test('a hub reply is heard only when the model says one of its longer words before the next utterance', () => {

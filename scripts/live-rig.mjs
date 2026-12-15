@@ -20,6 +20,7 @@ const METER = `registerProcessor('rig-meter', class extends AudioWorkletProcesso
   }
 });`;
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const encoded = (samples) => Buffer.from(samples.buffer, samples.byteOffset, samples.byteLength).toString('base64');
 
 export async function rigSpeech(outDir, speechFile, spoken) {
   await mkdir(outDir, { recursive: true });
@@ -43,7 +44,8 @@ function telemetryBatch(text, t0) {
   } catch { return { id: null, events: [], unread: true }; }
 }
 
-export async function runRig({ outDir, speech, page, extra = {}, captureFile = 'capture.json', levelMs = 50 }, scenario) {
+// `room`, when given, plays `floor` (16 kHz samples, looped) under the microphone, adds the speaker's output to it at `echo` gain, and makes `sounds` playable by `__sound(key)`.
+export async function runRig({ outDir, speech, page, extra = {}, captureFile = 'capture.json', levelMs = 50, room = null }, scenario) {
   const t0 = Date.now();
   const now = () => Date.now() - t0;
   const say = (...parts) => console.log(`${(now() / 1000).toFixed(1).padStart(7)} ${parts.join(' ')}`);
@@ -53,7 +55,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   const commit = execFileSync('git', ['describe', '--always', '--dirty', '--exclude=*', '--abbrev=40'], { cwd: root }).toString().trim();
   const config = developmentConfig();
   const sourceHashes = { 'test/fixtures/wake-reply/botq_dash_wasm.js': sha256(relayFixture) };
-  const capture = { rt: [], frames: [], heard: [], marks: [], levels: [], said: [] };
+  const capture = { rt: [], frames: [], heard: [], marks: [], levels: [], said: [], playback: [] };
   const consoleErrors = [];
   let server, pageUrl, chrome;
   const record = () => writeFile(path.join(outDir, captureFile), JSON.stringify({ ...extra, commit, page: pageUrl, sourceHashes, capture, consoleErrors }, null, 2));
@@ -89,6 +91,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   globalThis.__heard = [];
   globalThis.__levels = [];
   globalThis.__said = [];
+  globalThis.__playback = [];
   globalThis.__meterUrl = ${JSON.stringify(meterUrl)};
   const srcObject = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
   Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', { ...srcObject, set(stream) {
@@ -105,8 +108,24 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
       };
       context.createMediaStreamSource(stream).connect(node).connect(context.destination);
     });
+    if (__room) {
+      const echo = microphone.createGain();
+      echo.gain.value = __room.echo;
+      microphone.createMediaStreamSource(stream).connect(echo).connect(destination);
+    }
   } });
+  const Worklet = AudioWorkletNode;
+  globalThis.AudioWorkletNode = class extends Worklet {
+    constructor(context, name, ...rest) {
+      super(context, name, ...rest);
+      if (name !== 'live-playback') return;
+      const post = this.port.postMessage.bind(this.port);
+      this.port.postMessage = (message, ...transfer) => { __playback.push({ at: Date.now(), type: message?.type, on: message?.on }); return post(message, ...transfer); };
+      this.port.addEventListener('message', ({ data }) => { if ('held' in data) __playback.push({ at: Date.now(), type: data.held ? 'held' : 'released' }); });
+    }
+  };
   globalThis.__speech = ${JSON.stringify(Object.fromEntries(Object.entries(speech).map(([k, v]) => [k, v.audio])))};
+  const __room = ${JSON.stringify(room && { echo: room.echo, floor: encoded(room.floor), sounds: Object.fromEntries(Object.entries(room.sounds).map(([key, samples]) => [key, encoded(samples)])) })};
   const microphone = new AudioContext();
   const destination = microphone.createMediaStreamDestination();
   const floor = microphone.createConstantSource();
@@ -114,17 +133,28 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   floor.connect(destination);
   floor.start();
   navigator.mediaDevices.getUserMedia = async () => destination.stream;
-  globalThis.__say = async (key) => {
-    const samples = new Float32Array(Uint8Array.from(atob(__speech[key]), (c) => c.charCodeAt(0)).buffer);
+  const clip = (base64) => {
+    const samples = new Float32Array(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)).buffer);
     const source = microphone.createBufferSource();
     source.buffer = microphone.createBuffer(1, samples.length, ${RATE});
     source.buffer.copyToChannel(samples, 0);
     source.connect(destination);
+    return source;
+  };
+  if (__room) {
+    const bed = clip(__room.floor);
+    bed.loop = true;
+    bed.start();
+  }
+  const play = async (base64, key, log) => {
+    const source = clip(base64);
     const when = microphone.currentTime + 0.05;
     source.start(when);
-    __said.push({ key, at: Date.now() + (when - microphone.currentTime) * 1000 });
+    log.push({ key, at: Date.now() + (when - microphone.currentTime) * 1000, ms: source.buffer.duration * 1000 });
     await new Promise((resolve) => { source.onended = resolve; });
   };
+  globalThis.__say = (key) => play(__speech[key], key, __said);
+  globalThis.__sound = (key) => play(__room.sounds[key], key, __said);
   const SpotterWorker = Worker;
   globalThis.Worker = class extends SpotterWorker {
     constructor(...args) { super(...args); this.addEventListener('message', ({ data }) => __heard.push({ ...data, at: Date.now() })); }
@@ -148,12 +178,13 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
     const state = () => evaluate("JSON.stringify({ pressed: document.querySelector('#puppet')?.getAttribute('aria-pressed'), status: document.querySelector('#status')?.textContent })").then(JSON.parse);
     const until = async (expr, ms, what) => { const dl = Date.now() + ms; while (Date.now() < dl) { try { if (await evaluate(expr)) return true; } catch {} await sleep(100); } throw new Error(`timeout: ${what}`); };
     drain = async () => {
-      const got = JSON.parse(await evaluate('JSON.stringify({ rt: __rt.splice(0), frames: __frames.splice(0), heard: __heard.splice(0), levels: __levels.splice(0), said: __said.splice(0) })'));
+      const got = JSON.parse(await evaluate('JSON.stringify({ rt: __rt.splice(0), frames: __frames.splice(0), heard: __heard.splice(0), levels: __levels.splice(0), said: __said.splice(0), playback: __playback.splice(0) })'));
       for (const it of got.rt) { let event; try { event = JSON.parse(it.data); } catch { event = { raw: it.data }; } capture.rt.push({ at: it.at - t0, ch: it.ch, dir: it.dir, event }); }
       capture.frames.push(...got.frames.map((frame) => ({ ...frame, at: frame.at - t0, ...(frame.verb === 'telemetry' ? { batch: telemetryBatch(frame.text, t0) } : {}) })));
       capture.levels.push(...got.levels.map((level) => ({ ...level, at: level.at - t0 })));
       capture.heard.push(...got.heard.map((message) => ({ ...message, at: message.at - t0 })));
       capture.said.push(...got.said.map((said) => ({ ...said, at: said.at - t0 })));
+      capture.playback.push(...got.playback.map((command) => ({ ...command, at: command.at - t0 })));
     };
     const mark = (kind, data = {}) => { const at = now(); capture.marks.push({ at, kind, ...data }); say(kind, JSON.stringify(data).slice(0, 200)); return at; };
     const readyCount = () => capture.heard.filter((m) => m.ready).length;

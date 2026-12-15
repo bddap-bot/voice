@@ -74,7 +74,7 @@ function hash(value) {
   return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32);
 }
 
-function random(seed) {
+export function random(seed) {
   let state = parseInt(hash(seed).slice(0, 8), 16) || 1;
   return () => {
     state ^= state << 13; state ^= state >>> 17; state ^= state << 5;
@@ -284,7 +284,7 @@ function gaussian(rng) {
   return Math.sqrt(-2 * Math.log(rng() || 1e-12)) * Math.cos(2 * Math.PI * rng());
 }
 
-function noise(length, rms, rng, color = 'white') {
+export function noise(length, rms, rng, color = 'white') {
   const out = new Float32Array(length);
   let brown = 0;
   let pink = [0, 0, 0];

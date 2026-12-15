@@ -216,14 +216,33 @@ async function acav(megabytes) {
   return npy(file);
 }
 
-async function librispeech(set) {
+async function librispeechDirectory(set) {
   const archive = await download(`https://www.openslr.org/resources/12/${set}.tar.gz`, LIBRISPEECH[set], path.join(cache, 'librispeech', `${set}.tar.gz`));
   const directory = path.join(cache, 'librispeech', set);
   if (!existsSync(path.join(directory, 'LibriSpeech'))) {
     await mkdir(directory, { recursive: true });
     await run('tar', ['-xzf', archive, '-C', directory]);
   }
-  const speakers = path.join(directory, 'LibriSpeech', set);
+  return path.join(directory, 'LibriSpeech', set);
+}
+
+export async function librispeechUtterances(set) {
+  const speakers = await librispeechDirectory(set);
+  const utterances = [];
+  for (const speaker of (await readdir(speakers)).sort()) {
+    for (const chapter of (await readdir(path.join(speakers, speaker))).sort()) {
+      const folder = path.join(speakers, speaker, chapter);
+      for (const line of (await readFile(path.join(folder, `${speaker}-${chapter}.trans.txt`), 'utf8')).split('\n').filter(Boolean)) {
+        const [id, ...words] = line.split(' ');
+        utterances.push({ id, text: words.join(' '), audio: () => decode(['-i', path.join(folder, `${id}.flac`)]) });
+      }
+    }
+  }
+  return utterances;
+}
+
+async function librispeech(set) {
+  const speakers = await librispeechDirectory(set);
   const chapters = [];
   for (const speaker of (await readdir(speakers)).sort()) {
     for (const chapter of (await readdir(path.join(speakers, speaker))).sort()) {

@@ -1,5 +1,6 @@
 import { SIGN_OFF } from '../docs/identity.js';
 import { includesPhrase } from '../docs/live.js';
+import { AUDIBLE } from './latency-measurements.js';
 import { spokenBetween } from './wake-reply-measurements.js';
 
 export const REPLY_SAID = /\bseventeen\b|\b17\b/i;
@@ -9,7 +10,6 @@ const words = (text) => text.toLowerCase().replace(/[^a-z' ]+/g, ' ').split(/\s+
 
 // Played speech before the relay longer than an acknowledgement is the model's own answer.
 const ACKNOWLEDGEMENT_WORDS = 12;
-const AUDIBLE = 0.01;
 const LEVEL_MS = 50;
 
 // The page's own session records in a window, as `[name, detail, at]`, each resent batch counted once.

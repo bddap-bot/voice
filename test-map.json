@@ -287,6 +287,7 @@
         "scripts/filler-language-smoke.mjs",
         "scripts/dismissal-smoke.mjs",
         "scripts/live-rig.mjs",
+        "scripts/latency-rig.mjs",
         "scripts/hand-off-eval.mjs",
         "scripts/hand-off-cases.json",
         "scripts/wake.mjs",

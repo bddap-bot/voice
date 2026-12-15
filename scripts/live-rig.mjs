@@ -8,6 +8,17 @@ import { developmentConfig, serveDevelopment } from './dev.mjs';
 
 const root = path.resolve(new URL('..', import.meta.url).pathname);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const METER = `registerProcessor('rig-meter', class extends AudioWorkletProcessor {
+  constructor({ processorOptions: { ms } }) { super(); this.window = Math.round(sampleRate * ms / 1000); this.sum = 0; this.count = 0; }
+  process([input], [output]) {
+    const samples = input[0];
+    if (samples) for (const value of samples) this.sum += value * value;
+    this.count += 128;
+    output[0]?.fill(0);
+    if (this.count >= this.window) { this.port.postMessage({ t: currentTime + 128 / sampleRate, rms: Math.sqrt(this.sum / this.count) }); this.sum = 0; this.count = 0; }
+    return true;
+  }
+});`;
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export async function rigSpeech(outDir, speechFile, spoken) {
@@ -32,7 +43,7 @@ function telemetryBatch(text, t0) {
   } catch { return { id: null, events: [], unread: true }; }
 }
 
-export async function runRig({ outDir, speech, page, extra = {}, captureFile = 'capture.json' }, scenario) {
+export async function runRig({ outDir, speech, page, extra = {}, captureFile = 'capture.json', levelMs = 50 }, scenario) {
   const t0 = Date.now();
   const now = () => Date.now() - t0;
   const say = (...parts) => console.log(`${(now() / 1000).toFixed(1).padStart(7)} ${parts.join(' ')}`);
@@ -42,7 +53,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   const commit = execFileSync('git', ['describe', '--always', '--dirty', '--exclude=*', '--abbrev=40'], { cwd: root }).toString().trim();
   const config = developmentConfig();
   const sourceHashes = { 'test/fixtures/wake-reply/botq_dash_wasm.js': sha256(relayFixture) };
-  const capture = { rt: [], frames: [], heard: [], marks: [], levels: [] };
+  const capture = { rt: [], frames: [], heard: [], marks: [], levels: [], said: [] };
   const consoleErrors = [];
   let server, pageUrl, chrome;
   const record = () => writeFile(path.join(outDir, captureFile), JSON.stringify({ ...extra, commit, page: pageUrl, sourceHashes, capture, consoleErrors }, null, 2));
@@ -50,6 +61,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
 
   async function run() {
     const relayUrl = new URL(relayModule, pageUrl).href;
+    const meterUrl = new URL('rig-meter.js', pageUrl).href;
     const pageFiles = execFileSync('git', ['ls-files', 'docs/*.html', 'docs/*.js', 'docs/relay/*'], { cwd: root }).toString().split('\n').filter((file) => /^docs\/(relay\/)?[^/]+$/.test(file) && !['docs/config.js', 'docs/sw.js'].includes(file));
     for (const file of pageFiles) {
       const response = await fetch(new URL(file.slice(5), pageUrl), { cache: 'no-store' });
@@ -61,14 +73,14 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
     chrome.devtools.listen((m) => {
       if (m.method === 'Fetch.requestPaused') {
         const { requestId, request } = m.params;
-        const relay = request.url === relayUrl;
-        chrome.devtools.call(relay ? 'Fetch.fulfillRequest' : 'Fetch.continueRequest', relay ? { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }], body: relayFixture.toString('base64') } : { requestId }, m.sessionId).catch(() => {});
+        const body = request.url === relayUrl ? relayFixture : request.url === meterUrl ? Buffer.from(METER) : null;
+        chrome.devtools.call(body ? 'Fetch.fulfillRequest' : 'Fetch.continueRequest', body ? { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }], body: body.toString('base64') } : { requestId }, m.sessionId).catch(() => {});
       }
       else if (m.method === 'Runtime.exceptionThrown') consoleErrors.push({ at: now(), text: m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text });
       else if (m.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(m.params.type)) consoleErrors.push({ at: now(), text: m.params.args.map((v) => v.value ?? v.description).join(' ') });
     });
     await call('Page.enable'); await call('Runtime.enable');
-    await call('Fetch.enable', { patterns: [{ urlPattern: `${relayUrl}*` }] });
+    await call('Fetch.enable', { patterns: [{ urlPattern: `${relayUrl}*` }, { urlPattern: meterUrl }] });
     await call('Page.addScriptToEvaluateOnNewDocument', { source: `
   localStorage.setItem('voice.token', ${JSON.stringify(config.token)});
   globalThis.__wakeReplyRelayModule = ${JSON.stringify(`${relayUrl}?relay`)};
@@ -76,22 +88,23 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   globalThis.__frames ??= [];
   globalThis.__heard = [];
   globalThis.__levels = [];
+  globalThis.__said = [];
+  globalThis.__meterUrl = ${JSON.stringify(meterUrl)};
   const srcObject = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
   Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', { ...srcObject, set(stream) {
     srcObject.set.call(this, stream);
     if (this.id !== 'speaker' || !stream) return;
     const context = new AudioContext();
-    const analyser = context.createAnalyser();
-    analyser.fftSize = 2048;
-    context.createMediaStreamSource(stream).connect(analyser);
-    const data = new Float32Array(analyser.fftSize);
-    const timer = setInterval(() => {
-      if (this.srcObject !== stream) { clearInterval(timer); context.close(); return; }
-      analyser.getFloatTimeDomainData(data);
-      let sum = 0;
-      for (const value of data) sum += value * value;
-      __levels.push({ at: Date.now(), rms: Math.sqrt(sum / data.length) });
-    }, 50);
+    context.audioWorklet.addModule(__meterUrl).then(() => {
+      const node = new AudioWorkletNode(context, 'rig-meter', { processorOptions: { ms: ${levelMs} } });
+      // The render clock dates each window, so a busy main thread delays the report but not its time.
+      node.port.onmessage = ({ data }) => {
+        if (this.srcObject !== stream) { node.port.onmessage = null; context.close(); return; }
+        const at = Date.now() - (context.currentTime - data.t) * 1000;
+        __levels.push({ at, rms: data.rms });
+      };
+      context.createMediaStreamSource(stream).connect(node).connect(context.destination);
+    });
   } });
   globalThis.__speech = ${JSON.stringify(Object.fromEntries(Object.entries(speech).map(([k, v]) => [k, v.audio])))};
   const microphone = new AudioContext();
@@ -107,7 +120,9 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
     source.buffer = microphone.createBuffer(1, samples.length, ${RATE});
     source.buffer.copyToChannel(samples, 0);
     source.connect(destination);
-    source.start();
+    const when = microphone.currentTime + 0.05;
+    source.start(when);
+    __said.push({ key, at: Date.now() + (when - microphone.currentTime) * 1000 });
     await new Promise((resolve) => { source.onended = resolve; });
   };
   const SpotterWorker = Worker;
@@ -133,11 +148,12 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
     const state = () => evaluate("JSON.stringify({ pressed: document.querySelector('#puppet')?.getAttribute('aria-pressed'), status: document.querySelector('#status')?.textContent })").then(JSON.parse);
     const until = async (expr, ms, what) => { const dl = Date.now() + ms; while (Date.now() < dl) { try { if (await evaluate(expr)) return true; } catch {} await sleep(100); } throw new Error(`timeout: ${what}`); };
     drain = async () => {
-      const got = JSON.parse(await evaluate('JSON.stringify({ rt: __rt.splice(0), frames: __frames.splice(0), heard: __heard.splice(0), levels: __levels.splice(0) })'));
+      const got = JSON.parse(await evaluate('JSON.stringify({ rt: __rt.splice(0), frames: __frames.splice(0), heard: __heard.splice(0), levels: __levels.splice(0), said: __said.splice(0) })'));
       for (const it of got.rt) { let event; try { event = JSON.parse(it.data); } catch { event = { raw: it.data }; } capture.rt.push({ at: it.at - t0, ch: it.ch, dir: it.dir, event }); }
       capture.frames.push(...got.frames.map((frame) => ({ ...frame, at: frame.at - t0, ...(frame.verb === 'telemetry' ? { batch: telemetryBatch(frame.text, t0) } : {}) })));
       capture.levels.push(...got.levels.map((level) => ({ ...level, at: level.at - t0 })));
       capture.heard.push(...got.heard.map((message) => ({ ...message, at: message.at - t0 })));
+      capture.said.push(...got.said.map((said) => ({ ...said, at: said.at - t0 })));
     };
     const mark = (kind, data = {}) => { const at = now(); capture.marks.push({ at, kind, ...data }); say(kind, JSON.stringify(data).slice(0, 200)); return at; };
     const readyCount = () => capture.heard.filter((m) => m.ready).length;

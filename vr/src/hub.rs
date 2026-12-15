@@ -214,6 +214,44 @@ impl ReplyWatch {
     }
 }
 
+/// A hub follow-up handed to the model, and its speech so far.
+struct FollowUp {
+    id: String,
+    stamp: String,
+    said: String,
+}
+
+impl FollowUp {
+    fn of(reply: &Reply) -> Option<FollowUp> {
+        (!reply.first && !reply.commentary.is_empty()).then(|| FollowUp { id: reply.id.clone(), stamp: reply.stamp.clone(), said: String::new() })
+    }
+
+    /// The page's `heardReceipt`: spoken whole when its turn ended in quiet, otherwise cut after what was said, or dropped when nothing was. Without the page's audio clock, a cut keeps every word the model sent.
+    fn heard(self, reason: Option<&str>) -> Command {
+        let mut said = self.said.trim();
+        if said.len() > 8192 {
+            said = &said[..(0..=8192).rev().find(|&at| said.is_char_boundary(at)).unwrap_or(0)];
+        }
+        let mut receipt = json!({ "id": self.id, "stamp": self.stamp });
+        match reason {
+            _ if said.is_empty() => {
+                receipt["heard"] = "dropped".into();
+                receipt["reason"] = reason.unwrap_or("no speech").into();
+            }
+            Some(reason) => {
+                receipt["heard"] = "cut".into();
+                receipt["said"] = said.into();
+                receipt["reason"] = reason.into();
+            }
+            None => {
+                receipt["heard"] = "spoken".into();
+                receipt["said"] = said.into();
+            }
+        }
+        Command::Frame("hub-heard", receipt)
+    }
+}
+
 /// The page's delegation and hub-reply handling for one session: `delegate`, `hub`, `hub-error` and the order replies and standing instructions reach Live.
 #[derive(Default)]
 pub struct Hub {
@@ -228,6 +266,8 @@ pub struct Hub {
     joined: HashMap<String, String>,
     replies: VecDeque<Reply>,
     turn: Option<Turn>,
+    /// The follow-up `turn` speaks.
+    follow_up: Option<FollowUp>,
     request_end: Option<Instant>,
     pending_standing: Standing,
     standing: Vec<String>,
@@ -462,7 +502,10 @@ impl Hub {
         }
     }
 
-    pub fn spoke(&mut self, now: Instant) {
+    pub fn spoke(&mut self, delta: &str, now: Instant) {
+        if let Some(follow_up) = &mut self.follow_up {
+            follow_up.said.push_str(delta);
+        }
         self.watch.spoke(now, &mut self.log);
         self.show_cued();
         if matches!(self.turn, Some(Turn::Awaiting(_))) {
@@ -487,6 +530,7 @@ impl Hub {
     /// The session is over: words heard since the last delegation go to the hub as one `ended` frame, which no voice answers.
     pub fn ended(&mut self, trace: &Trace, now: Instant) {
         self.watch.missed("session ended", now, &mut self.log);
+        self.interrupt("session ended");
         self.end_call_quiet("session ended");
         let unrelayed = trace.pending(now);
         if has_word(&unrelayed.text) {
@@ -515,6 +559,7 @@ impl Hub {
         if let Some(unspoken) = unspoken {
             ack["unspoken"] = unspoken.into();
         }
+        self.out.push(Command::Frame("hub-ack", ack));
         let instructions = reply.instructions.clone();
         if !self.renewing && reply.first && self.turn.is_some() && instructions.is_empty() && matches!(self.pending_standing, Standing::None) {
             self.present(reply, trace, now);
@@ -525,7 +570,6 @@ impl Hub {
         if !instructions.is_empty() {
             self.stand_by(instructions);
         }
-        self.out.push(Command::Frame("hub-ack", ack));
     }
 
     fn show_cued(&mut self) {
@@ -551,9 +595,13 @@ impl Hub {
         self.release_call_quiet("hub reply");
         trace.hub_replied();
         if !spoken {
+            self.out.extend(FollowUp::of(&reply).map(|follow_up| follow_up.heard(Some("not played"))));
             return false;
         }
         let voice = self.voice(&reply.id).map(str::to_owned);
+        if let Some(follow_up) = FollowUp::of(&reply) {
+            self.follow_up = Some(follow_up);
+        }
         self.reply_unspoken = true;
         self.watch.handed(&reply.id, now, &mut self.log);
         for content in &reply.commentary {
@@ -633,8 +681,12 @@ impl Hub {
     }
 
     fn interrupt(&mut self, reason: &str) {
-        for reply in self.replies.drain(..) {
+        for reply in std::mem::take(&mut self.replies) {
             tracing::warn!("hub reply {} ({}) dropped: {reason}", reply.id, reply.stamp);
+            self.out.extend(FollowUp::of(&reply).map(|follow_up| follow_up.heard(Some(reason))));
+        }
+        if let Some(follow_up) = self.follow_up.take() {
+            self.out.push(follow_up.heard(Some(reason)));
         }
         self.turn = None;
         self.apply_standing();
@@ -657,10 +709,13 @@ impl Hub {
         if let Some(turn) = &self.turn {
             if match turn {
                 Turn::Awaiting(deadline) => now >= *deadline,
-                Turn::Speaking => quiet,
+                Turn::Speaking => quiet && !self.model_turn_open,
             } {
                 self.show_cued();
                 self.turn = None;
+                if let Some(follow_up) = self.follow_up.take() {
+                    self.out.push(follow_up.heard(None));
+                }
             }
         }
         self.play(trace, now);
@@ -720,7 +775,7 @@ mod tests {
                 return self.collect();
             }
             self.trace.spoke(delta);
-            self.hub.spoke(self.now);
+            self.hub.spoke(delta, self.now);
             self.collect();
         }
         /// Live delegates; a fixture that waits lets the quiet that releases a held hand-off pass.
@@ -1008,6 +1063,54 @@ mod tests {
         f.reply(reply("later", "o5", &["Later answer."]));
         assert_eq!(f.told()[4..], [speakable(Value::Null, "Later answer.")]);
         assert_eq!(f.frames("hub-ack").iter().map(|ack| ack["stamp"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), ["o1", "o2", "o3", "o4", "o5"]);
+    }
+
+    #[test]
+    fn each_follow_up_handed_to_the_model_reports_whether_it_was_spoken_whole_cut_after_the_words_sent_or_dropped_unspoken() {
+        let mut f = Fixture::new();
+        f.hear("Check the test beacon.");
+        f.delegate("first");
+        f.reply(json!({ "id": "first", "stamp": "f", "first": true, "commentary": ["Checking."], "instructions": [] }));
+        f.reply(reply("first", "whole", &["The beacon is amber."]));
+        f.reply(reply("first", "cut", &["The beacon was violet until noon, then it turned silver."]));
+        f.reply(reply("first", "dropped", &["It will be gold tomorrow."]));
+        f.speak("Checking.");
+        f.wait(TURN_QUIET, true);
+        f.speak("The beacon is amber.");
+        f.wait(TURN_QUIET, true);
+        f.hub.model_turn(true);
+        f.speak("The beacon was violet");
+        f.speak(" until noon,");
+        f.hear("Wait.");
+        f.hub.model_turn(false);
+        f.reply(reply("first", "silent", &["Nobody says this."]));
+        f.wait(TURN_START, false);
+        f.reply(reply("first", "ending", &["Goodbye."]));
+        f.hub.ended(&f.trace, f.now);
+        f.collect();
+        assert_eq!(f.frames("hub-heard"), [
+            json!({ "id": "first", "stamp": "whole", "heard": "spoken", "said": "The beacon is amber." }),
+            json!({ "id": "first", "stamp": "dropped", "heard": "dropped", "reason": "barge-in" }),
+            json!({ "id": "first", "stamp": "cut", "heard": "cut", "said": "The beacon was violet until noon,", "reason": "barge-in" }),
+            json!({ "id": "first", "stamp": "silent", "heard": "dropped", "reason": "no speech" }),
+            json!({ "id": "first", "stamp": "ending", "heard": "dropped", "reason": "session ended" }),
+        ]);
+    }
+
+    #[test]
+    fn a_follow_up_ends_once_the_models_turn_has_ended_and_playback_is_quiet_not_at_a_pause_inside_that_turn() {
+        let mut f = Fixture::new();
+        f.reply(reply("a", "long", &["Violet at six, silver at seven."]));
+        f.reply(reply("a", "next", &["The battery is at forty percent."]));
+        f.hub.model_turn(true);
+        f.speak("Violet at six,");
+        f.wait(TURN_QUIET, true);
+        assert_eq!(f.told().len(), 1, "a pause inside the model's turn does not hand it the next follow-up");
+        f.speak(" silver at seven.");
+        f.hub.model_turn(false);
+        f.wait(TURN_QUIET, true);
+        assert_eq!(f.told().len(), 2);
+        assert_eq!(f.frames("hub-heard"), [json!({ "id": "a", "stamp": "long", "heard": "spoken", "said": "Violet at six, silver at seven." })]);
     }
 
     #[test]

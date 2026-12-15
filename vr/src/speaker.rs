@@ -1105,25 +1105,31 @@ mod tests {
         spans.iter().filter(|span| located(out, span).is_some()).count() as f64 / spans.len() as f64
     }
 
-    #[test]
-    fn recorded_speech_from_the_enrolled_speaker_passes_and_others_are_filtered_with_voice_id_on_and_off() {
+    /// Learns the enrolled speaker from three recordings, as a person does at the learn control.
+    fn learned(ear: &mut Ear, hearing: &Arc<Mutex<Hearing>>) -> Vec<f32> {
         let capture = crate::audio::RATE as f64;
-        let hearing = Arc::new(Mutex::new(Hearing::default()));
-        let mut ear = Ear::new(hearing.clone(), "test".into());
-
         hearing.lock().unwrap().set(Mode::Learn);
         let mut enrollment = Vec::new();
         for name in ["leijun-sr-1", "leijun-sr-2", "leijun-test-sr-1"] {
             enrollment.extend(recording(name));
             enrollment.extend(silence(0.5, capture));
         }
-        let mut heard = through(&mut ear, &enrollment);
-        heard.extend(through(&mut ear, &silence(0.1, capture)));
+        let mut heard = through(ear, &enrollment);
+        heard.extend(through(ear, &silence(0.1, capture)));
         let learned = hearing.lock().unwrap().reports.iter().find_map(|report| if let Report::Learned(print) = report { Some(print.clone()) } else { None });
         let print = learned.unwrap_or_else(|| panic!("no voiceprint: {:?}", hearing.lock().unwrap().reports));
         assert!(heard.iter().all(|&sample| sample == 0.0), "Live hears nothing while the voice is learned");
         let progress: Vec<f32> = hearing.lock().unwrap().reports.iter().filter_map(|report| if let Report::Progress(progress) = report { Some(*progress) } else { None }).collect();
         assert!(progress.windows(2).all(|pair| pair[0] < pair[1]) && progress.len() == page().windows - 1, "{progress:?}");
+        print
+    }
+
+    #[test]
+    fn recorded_speech_from_the_enrolled_speaker_passes_and_others_are_filtered_with_voice_id_on_and_off() {
+        let capture = crate::audio::RATE as f64;
+        let hearing = Arc::new(Mutex::new(Hearing::default()));
+        let mut ear = Ear::new(hearing.clone(), "test".into());
+        let print = learned(&mut ear, &hearing);
 
         let (enrolled, first, second) = (recording("leijun-test-sr-2"), recording("fangjun-test-sr-1"), recording("speaker2_a_en"));
         let conversation = join(&[silence(1.0, capture), first.clone(), silence(1.5, capture), enrolled.clone(), silence(1.5, capture), second.clone(), silence(3.0, capture)]);
@@ -1138,5 +1144,38 @@ mod tests {
         hearing.lock().unwrap().set(Mode::Open);
         let open = through(&mut ear, &conversation);
         assert_eq!(open, conversation, "voice ID off: Live hears everyone, untouched");
+    }
+
+    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops or over that voice leaking back into the microphone at -20 dB.
+    #[test]
+    fn the_first_words_of_an_interruption_reach_live_with_voice_id_on() {
+        let capture = crate::audio::RATE as f64;
+        let hearing = Arc::new(Mutex::new(Hearing::default()));
+        let mut ear = Ear::new(hearing.clone(), "test".into());
+        let print = learned(&mut ear, &hearing);
+        hearing.lock().unwrap().set(Mode::Filter(print.as_slice().into()));
+
+        let (enrolled, model) = (recording("leijun-test-sr-2"), recording("speaker2_a_en"));
+        let frame = (capture / 50.0) as usize;
+        let onset = enrolled.chunks(frame).position(|chunk| (chunk.iter().map(|&sample| sample * sample).sum::<f32>() / chunk.len() as f32).sqrt() > 0.01).unwrap() * frame;
+        let lead = (1.0 * capture) as usize;
+        for (case, leak) in [("right after the other voice stops", None), ("over the other voice at -20 dB", Some(0.1))] {
+            let mut audio = join(&[silence(1.0, capture), model.clone(), silence(3.0, capture)]);
+            let start = match leak {
+                None => lead + model.len(),
+                Some(leak) => {
+                    audio[lead..][..model.len()].iter_mut().for_each(|sample| *sample *= leak);
+                    lead + (1.5 * capture) as usize
+                }
+            };
+            audio.resize(audio.len().max(start + enrolled.len() + (3.0 * capture) as usize), 0.0);
+            audio[start..][..enrolled.len()].iter_mut().zip(&enrolled).for_each(|(sample, &voice)| *sample += voice);
+            let heard = through(&mut ear, &audio);
+            let words = &audio[start + onset..][..(0.75 * capture) as usize];
+            let spans: Vec<bool> = words.chunks_exact(12000).map(|span| located(&heard, span).is_some()).collect();
+            eprintln!("interruption {case}: first three quarter-seconds forwarded {spans:?}");
+            assert!(spans.iter().all(|&forwarded| forwarded), "{case}: the first words were lost: {spans:?}");
+            through(&mut ear, &silence(3.0, capture));
+        }
     }
 }

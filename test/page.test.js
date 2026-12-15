@@ -86,6 +86,7 @@ export async function send_only(bytes) {
     (globalThis.hubAcks ??= []).push(JSON.parse(frame.slice(8)).stamp);
     (globalThis.hubAckFrames ??= []).push(JSON.parse(frame.slice(8)));
   }
+  if (frame.startsWith('hub-heard\\n')) (globalThis.heardFrames ??= []).push(JSON.parse(frame.slice(10)));
   if (frame.startsWith('spans\\n')) (globalThis.spanBatches ??= []).push(JSON.parse(frame.slice(6)).spans);
   if (frame.startsWith('delegate\\n')) (globalThis.delegateFrames ??= []).push(JSON.parse(frame.slice(9)));
   if (frame.startsWith('ended\\n')) (globalThis.endedFrames ??= []).push(JSON.parse(frame.slice(6)));
@@ -3068,6 +3069,51 @@ test('a first hub reply reaches the model as it arrives, even mid-utterance; eac
     acks: ['ordered_first', 'ordered_second', 'ordered_third', 'ordered_other'],
     log: true,
   });
+});
+
+test('each follow-up the model was handed reports whether it was spoken whole, once its turn ended and playback went quiet, cut after the words whose audio began before a barge-in, or dropped unspoken', async () => {
+  const result = await runWakePage(`
+    const { LivePlayback } = await import('/live-playback.js');
+    const quiet = [];
+    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
+    let audioAt = 0;
+    Object.defineProperty(document.getElementById('speaker'), 'currentTime', { get: () => audioAt / 1000 });
+    const replies = () => told(({ channel }) => channel === 'speakable').length;
+    hear('Check the test beacon.');
+    delegateTurn('first');
+    await until(() => count('delegate'));
+    replyFromHub('first', 'first_stamp', ['Checking.'], 5, { first: true });
+    replyFromHub('first', 'whole', ['The beacon is amber.']);
+    replyFromHub('first', 'cut', ['The beacon was violet until noon, then it turned silver.']);
+    replyFromHub('first', 'dropped', ['It will be gold tomorrow.']);
+    await until(() => globalThis.hubAcks?.includes('dropped'));
+    say('Checking.', 0, 800);
+    quiet.shift()();
+    await until(() => replies() === 2);
+    emitLive({ type: 'turn.created', turn: { id: 'turn_model', role: 'assistant' } });
+    say('The beacon', 1000, 1600);
+    quiet.shift()();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const midTurn = replies();
+    say(' is amber.', 1600, 2500);
+    emitLive({ type: 'turn.done', turn: { id: 'turn_model', role: 'assistant' } });
+    await until(() => quiet.length);
+    quiet.shift()();
+    await until(() => replies() === 3);
+    say('The beacon was violet', 3000, 4200);
+    say(' until noon,', 4200, 5000);
+    say(' then it turned silver.', 5000, 6500);
+    audioAt = 4600;
+    hear('Wait.');
+    await until(() => globalThis.heardFrames?.length === 3);
+    return { midTurn, heard: globalThis.heardFrames };
+  `);
+  assert.equal(result.midTurn, 2, 'a pause inside the model\'s turn does not hand it the next follow-up');
+  assert.deepEqual(result.heard, [
+    { id: 'first', stamp: 'whole', heard: 'spoken', said: 'The beacon is amber.' },
+    { id: 'first', stamp: 'dropped', heard: 'dropped', reason: 'barge-in' },
+    { id: 'first', stamp: 'cut', heard: 'cut', said: 'The beacon was violet until noon,', reason: 'barge-in' },
+  ]);
 });
 
 test('a hub instruction reaches Live as its own silent developer append only after the reply beside it has been spoken, and an instructions-only reply ends the wait silently', async () => {

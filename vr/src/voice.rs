@@ -287,7 +287,7 @@ impl Voice {
                     tracing::info!("spoke {delta:?}");
                     self.actions.spoke(&delta);
                     self.trace.spoke(&delta);
-                    awake.hub.spoke(Instant::now());
+                    awake.hub.spoke(&delta, Instant::now());
                     if signed_off && !awake.hub.sleeping() {
                         tracing::info!("sign-off heard");
                         awake.hub.sleep();

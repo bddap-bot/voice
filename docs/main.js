@@ -1,6 +1,6 @@
 import { Microphone } from './microphone.js';
 import wbgInit, { init as wasmInit, connect, send_only, recv } from './relay/botq_dash_wasm.js';
-import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
+import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
 import { PuppetChannel } from './puppet-client.js';
 import { TranscriptActionDriver, webGpuAdapter } from './puppet-drivers.js';
 import { StageTrace, traceStages } from './stage-trace.js';
@@ -1008,13 +1008,17 @@ function onLiveEvent(message, source) {
   if (event.turn?.role === 'assistant' && ['turn.created', 'turn.done'].includes(event.type)) {
     modelTurnOpen = event.type === 'turn.created';
     if (!modelTurnOpen && callQuiet?.ending) endCallQuiet(callQuiet.ending);
-    if (!modelTurnOpen) nudgeReply();
+    if (!modelTurnOpen) {
+      nudgeReply();
+      hubTurn?.turnDone();
+    }
   }
   if (event.type === 'delegation.created') delegate(event.item?.id, owner);
   else if (event.type === 'input_transcript.added') {
     const delta = event.item?.text ?? '';
+    const cutAt = speakerMs();
     owner?.playback?.interrupt();
-    if (hubTurn?.started) interruptHubReplies('barge-in');
+    if (hubTurn?.started) interruptHubReplies('barge-in', cutAt);
     recordSession('input_utterance', delta);
     stageTrace?.inputTranscript();
     stayAwake();
@@ -1102,9 +1106,9 @@ function presentTranscript(event) {
       return;
     }
     showCuedDisplay();
-    hubTurn?.spoke();
+    hubTurn?.spoke({ text: delta, start_ms: event.start_ms, end_ms: event.end_ms });
     replyWatch.spoke();
-    const audioNow = $('speaker').currentTime * 1000;
+    const audioNow = speakerMs();
     const delay = Math.max(0, (event.start_ms ?? audioNow) - audioNow);
     stageTrace?.outputTranscript(delay);
     const playAt = performance.now() + delay;
@@ -1179,13 +1183,15 @@ async function receiveHub(raw) {
   const result = JSON.parse(dec.decode(raw.slice(start, boundary)));
   const reply = { result, image: boundary < raw.length ? raw.slice(boundary + 1) : null };
   const unspoken = result.commentary.length && (!conversation || conversation.sleeping) ? 'Live is asleep' : undefined;
+  // Acknowledged before it is played, so the broker knows the reply before any report of what was heard of it.
+  const acknowledged = sendFrame(`hub-ack\n${JSON.stringify({ id: result.id, stamp: result.stamp, unspoken })}`);
   if (result.first && hubTurn && !result.instructions.length && !conversation?.pendingStanding) presentHubReply(reply);
   else {
     hubReplies.push(reply);
     playHubReplies().catch(recordPageError);
   }
   if (result.instructions.length) standBy(result.instructions);
-  await sendFrame(`hub-ack\n${JSON.stringify({ id: result.id, stamp: result.stamp, unspoken })}`);
+  await acknowledged;
 }
 function showCuedDisplay() {
   const show = cuedDisplay;
@@ -1221,23 +1227,36 @@ async function playHubReplies() {
   try {
     while (hubReplies.length) {
       let owner;
+      const reply = hubReplies.shift();
+      const said = [];
       const turn = new Promise((resolve) => {
-        const timer = setTimeout(() => { showCuedDisplay(); resolve(); }, HUB_TURN_START_MS);
+        const timer = setTimeout(() => { showCuedDisplay(); resolve({ reason: 'no speech' }); }, HUB_TURN_START_MS);
         hubTurn = {
           started: false,
-          spoke() {
+          spoke(part) {
+            said.push(part);
             if (this.started) return;
             this.started = true;
             clearTimeout(timer);
-            owner.playback.quiet(HUB_TURN_QUIET_MS).then(resolve);
+            this.settle();
           },
-          end() { clearTimeout(timer); resolve(); },
+          // The model can pause longer than the quiet mid-reply, so the reply ends once its turn has too.
+          settle() { owner.playback.quiet(HUB_TURN_QUIET_MS).then(() => { if (modelTurnOpen) this.unsettled = true; else resolve({}); }); },
+          turnDone() {
+            if (!this.unsettled) return;
+            this.unsettled = false;
+            this.settle();
+          },
+          end(ending) { clearTimeout(timer); resolve(ending); },
         };
       });
-      try { owner = presentHubReply(hubReplies.shift()); }
+      try { owner = presentHubReply(reply); }
       catch (error) { recordPageError(error); }
-      if (owner) await turn;
-      else hubTurn.end();
+      if (owner) reportHeard(reply.result, said, await turn);
+      else {
+        hubTurn.end();
+        reportHeard(reply.result, [], { reason: 'not played' });
+      }
     }
   } finally { hubTurn = null; }
   applyStanding();
@@ -1256,10 +1275,18 @@ function applyStanding() {
   current.standing = instructions;
   instructions.forEach((content) => tell(current.audioOwner, 'developer', content));
 }
-function interruptHubReplies(reason) {
-  for (const { result } of hubReplies.splice(0)) recordSession('hub-reply-dropped', JSON.stringify({ id: result.id, stamp: result.stamp, reason }));
-  hubTurn?.end();
+function interruptHubReplies(reason, at_ms = speakerMs()) {
+  for (const { result } of hubReplies.splice(0)) {
+    recordSession('hub-reply-dropped', JSON.stringify({ id: result.id, stamp: result.stamp, reason }));
+    reportHeard(result, [], { reason });
+  }
+  hubTurn?.end({ reason, at_ms, speaking: modelTurnOpen });
 }
+function reportHeard(result, said, ending) {
+  if (result.first || !result.commentary.length) return;
+  sendFrame(`hub-heard\n${JSON.stringify(heardReceipt(result, said, ending))}`).catch(recordPageError);
+}
+const speakerMs = () => $('speaker').currentTime * 1000;
 function paintOff() {
   syncSpotter();
   hubWaiting.clear();

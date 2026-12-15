@@ -589,3 +589,14 @@ export class ReplyWatch {
     this.record(name, { id: pending.id, after_ms: this.now() - pending.at, ...detail });
   }
 }
+
+// What the listener heard of a hub follow-up handed to the model: `said` is its spoken transcript as { text, start_ms, end_ms }, and an `ending` without a reason is the quiet after it was spoken. A cut at a known audio time keeps only the words whose audio began before it.
+export function heardReceipt({ id, stamp }, said, { reason, at_ms: at = null, speaking = false } = {}) {
+  const text = (parts) => boundedValue(parts.map((part) => part.text).join('').trim(), 8192);
+  if (!said.length) return { id, stamp, heard: 'dropped', reason: reason ?? 'no speech' };
+  if (!reason) return { id, stamp, heard: 'spoken', said: text(said) };
+  const known = (ms) => Number.isFinite(ms) && Number.isFinite(at);
+  if (!speaking && said.every(({ end_ms }) => !known(end_ms) || end_ms <= at)) return { id, stamp, heard: 'spoken', said: text(said) };
+  const before = text(said.filter(({ start_ms }) => !known(start_ms) || start_ms < at));
+  return before ? { id, stamp, heard: 'cut', said: before, reason } : { id, stamp, heard: 'dropped', reason };
+}

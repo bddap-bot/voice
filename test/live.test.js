@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AckUploader, AudioChunker, ConversationTrace, beforeNameCall, EventBatcher, ReplyWatch, TranscriptBatcher, audioFrame, checkedClientEvent, contextEvent, errorEvent, closes, forHub, formatElapsed, formatStartError, includesPhrase, isOfferFor, usageLimit, withoutTrailingPhrase, shareFrame } from '../docs/live.js';
+import { AckUploader, AudioChunker, ConversationTrace, beforeNameCall, EventBatcher, ReplyWatch, TranscriptBatcher, heardReceipt, audioFrame, checkedClientEvent, contextEvent, errorEvent, closes, forHub, formatElapsed, formatStartError, includesPhrase, isOfferFor, usageLimit, withoutTrailingPhrase, shareFrame } from '../docs/live.js';
 import { HAND_OFF_PHRASE, SIGN_OFF } from '../docs/identity.js';
 
 test('start errors include their name and first stack frame', () => {
@@ -588,4 +588,15 @@ test('the newest turn is the latest the user said since the last delegation, so 
   assert.equal(trace.pending().sent, 'Okay.\nRight.');
   trace.delegated('item_1');
   assert.equal(trace.newestTurn(), '');
+});
+
+test('a follow-up receipt is spoken after the quiet, cut to the words whose audio began before the cut, or dropped when none was heard', () => {
+  const reply = { id: 'item', stamp: 's' };
+  const said = [{ text: 'The beacon', start_ms: 0, end_ms: 600 }, { text: ' is violet,', start_ms: 600, end_ms: 1400 }, { text: ' then silver.', start_ms: 1400, end_ms: 2400 }];
+  assert.deepEqual(heardReceipt(reply, said, {}), { id: 'item', stamp: 's', heard: 'spoken', said: 'The beacon is violet, then silver.' });
+  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 1000 }), { id: 'item', stamp: 's', heard: 'cut', said: 'The beacon is violet,', reason: 'barge-in' });
+  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 2500 }), { id: 'item', stamp: 's', heard: 'spoken', said: 'The beacon is violet, then silver.' }, 'its audio had ended before the user spoke');
+  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 2500, speaking: true }).heard, 'cut', 'the model was still speaking it');
+  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 0 }), { id: 'item', stamp: 's', heard: 'dropped', reason: 'barge-in' });
+  assert.deepEqual(heardReceipt(reply, [], { reason: 'no speech' }), { id: 'item', stamp: 's', heard: 'dropped', reason: 'no speech' });
 });

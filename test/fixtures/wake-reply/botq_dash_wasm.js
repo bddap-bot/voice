@@ -18,7 +18,7 @@ let pumping = false;
 export async function recv() {
   if (!pumping) {
     pumping = true;
-    (async () => { for (;;) { const value = await mod.recv(); globalThis.__relayAt = Date.now(); if (value instanceof Uint8Array) keep('in', value, ['answer', 'offer-error', 'hub', 'hub-error', 'error'], 16384); deliver(value); } })();
+    (async () => { for (;;) { const value = await mod.recv(); globalThis.__relayAt = Date.now(); if (value instanceof Uint8Array) keep('in', value, ['answer', 'offer-error', 'hub', 'hub-end', 'hub-error', 'error'], 16384); deliver(value); } })();
   }
   return queue.length ? queue.shift() : new Promise((resolve) => { waiting = resolve; });
 }
@@ -30,6 +30,10 @@ globalThis.__deliverHubReply = (reply, stamp, instructions = []) => {
 };
 export async function send_only(bytes) {
   const outgoing = dec.decode(bytes);
+  if (globalThis.__realHub) {
+    keep('out', bytes, ['offer', 'renew', 'delegate', 'ended', 'cancel', 'bye', 'hub-ack', 'hub-heard'], 65536);
+    return mod.send_only(bytes);
+  }
   if (outgoing.startsWith('delegate\n')) {
     keep('out', bytes, ['delegate'], 65536);
     const request = JSON.parse(outgoing.slice(outgoing.indexOf('\n') + 1));

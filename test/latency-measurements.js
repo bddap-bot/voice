@@ -117,7 +117,7 @@ export function table(totals) {
     `| speech end → hand-off to the hub | ${spread(totals.handOff, 'never handed off')} |`,
     `| hand-offs missing a word Live heard of their turn | ${totals.leftOut} of ${totals.handOff.n} |`,
     `| barge-in onset → speaker silent | ${spread(totals.bargeInStop, 'with the speaker already quiet at the onset')} |`,
-    `| speaker stopped with no one speaking | ${count} in ${seconds(exposureMs)} s of speech heard with no one speaking |`,
+    `| speaker stopped with no one speaking | ${count} in ${seconds(exposureMs)} s of speech played with no one speaking |`,
     `| WER, recorded read speech (LibriSpeech test-clean) | ${rate(totals.werRecorded)} |`,
     `| WER, synthesized scripted lines | ${rate(totals.werSynthesized)} |`,
   ].join('\n');

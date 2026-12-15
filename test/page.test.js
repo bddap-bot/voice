@@ -89,6 +89,7 @@ export async function send_only(bytes) {
   if (frame.startsWith('hub-heard\\n')) (globalThis.heardFrames ??= []).push(JSON.parse(frame.slice(10)));
   if (frame.startsWith('spans\\n')) (globalThis.spanBatches ??= []).push(JSON.parse(frame.slice(6)).spans);
   if (frame.startsWith('delegate\\n')) (globalThis.delegateFrames ??= []).push(JSON.parse(frame.slice(9)));
+  if (frame.startsWith('draft\\n')) (globalThis.draftFrames ??= []).push(JSON.parse(frame.slice(6)).text);
   if (frame.startsWith('ended\\n')) (globalThis.endedFrames ??= []).push(JSON.parse(frame.slice(6)));
   if (frame.startsWith('usage-limit\\n')) (globalThis.usageLimitFrames ??= []).push(JSON.parse(frame.slice(12)));
   if (frame.startsWith('telemetry\\n')) {
@@ -3007,6 +3008,19 @@ window.addEventListener('test-ready', () => {
   assert.deepEqual(records['live-config-session-started'], { session: { model: 'live-model', delegation: { type: 'client' } } });
   assert.deepEqual(records['live-config-delegation-created'], {});
   assert.doesNotMatch(JSON.stringify(events), /private instructions|private state/);
+});
+
+test('the words of a request go out as drafts while spoken, and the hand-off still delegates them whole', async () => {
+  const result = await runWakePage(`
+    hear('Where did');
+    hear(' job five end up?');
+    hear(' ');
+    await until(() => globalThis.draftFrames?.length >= 2);
+    delegateTurn('asked');
+    await until(() => count('delegate') > 0);
+    return { drafts: draftFrames, sent: delegateFrames.at(-1).text };
+  `);
+  assert.deepEqual(result, { drafts: ['Where did', 'Where did job five end up?'], sent: 'Where did job five end up?' });
 });
 
 test('a woken session receives only the fresh hub reply', async () => {

@@ -97,6 +97,7 @@ const actionDriver = new TranscriptActionDriver(applyTranscriptAction);
 const hubWaiting = new Set();
 const joined = new Map();
 let lastHandOff;
+let lastDraft;
 const hubReplies = [];
 let cuedDisplay = null;
 let hubTurn = null;
@@ -1027,6 +1028,7 @@ function onLiveEvent(message, source) {
     // A request already held goes at once; otherwise the model has three seconds to delegate it under its own id.
     if (trace.endsRequest() && !conversation?.sleeping) requestEnd = setTimeout(() => handOff(hold.take() ?? `turn_${crypto.randomUUID()}`), hold.held ? 0 : UNANSWERED_MS);
     conversation?.transcript?.add('user', delta);
+    if (!conversation?.sleeping) sendDraft();
     if (/[\p{L}\p{N}]/u.test(delta)) {
       replyWatch.missed('user spoke');
       nudgeOwner = null;
@@ -1131,6 +1133,13 @@ function nudgeReply() {
 function tell(owner, channel, content, delegationItemId = null) {
   if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content, delegationItemId)));
 }
+// Only the hand-off makes the words a request; a draft lets the server start the reads it will need.
+function sendDraft() {
+  const text = trace.pending().sent;
+  if (!text || text === lastDraft) return;
+  lastDraft = text;
+  sendFrame(`draft\n${JSON.stringify({ text })}`).catch(recordPageError);
+}
 function delegate(id, owner) {
   if (!owner || typeof id !== 'string') return;
   owner.delegations.add(id);
@@ -1140,6 +1149,7 @@ function delegate(id, owner) {
 }
 function handOff(id) {
   hold.clear();
+  lastDraft = undefined;
   clearTimeout(requestEnd);
   if (!trace.pending().sent && hubWaiting.has(lastHandOff)) {
     joined.set(lastHandOff, id);

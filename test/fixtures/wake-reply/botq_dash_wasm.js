@@ -31,7 +31,7 @@ globalThis.__deliverHubReply = (reply, stamp, instructions = []) => {
 export async function send_only(bytes) {
   const outgoing = dec.decode(bytes);
   if (globalThis.__realHub) {
-    keep('out', bytes, ['offer', 'renew', 'delegate', 'ended', 'cancel', 'bye', 'hub-ack', 'hub-heard'], 65536);
+    keep('out', bytes, ['offer', 'renew', 'draft', 'delegate', 'ended', 'cancel', 'bye', 'hub-ack', 'hub-heard'], 65536);
     return mod.send_only(bytes);
   }
   if (outgoing.startsWith('delegate\n')) {

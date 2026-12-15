@@ -286,6 +286,7 @@ pub struct Hub {
     model_turn_open: bool,
     /// A reply to a request the model never delegated awaits the end of the model's turn to be nudged out: the page's `nudgeOwner`.
     nudge: bool,
+    draft: String,
     log: Log,
 }
 
@@ -377,6 +378,7 @@ impl Hub {
 
     fn hand_off(&mut self, id: &str, trace: &mut Trace, now: Instant) {
         self.held = None;
+        self.draft.clear();
         self.request_end = None;
         let delegation = trace.delegated(now);
         if let Some(sent) = self.sent.clone().filter(|sent| delegation.text.is_empty() && self.waiting.contains(sent)) {
@@ -423,6 +425,9 @@ impl Hub {
             self.heard_at = Some(now);
         }
         self.request_end = (trace.ends_request() && !self.sleeping).then_some(if self.held.is_some() { now } else { now + UNANSWERED });
+        if !self.sleeping {
+            self.draft(trace, now);
+        }
         if !has_word(delta) {
             return;
         }
@@ -430,6 +435,16 @@ impl Hub {
             return self.end_call_quiet("user spoke");
         }
         self.relay_turn(trace, now);
+    }
+
+    /// The page's `sendDraft`.
+    fn draft(&mut self, trace: &Trace, now: Instant) {
+        let text = trace.pending(now).text;
+        if text.is_empty() || text == self.draft {
+            return;
+        }
+        self.draft.clone_from(&text);
+        self.out.push(Command::Frame("draft", json!({ "text": text })));
     }
 
     /// The page's `relayTurn`: every user turn but a pleasantry, a closing or a stray sound goes to the hub, held until the speech finishes its thought, since this model answers a turn meant for the hub with a question or advice of its own whatever it is told. Unless the hub owes a reply, which the model fills the wait for or speaks, none of the model's speech is played meanwhile, until the model delegates the turn itself, or, after a request closed with the hand-off phrase or a near sound of it (which this model hears as an order to go quiet), until the hub's reply reaches it and the model's turn then in progress ends.
@@ -832,6 +847,19 @@ mod tests {
         assert!(!f.hub.silenced(), "the rest of a closing after the model began its sign-off");
         f.wait(quiet(), false);
         assert!(f.frames("delegate").is_empty(), "the page's own hand-off of a closing is dropped");
+    }
+
+    #[test]
+    fn the_words_of_a_request_go_out_as_drafts_while_spoken_and_the_hand_off_still_makes_the_request() {
+        let mut f = Fixture::new();
+        f.hear("Where did");
+        f.hear(" job five end up?");
+        f.hear(" ");
+        let drafts: Vec<Value> = f.frames("draft").into_iter().map(|draft| draft["text"].clone()).collect();
+        assert_eq!(drafts, [json!("Where did"), json!("Where did job five end up?")], "one draft per change of the words");
+        assert!(f.frames("delegate").is_empty(), "a draft is no request");
+        f.wait(quiet(), false);
+        assert_eq!(f.frames("delegate")[0]["text"], "Where did job five end up?");
     }
 
     fn nudge() -> (String, Value, String) {

@@ -54,9 +54,12 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(2));
         };
         let dressing = Instant::now();
-        let shown = arrived.and_then(|fetched| dressed(fetched, &avatar.id, &mut renderer, &Default::default()));
+        let shown = arrived.and_then(|fetched| {
+            let worn = fetched.exporter;
+            dressed(fetched, &avatar.id, &mut renderer, &Default::default()).map(|_| worn)
+        });
         let blocked = dressing.elapsed() + waiting;
-        let exporter = serde_json::json!({"served": avatar.exporter.is_some(), "worn": shown.as_ref().ok().map(|puppet| puppet.core.is_some())});
+        let exporter = serde_json::json!({"served": avatar.exporter.is_some(), "worn": shown.as_ref().ok()});
         println!("{}", serde_json::json!({"id": avatar.id, "shown": shown.is_ok(), "exporter": exporter, "seconds": started.elapsed().as_secs_f64(), "blocked": blocked.as_secs_f64(), "error": shown.err()}));
     }
     Ok(())

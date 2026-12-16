@@ -6,7 +6,6 @@ mod board;
 mod calls;
 mod chosen;
 mod clearance;
-mod playback;
 mod conversation;
 mod device;
 mod dress;
@@ -54,8 +53,8 @@ use relay::{Relay, Token};
 use reveal::Reveal;
 use voice::Voice;
 use render::{eye_projection, Appearance, Renderer};
-use vrm::expressions::{Controller, Kind};
-use vrm::spring::{self, Springs};
+use vrm::expressions::Kind;
+use vrm::hands;
 use vrm::{Fit, Humanoid, Model, Skinned};
 
 const QUAD: f32 = 0.4;
@@ -155,22 +154,14 @@ struct Puppet {
     standing: Humanoid,
     animator: Animator,
     gaze: Gaze,
-    springs: Springs,
     /// What each hand reached at the last step, and its touches and near passes so far.
-    reach: Vec<spring::Reach>,
-    contacts: spring::Contacts,
-    constraints: vrm::constraint::Constraints,
+    reach: Vec<hands::Reach>,
+    contacts: hands::Contacts,
     particles: vrm::particles::Particles,
     drawn: Appearance,
     /// The vertices the last step's morph moved.
     changed: Vec<u32>,
-    controller: Option<Controller>,
-    /// What the menu's contact receivers touched, the targets' values and each node's place in the room at the last step,
-    /// from which the next senses.
-    touch: vrm::contact::Touch,
-    values: Vec<f32>,
-    felt: Vec<glam::Mat4>,
-    core: Option<evaluated::Evaluated>,
+    core: evaluated::Evaluated,
 }
 
 /// Colours across a radial's bar, enough that each authored step of a stepped one shows.
@@ -180,29 +171,45 @@ pub const SWATCHES: usize = 48;
 struct Fetched {
     model: Model,
     clips: HashMap<String, Clip>,
-    core: Option<evaluated::Unbuilt>,
+    core: evaluated::Unbuilt,
+    /// Whether it was read from the exporter file the catalog serves for it, rather than its `.vrm`.
+    exporter: bool,
 }
 
 /// Fetches appearance `id` from the catalog the server serves now: one read when the host started names the files of that moment, so a republish since would be refused or worn stale.
-/// An appearance the catalog serves an exporter file for is worn from it, moved by the core's evaluator; any other from its `.vrm`.
+/// An appearance the catalog serves an exporter file for is worn from it; any other from its `.vrm`, through the core's VRM importer. Either
+/// is moved by the core's evaluator.
 /// Refuses a figure whose arm spread is missing, or was measured on another body or against other clips than the server plays now.
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
-    let (model, core, label) = match avatar.exporter {
-        Some(_) => {
-            let label = format!("{id} exporter file");
-            let (model, core) = Model::worn(&relay.exporter(&avatar)?).map_err(|error| format!("{label}: {error}"))?;
-            let core = core.ok_or_else(|| format!("{label}: no {}", vrm::EXPORTER))?;
-            (model, Some(core), label)
-        }
-        None => (Model::parse(&relay.puppet(&avatar)?).map_err(|error| format!("{id}: {error}"))?, None, id.to_owned()),
-    };
+    let (bytes, label) = figure(relay, &avatar)?;
+    let (model, core) = Model::worn(&bytes).map_err(|error| format!("{label}: {error}"))?;
+    drop(bytes);
+    if avatar.exporter.is_some() && model.imported {
+        return Err(format!("{label}: a VRM file, not an {} exporter file", vrm::EXPORTER));
+    }
+    let core = core.ok_or_else(|| format!("{label}: no figure the core's evaluator moves"))?;
     let (clips, measured, _) = served(relay, &model)?;
     let spread = model.arms.as_ref().map_err(|why| format!("{label}: {why}"))?;
     if spread.clips != measured {
         return Err(format!("{label}: its {} was measured against other clips than the server plays now: republish it", vrm::arms::EXTENSION));
     }
-    Ok(Fetched { model, clips, core })
+    Ok(Fetched { model, clips, core, exporter: avatar.exporter.is_some() })
+}
+
+/// A figure in a file of its own, as the overlay wears it, without the catalog's clips: `label` names it in errors.
+fn worn(bytes: &[u8], label: &str, renderer: &mut Renderer) -> Result<Puppet, String> {
+    let (model, core) = Model::worn(bytes).map_err(|error| format!("{label}: {error}"))?;
+    let core = core.ok_or_else(|| format!("{label}: no figure the core's evaluator moves"))?;
+    dressed(Fetched { model, clips: Default::default(), core, exporter: false }, label, renderer, &Default::default())
+}
+
+/// The file appearance `avatar` is worn from: its exporter file where the catalog serves one, else its `.vrm`; with how errors name it.
+fn figure(relay: &mut Relay, avatar: &relay::Avatar) -> Result<(Vec<u8>, String), String> {
+    match avatar.exporter {
+        Some(_) => Ok((relay.exporter(avatar)?, format!("{} exporter file", avatar.id))),
+        None => Ok((relay.puppet(avatar)?, avatar.id.clone())),
+    }
 }
 
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
@@ -225,7 +232,7 @@ fn played_clips(entries: &[relay::ClipEntry], mut read: impl FnMut(&relay::ClipE
         if reference {
             sources.push((entry.action.clone(), entry.content_hash.clone()));
         }
-        match read(entry).and_then(|bytes| Clip::parse(&bytes, model.version, model.rest_hips())) {
+        match read(entry).and_then(|bytes| Clip::parse(&bytes, model.rest_hips())) {
             Ok(clip) => {
                 clips.insert(entry.action.clone(), clip);
             }
@@ -249,7 +256,7 @@ struct Picking {
 
 /// AudioLink's analysis of what the voice plays, while `model` draws a material that reads it.
 fn listen(model: &Model, voice: &Voice) -> Option<audio_link::Listener> {
-    model.looks().is_some_and(|looks| looks.hears()).then(|| audio_link::Listener::start(voice.ring()))
+    model.looks.as_ref().is_some_and(|looks| looks.hears()).then(|| audio_link::Listener::start(voice.ring()))
 }
 
 /// Fetches appearance `id` on a thread of its own, so the frame loop keeps drawing while it arrives.
@@ -267,39 +274,32 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
 }
 
 /// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
-fn dressed(Fetched { mut model, mut clips, core }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+fn dressed(Fetched { mut model, mut clips, core, .. }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
     // Built before the upload: the file it is built from is let go before the figure's textures are copied to the GPU.
-    let mut core = core.map(evaluated::Unbuilt::build).transpose()?;
+    let mut core = core.build()?;
     let standing = model.standing();
-    clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, model.version, model.rest_hips())?);
+    clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, model.rest_hips())?);
     let idles = clips.keys().filter(|name| motion::family(name) == IDLE).count();
     let own = model.own_expressions();
-    tracing::info!("appearance {} with {idles} standing idle clips, other clips {:?}, own expressions {own:?}, {} spring joints", id, clips.keys().filter(|name| motion::family(name) != IDLE).collect::<Vec<_>>(), model.spring_joints());
+    tracing::info!("appearance {} with {idles} standing idle clips, other clips {:?}, own expressions {own:?}, {} PhysBone tips", id, clips.keys().filter(|name| motion::family(name) != IDLE).collect::<Vec<_>>(), core.tips.len());
     let skinned = model.skinned()?;
     let fit = Fit::new(&model, &skinned, HEIGHT);
     let height = (HEIGHT / fit.scale).clamp(FULL_HEIGHT[0], FULL_HEIGHT[1]);
     tracing::info!("appearance {} stands {height:.2} m full size", id);
     let drawn = renderer.appearance(&model, &skinned)?;
-    // Past the upload only a menu's swatches read a material image's pixels, which a large figure would otherwise hold beside its textures.
-    if model.menu.is_none() {
-        model.images = Vec::new();
-    }
-    let controller = model.menu.as_ref().filter(|_| core.is_none()).map(|menu| Controller::new(menu, remembered));
-    if let Some(core) = &mut core {
-        core.restore(remembered);
-    }
-    let particles = vrm::particles::Particles::new(&model.particles, model.menu.as_ref());
-    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), springs: Springs::default(), reach: Vec::new(), contacts: spring::Contacts::default(), constraints: vrm::constraint::Constraints::default(), particles, drawn, changed: Vec::new(), controller, touch: Default::default(), values: Vec::new(), felt: Vec::new(), core })
+    // Nothing past the upload reads a material image's pixels, which a large figure would otherwise hold beside its textures.
+    model.images = Vec::new();
+    core.restore(remembered);
+    let particles = vrm::particles::Particles::new(&model.particles);
+    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), reach: Vec::new(), contacts: hands::Contacts::default(), particles, drawn, changed: Vec::new(), core })
 }
 
 impl Puppet {
-    fn step(&mut self, delta: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[spring::Hand], mouth: f32, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
+    fn step(&mut self, delta: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
         }
         let mut pose = self.model.pose(&self.animator.humanoid(&self.standing, self.model.rest_hips()));
-        self.sense(hands, delta);
-        let idle = self.express(&mut pose, 1, delta);
         let mut worlds = self.model.worlds(&pose);
         let fitted = self.fit.placement(&self.model, &worlds, 0.0);
         let feet = self.model.feet(&worlds).map(|feet| feet.map(|foot| fitted.transform_point3(foot).to_array()));
@@ -313,95 +313,39 @@ impl Puppet {
             worlds = self.model.worlds(&pose);
         }
         self.gaze.look(&self.model, &mut pose, &worlds, to_model.transform_point3(head.into()), delta);
-        match self.core.as_mut() {
-            Some(core) => {
-                let (reach, moved) = core.step(&self.model, &mut pose, body, hands, mouth, self.animator.blink(), delta, &mut self.drawn.hidden);
-                self.reach = reach;
-                self.drawn.rematerial(&moved);
-                if !self.particles.is_empty() {
-                    core.drive_particles(&mut self.particles);
-                    self.particles.step(&self.model.worlds(&pose), body, delta);
-                }
+        // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and `aa` viseme.
+        let faces = self.model.has_faces();
+        let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
+        let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, core_mouth, core_blink, delta, &mut self.drawn.hidden);
+        self.reach = reach;
+        self.drawn.rematerial(&moved);
+        if faces {
+            for (name, weight) in self.animator.faces() {
+                self.model.express(&mut pose, name, weight);
             }
-            None => {
-                for (name, weight) in self.animator.faces() {
-                    self.model.express(&mut pose, name, weight);
-                }
-                self.model.express(&mut pose, "blink", self.animator.blink());
-                self.model.express(&mut pose, "aa", mouth);
-                self.settle(&mut pose, body, hands, delta, &idle);
-            }
+            self.model.express(&mut pose, "blink", self.animator.blink());
+            self.model.express(&mut pose, "aa", mouth);
+        }
+        if !self.particles.is_empty() {
+            self.core.drive_particles(&mut self.particles);
+            self.particles.step(&self.model.worlds(&pose), body, delta);
         }
         for contact in self.contacts.observe(&self.reach) {
             let bone = |node: Option<usize>| node.and_then(|node| self.model.name(node)).unwrap_or_default();
             match contact {
-                spring::Contact::Touched { hand, gap, node } => tracing::info!("contact: {hand} touched {} {:.1} mm deep", bone(node), -gap * 1e3),
-                spring::Contact::Released { hand } => tracing::info!("contact: {hand} let go"),
-                spring::Contact::Passed { hand, closest, node } => tracing::info!("contact: {hand} passed {} {:.1} mm away without touching", bone(node), closest * 1e3),
+                hands::Contact::Touched { hand, gap, node } => tracing::info!("contact: {hand} touched {} {:.1} mm deep", bone(node), -gap * 1e3),
+                hands::Contact::Released { hand } => tracing::info!("contact: {hand} let go"),
+                hands::Contact::Passed { hand, closest, node } => tracing::info!("contact: {hand} passed {} {:.1} mm away without touching", bone(node), closest * 1e3),
             }
         }
         self.changed = self.skinned.morph(&pose.weights);
         let worlds = self.model.worlds(&pose);
-        self.felt = worlds.iter().map(|world| body * *world).collect();
         (worlds, body, stand)
     }
 
-    /// Sets the menu's contact receivers from the wearer's `hands` and the figure's own senders, where it stood at the last step.
-    fn sense(&mut self, hands: &[spring::Hand], delta: f32) {
-        let (Some(menu), Some(controller)) = (&self.model.menu, &mut self.controller) else { return };
-        if menu.contacts.is_empty() || self.felt.is_empty() || self.values.len() != menu.targets.len() {
-            return;
-        }
-        let mut senders = vrm::contact::Touch::own(menu, &self.values, &self.felt);
-        senders.extend(hands.iter().filter_map(|hand| {
-            let (key, tags) = match hand.name {
-                "left controller" => (0, vrm::contact::HAND[0]),
-                "right controller" => (1, vrm::contact::HAND[1]),
-                FINGERTIP => (2, vrm::contact::FINGER),
-                _ => return None,
-            };
-            Some(vrm::contact::worn(menu.contacts.len() + key, hand.from, hand.to, hand.radius, tags))
-        }));
-        self.touch.sense(menu, &self.values, &self.felt, &senders, controller, delta);
-    }
-
-    /// Runs the menu's controller `steps` times and applies its last values to `pose`.
-    fn express(&mut self, pose: &mut vrm::Pose, steps: usize, delta: f32) -> spring::Idle {
-        let (Some(menu), Some(controller)) = (&self.model.menu, &mut self.controller) else { return spring::Idle::default() };
-        let mut values = Vec::new();
-        for _ in 0..steps {
-            values = controller.step(menu, delta);
-        }
-        self.values.clone_from(&values);
-        self.drawn.hidden = menu.apply(&values, pose);
-        self.drawn.hidden.extend(self.model.hidden_at_rest());
-        self.drawn.seconds += steps as f64 * delta as f64;
-        self.particles.apply(&values);
-        self.skinned.surface_values(menu, &values);
-        for (node, moved) in menu.materials(&values) {
-            self.skinned.retexture(node, moved);
-        }
-        menu.idle(&values)
-    }
-
-    /// Moves the constrained and spring-driven nodes of `pose` for the figure placed by `body`, then runs its particles
-    /// from the settled pose.
-    fn settle(&mut self, pose: &mut vrm::Pose, body: glam::Mat4, hands: &[spring::Hand], delta: f32, idle: &spring::Idle) {
-        let constraints = &mut self.constraints;
-        self.springs.constrained(&self.model, pose, idle, |pose| constraints.step(&self.model, pose, body));
-        self.reach = self.springs.step(&self.model, pose, body, hands, delta, idle);
-        if !self.particles.is_empty() {
-            self.particles.step(&self.model.worlds(pose), body, delta);
-        }
-    }
-
-    /// Each simulated joint's node, name, rotation and place in model space at `posed`: an exporter file's PhysBone tips,
-    /// a VRM's spring joints.
+    /// Each PhysBone tip's node, name, rotation and place in model space at `posed`.
     fn spring_motion(&self, posed: &[glam::Mat4]) -> Vec<(usize, String, glam::Quat, glam::Vec3)> {
-        match &self.core {
-            Some(core) => core.tips.iter().map(|tip| (tip.node, self.model.name(tip.node).unwrap_or_default().to_owned(), posed[tip.node].to_scale_rotation_translation().1, posed[tip.node].transform_point3(tip.at))).collect(),
-            None => self.model.spring_motion(posed),
-        }
+        self.core.tips.iter().map(|tip| (tip.node, self.model.name(tip.node).unwrap_or_default().to_owned(), posed[tip.node].to_scale_rotation_translation().1, posed[tip.node].transform_point3(tip.at))).collect()
     }
 
     fn draw(&mut self, posed: &[glam::Mat4], to_window: glam::Mat4) {
@@ -420,58 +364,40 @@ impl Puppet {
 
     /// Sets the menu as `remembered` left it, the rest at the file's values.
     fn restore(&mut self, remembered: &vrm::expressions::Configuration) {
-        match &mut self.core {
-            Some(core) => core.restore(remembered),
-            None => self.controller = self.model.menu.as_ref().map(|menu| Controller::new(menu, remembered)),
-        }
+        self.core.restore(remembered);
     }
 
-    /// The menu's controls, and what they read and set: the core's evaluator for an exporter file, else the `.vrm`'s controller.
+    /// The menu's controls, and the core's evaluator, whose parameters they read and set.
     fn parameters(&mut self) -> Option<(&[vrm::expressions::Control], &mut dyn vrm::expressions::Parameters)> {
-        match (&mut self.core, &self.model.controls, &self.model.menu, &mut self.controller) {
-            (Some(core), Some(controls), _, _) => Some((&controls.menu, core)),
-            (None, _, Some(menu), Some(controller)) => Some((&menu.menu, controller)),
-            _ => None,
-        }
+        let controls = self.model.controls.as_ref()?;
+        Some((&controls.menu, &mut self.core))
     }
 
     fn menu(&self) -> Option<board::Worn> {
-        if let (Some(core), Some(controls)) = (&self.core, &self.model.controls) {
-            return Some((controls.menu.clone(), controls.icons.clone(), core.strips.clone()));
-        }
-        let menu = self.model.menu.as_ref()?;
-        let strips = self.controller.as_ref().map(|controller| self.skinned.swatches(&self.model, menu, controller, SWATCHES)).unwrap_or_default();
-        Some((menu.menu.clone(), menu.icons.clone(), strips))
+        let controls = self.model.controls.as_ref()?;
+        Some((controls.menu.clone(), controls.icons.clone(), self.core.strips.clone()))
     }
 
     fn settings(&self) -> HashMap<String, f32> {
-        match (&self.core, &self.model.controls, &self.model.menu, &self.controller) {
-            (Some(core), Some(controls), _, _) => settings::shown(&controls.menu, core),
-            (None, _, Some(menu), Some(controller)) => settings::shown(&menu.menu, controller),
-            _ => HashMap::new(),
-        }
+        self.model.controls.as_ref().map_or_else(HashMap::new, |controls| settings::shown(&controls.menu, &self.core))
     }
 
     /// What the saved settings keep of the menu as it stands.
     fn configuration(&self) -> Option<vrm::expressions::Configuration> {
-        match (&self.controller, &self.core) {
-            (Some(controller), None) => Some(controller.configuration(self.settings())),
-            (None, Some(_)) => Some(vrm::expressions::Configuration::of(self.settings())),
-            _ => None,
-        }
+        Some(vrm::expressions::Configuration { parameters: self.settings() })
     }
 }
 
 /// Each tracked controller as what touches the puppet's springs: its drawn shape, once known, as the capsule it fills, and the right one's fingertip at its calibrated `tip`.
-fn touching(hands: &[HandPose], tip: Vec3, outlines: &HashMap<Hand, (glam::Vec3, glam::Vec3, f32)>) -> Vec<spring::Hand> {
+fn touching(hands: &[HandPose], tip: Vec3, outlines: &HashMap<Hand, (glam::Vec3, glam::Vec3, f32)>) -> Vec<hands::Hand> {
     let mut touching = Vec::new();
     for hand in hands {
         let place = |at: glam::Vec3| glam::Vec3::from(hand.pose.apply(at.into()));
         if let Some(&(from, to, radius)) = outlines.get(&hand.hand) {
-            touching.push(spring::Hand { name: if hand.hand == Hand::Right { "right controller" } else { "left controller" }, from: place(from), to: place(to), radius, grips: true });
+            touching.push(hands::Hand { name: if hand.hand == Hand::Right { "right controller" } else { "left controller" }, from: place(from), to: place(to), radius });
         }
         if hand.hand == Hand::Right {
-            touching.push(spring::Hand::sphere(FINGERTIP, hand.pose.apply(tip).into(), FINGER_RADIUS));
+            touching.push(hands::Hand::sphere(FINGERTIP, hand.pose.apply(tip).into(), FINGER_RADIUS));
         }
     }
     touching
@@ -723,8 +649,6 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             }
             board.reset();
             reveal.reset();
-            puppet.springs.reset();
-            puppet.constraints.reset();
             puppet.particles.reset();
             std::thread::sleep(DORMANT_POLL);
             continue;
@@ -752,7 +676,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 continue;
             }
             tried.0 = started + OUTLINE_RETRY;
-            let shaped = runtime.outline(device).and_then(|points| points.map(|points| spring::hull(&points.iter().map(|&point| point.into()).collect::<Vec<_>>()).map(|hull| (points.len(), hull)).ok_or_else(|| format!("device {device}'s render model has {} vertices, too few for a shape", points.len()))).transpose());
+            let shaped = runtime.outline(device).and_then(|points| points.map(|points| hands::hull(&points.iter().map(|&point| point.into()).collect::<Vec<_>>()).map(|hull| (points.len(), hull)).ok_or_else(|| format!("device {device}'s render model has {} vertices, too few for a shape", points.len()))).transpose());
             match shaped {
                 Ok(Some((count, hull))) => {
                     tracing::info!("{which:?} controller's touching shape from {count} drawn vertices: a capsule {:.3?} to {:.3?}, {:.1} mm round", hull.0, hull.1, hull.2 * 1e3);
@@ -1114,9 +1038,6 @@ fn run() -> Result<(), String> {
     if args.get(1).is_some_and(|mode| mode == "card") {
         return card(&args[2..]);
     }
-    if args.get(1).is_some_and(|mode| mode == "playback") {
-        return playback::run(&args[2..]);
-    }
     if args.get(1).is_some_and(|mode| mode == "turn") {
         return turn::replay(&args[2..]);
     }
@@ -1395,14 +1316,14 @@ mod tests {
     }
 
     #[test]
-    fn an_appearance_the_catalog_serves_an_exporter_file_for_is_worn_from_it_and_any_other_from_its_vrm() {
+    fn an_appearance_the_catalog_serves_an_exporter_file_for_is_worn_from_it_and_any_other_from_its_vrm_through_the_importer() {
         let served = vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())]);
         let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
         let cache = std::env::temp_dir().join(format!("voice-vr-worn-exporter-{}", std::process::id()));
         let mut relay = serving_exporter(&cache, &figure, &vrm::arms::measured(&vrm::tests::exporter_fixture(), 0.1, &served));
-        let worn = ["a", "b"].map(|id| fetch(&mut relay, id).map(|fetched| (fetched.model.exporter, fetched.core.is_some())));
+        let worn = ["a", "b"].map(|id| fetch(&mut relay, id).map(|fetched| (fetched.exporter, fetched.model.has_faces())));
         std::fs::remove_dir_all(&cache).ok();
-        assert_eq!(worn, [Ok((true, true)), Ok((false, false))]);
+        assert_eq!(worn, [Ok((true, false)), Ok((false, true))], "the exporter file for the one it is served for, the .vrm through the core's importer for the other");
     }
 
     #[test]
@@ -1412,7 +1333,7 @@ mod tests {
         let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
         let measured = vrm::arms::measured(&exporter, 0.1, &served);
         let tampered = vrm::arms::rewritten(&measured, |json| json["extensions"][vrm::EXPORTER]["parameters"][0]["default"] = serde_json::json!({ "bool": true }));
-        for (bytes, refusal) in [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body"), (figure.clone(), "no ")] {
+        for (bytes, refusal) in [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body"), (figure.clone(), "a VRM file")] {
             let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}-{refusal}", std::process::id()));
             let fetched = fetch(&mut serving_exporter(&cache, &figure, &bytes), "a");
             std::fs::remove_dir_all(&cache).ok();

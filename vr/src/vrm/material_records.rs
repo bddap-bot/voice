@@ -85,7 +85,7 @@ pub fn component(bound: &str) -> (&str, Option<usize>) {
 /// Every record's layers, in record order, and the looks they name; `texture` decodes a glTF texture's image.
 pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Looks, Vec<Layers>) {
     let decoded = RefCell::new(HashMap::new());
-    let mut looks = Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None };
+    let mut looks = Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None };
     let mut matcaps: Vec<u32> = Vec::new();
     // A decoded texture is dropped after the last record that names it, so the records' textures are never all held at once.
     let mut readers: HashMap<u32, usize> = HashMap::new();

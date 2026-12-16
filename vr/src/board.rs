@@ -1257,12 +1257,12 @@ mod tests {
     }
 
     fn menu() -> Vec<Control> {
-        serde_json::from_value(serde_json::json!([
-            {"name": "Hat", "type": "toggle", "parameter": "Hat"},
-            {"name": "Colour", "type": "radial", "axes": ["Hue"]},
-            {"name": "Outfits", "type": "submenu", "controls": [{"name": "Coat", "type": "toggle", "parameter": "Coat"}, {"name": "Pose", "type": "twoAxis", "axes": ["X", "Y"]}]}
-        ]))
-        .unwrap()
+        let control = |name: &str, kind: Kind, parameter: &str, axes: &[&str], controls: Vec<Control>| Control { name: name.to_owned(), kind, parameter: parameter.to_owned(), value: 1.0, axes: axes.iter().map(|&axis| axis.to_owned()).collect(), controls, icon: None };
+        vec![
+            control("Hat", Kind::Toggle, "Hat", &[], Vec::new()),
+            control("Colour", Kind::Radial, "", &["Hue"], Vec::new()),
+            control("Outfits", Kind::Submenu, "", &[], vec![control("Coat", Kind::Toggle, "Coat", &[], Vec::new()), control("Pose", Kind::TwoAxis, "", &["X", "Y"], Vec::new())]),
+        ]
     }
 
     #[test]

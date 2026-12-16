@@ -190,7 +190,7 @@ const AUDIO_LINK_WIDTH = 128u;
 @group(0) @binding(18) var toon_layers: texture_2d_array<f32>;
 @group(0) @binding(19) var clearcoat_fallbacks: texture_2d_array<f32>;
 
-// Rows of Surface.look, in the order of expressions::Field.
+// Rows of Surface.look.
 const DECAL = 0u;
 const DECAL_INTENSITY = 1u;
 const EMISSION = 2u;

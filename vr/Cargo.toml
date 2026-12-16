@@ -39,7 +39,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 naga = { version = "26", features = ["wgsl-in", "spv-out"] }
 # The core's own glam, in which its evaluator takes and gives poses.
 core-glam = { package = "glam", version = "0.34", features = ["libm"] }
-avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "413e5c4c6fd246168225883b6c006939149852d0" }
+avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "c9e8bbe1cadee5aee1fba5be0d35d52e6f867503" }
 
 [dev-dependencies]
 wat = "1"

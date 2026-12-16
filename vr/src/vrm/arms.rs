@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use glam::{Mat4, Quat, Vec3};
 use serde_json::value::RawValue;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Humanoid, Model, Skinned, Version};
+use super::{Humanoid, Model, Skinned};
 use crate::motion::Clip;
 
 pub const EXTENSION: &str = "VOICE_arms";
@@ -51,7 +51,7 @@ pub fn body_digest(text: &[u8], json: &Value, binary: &[u8]) -> Result<String, S
     let extensions = top.get("extensions").map_or(Ok(HashMap::new()), |raw| parts(raw.get()))?;
     let humanoid = |name: &str| -> Result<Option<&RawValue>, String> { extensions.get(name).map_or(Ok(None), |raw| Ok(parts(raw.get())?.get("humanoid").copied())) };
     let mut hasher = Sha256::new();
-    for part in [top.get("nodes").copied(), top.get("skins").copied(), top.get("meshes").copied(), top.get("accessors").copied(), top.get("bufferViews").copied(), humanoid("VRMC_vrm")?, humanoid("VRM")?, extensions.get(super::expressions::EXTENSION).copied()] {
+    for part in [top.get("nodes").copied(), top.get("skins").copied(), top.get("meshes").copied(), top.get("accessors").copied(), top.get("bufferViews").copied(), humanoid("VRMC_vrm")?, humanoid("VRM")?, extensions.get("VRCHAT_expressions").copied()] {
         hasher.update(part.map_or("", RawValue::get));
         hasher.update([0]);
     }
@@ -128,13 +128,9 @@ pub fn parse(json: &Value, text: &[u8], binary: &[u8]) -> Result<Spread, String>
 }
 
 /// The turn that spreads the `side` upper arm out by `angle`, in the normalized frame a clip turns it in.
-pub fn turn(version: Version, side: &str, angle: f32) -> Quat {
+pub fn turn(side: &str, angle: f32) -> Quat {
     let outward = if side == "left" { 1.0 } else { -1.0 };
-    let turn = Quat::from_rotation_z(outward * angle);
-    match version {
-        Version::One => turn,
-        Version::Zero => Quat::from_xyzw(-turn.x, turn.y, -turn.z, turn.w),
-    }
+    Quat::from_rotation_z(outward * angle)
 }
 
 /// A point on the skin: a triangle's corners and its weights over them.
@@ -172,8 +168,7 @@ fn samples(triangles: &[[u32; 3]], rest: &[Vec3]) -> Vec<Sample> {
 
 impl Clearance {
     pub fn new(model: &Model, skinned: &Skinned) -> Result<Clearance, String> {
-        let mut pose = model.rest();
-        let hidden = model.hidden_by_default(&mut pose);
+        let hidden = model.hidden_at_rest();
         let mut drawn = vec![true; skinned.vertices.len()];
         for span in hidden.iter().filter_map(|node| skinned.spans.get(node)) {
             drawn[span.clone()].fill(false);
@@ -411,25 +406,15 @@ pub fn rewritten(bytes: &[u8], edit: impl FnOnce(&mut Value)) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    fn mirrored(version: Version, turn: Quat) -> Quat {
-        match version {
-            Version::One => turn,
-            Version::Zero => Quat::from_xyzw(-turn.x, turn.y, -turn.z, turn.w),
-        }
-    }
-
     #[test]
-    fn a_spread_turns_a_lowered_arm_out_from_the_body_on_either_side_in_either_version() {
-        for version in [Version::One, Version::Zero] {
-            for (side, outward) in [("left", 1.0f32), ("right", -1.0)] {
-                let facing = if version == Version::One { 1.0 } else { -1.0 };
-                let rest = Vec3::X * outward * facing;
-                let lowered = mirrored(version, Quat::from_rotation_z(-outward * 70f32.to_radians()));
-                let hanging = lowered * rest;
-                let spread = lowered * turn(version, side, 10f32.to_radians()) * rest;
-                assert!(spread.x.abs() > hanging.x.abs() + 0.1, "{version:?} {side}: {hanging} → {spread}");
-                assert!((hanging.angle_between(spread) - 10f32.to_radians()).abs() < 1e-4);
-            }
+    fn a_spread_turns_a_lowered_arm_out_from_the_body_on_either_side() {
+        for (side, outward) in [("left", 1.0f32), ("right", -1.0)] {
+            let rest = Vec3::X * outward;
+            let lowered = Quat::from_rotation_z(-outward * 70f32.to_radians());
+            let hanging = lowered * rest;
+            let spread = lowered * turn(side, 10f32.to_radians()) * rest;
+            assert!(spread.x.abs() > hanging.x.abs() + 0.1, "{side}: {hanging} → {spread}");
+            assert!((hanging.angle_between(spread) - 10f32.to_radians()).abs() < 1e-4);
         }
     }
 
@@ -456,7 +441,7 @@ mod tests {
         for edit in [
             (|json: &mut Value| json["nodes"][0]["translation"][1] = 1.1.into()) as fn(&mut Value),
             |json| json["bufferViews"][0]["byteStride"] = 4.into(),
-            |json| json["extensions"][super::super::expressions::EXTENSION] = serde_json::json!({ "targets": [] }),
+            |json| json["extensions"]["VRCHAT_expressions"] = serde_json::json!({ "targets": [] }),
             |json| json["extensions"][super::super::EXPORTER] = serde_json::json!({ "parameters": [] }),
         ] {
             let mut moved = body.clone();

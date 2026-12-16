@@ -605,7 +605,7 @@ mod tests {
         use crate::{motion::Clip, vrm::{Model, Fit}};
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let fit = Fit::new(&model, &model.skinned().unwrap(), 1.67);
-        let clip = Clip::parse(include_bytes!("../motions/walk.json"), model.version, model.rest_hips()).unwrap();
+        let clip = Clip::parse(include_bytes!("../motions/walk.json"), model.rest_hips()).unwrap();
         for rate in [30, 90, 144] {
             let mut floor = Floor::new(turned(0.0, [0.0; 3]));
             let mut previous = None;
@@ -647,7 +647,7 @@ mod tests {
         use crate::{motion::Clip, vrm::{Model, Fit}};
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let fit = Fit::new(&model, &model.skinned().unwrap(), 1.67);
-        let clip = Clip::parse(include_bytes!("../motions/walk.json"), model.version, model.rest_hips()).unwrap();
+        let clip = Clip::parse(include_bytes!("../motions/walk.json"), model.rest_hips()).unwrap();
         let mut floor = Floor::new(turned(0.0, [0.0; 3]));
         let placed: Vec<[Vec3; 2]> = (0..90 * 10).map(|frame| {
             let worlds = model.worlds(&model.pose(&clip.sample((frame as f32 / 90.0) % clip.duration())));

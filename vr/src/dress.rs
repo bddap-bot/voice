@@ -156,24 +156,14 @@ fn left(renderer: &Renderer) -> Result<Vec<u8>, String> {
 /// Steps the puppet's menu `settle` frames and draws it standing, seen from `head`; the eyes to render it for.
 fn posed(puppet: &mut Puppet, head: [f32; 3], settle: usize) -> [Option<glam::Mat4>; 2] {
     let stand = Pose::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
-    let (worlds, body) = if puppet.core.is_some() {
-        // The evaluator poses what the animator plays: a still one, so two stills differ only by what the menu moved.
-        puppet.animator = crate::motion::Animator::new(HashMap::new(), Vec::new(), crate::motion::Random(0));
-        let mut pointing = crate::point::Pointing::default();
-        let mut stepped = None;
-        for _ in 0..settle.max(1) {
-            stepped = Some(puppet.step(DELTA, |_| stand, 1.0, head, &[], 0.0, &mut pointing, std::time::Instant::now(), |_| None));
-        }
-        let (worlds, body, _) = stepped.expect("a still settles at least a frame");
-        (worlds, body)
-    } else {
-        let mut pose = puppet.model.pose(&puppet.standing);
-        puppet.express(&mut pose, settle, DELTA);
-        let worlds = puppet.model.worlds(&pose);
-        let body = stand.mat4() * puppet.fit.placement(&puppet.model, &worlds, 0.0);
-        puppet.changed = puppet.skinned.morph(&pose.weights);
-        (worlds, body)
-    };
+    // The evaluator poses what the animator plays: a still one, so two stills differ only by what the menu moved.
+    puppet.animator = crate::motion::Animator::new(HashMap::new(), Vec::new(), crate::motion::Random(0));
+    let mut pointing = crate::point::Pointing::default();
+    let mut stepped = None;
+    for _ in 0..settle.max(1) {
+        stepped = Some(puppet.step(DELTA, |_| stand, 1.0, head, &[], 0.0, &mut pointing, std::time::Instant::now(), |_| None));
+    }
+    let (worlds, body, _) = stepped.expect("a still settles at least a frame");
     let quad = facing(stand.apply([0.0, -FLOOR, 0.0]), head);
     let local = quad.inverse();
     puppet.draw(&worlds, local.mat4() * body);
@@ -191,8 +181,7 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-    let (model, core) = crate::vrm::Model::worn(&bytes)?;
-    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core }, file, &mut renderer, &Default::default())?;
+    let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     let menu = puppet.parameters().map(|(menu, _)| menu.to_vec()).ok_or("the avatar has no menu")?;
     let head = [0.0, -FLOOR + 0.12, 0.5];
     for name in names {
@@ -241,8 +230,7 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
 }
 
 /// Frames of an avatar in a file walking the bundled clip in place for `WALKED` seconds at the overlay's frame rate, seen
-/// from `--eye` in the hand-held puppet's frame, with each kept frame's humanoid and spring-joint places and the joints
-/// sitting deepest in the colliders that push them.
+/// from `--eye` in the hand-held puppet's frame, with each kept frame's humanoid bone and PhysBone tip places.
 pub fn walk(args: &[String]) -> Result<(), String> {
     let usage = "usage: voice-vr walk <out-dir> <avatar.vrm> [--eye <x> <y> <z>]";
     let (head, [out, file]) = match args {
@@ -260,8 +248,7 @@ pub fn walk(args: &[String]) -> Result<(), String> {
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-    let (model, core) = crate::vrm::Model::worn(&bytes)?;
-    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core }, file, &mut renderer, &Default::default())?;
+    let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     let mut pointing = crate::point::Pointing::default();
     let stand = Pose::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]);
     let local = facing(stand.apply([0.0, -FLOOR, 0.0]), head).inverse();
@@ -269,20 +256,17 @@ pub fn walk(args: &[String]) -> Result<(), String> {
     let eyes = [-0.032, 0.032].map(|x| eye_projection([eye[0] + x, eye[1], eye[2]].into(), QUAD / 2.0, QUAD / 2.0));
     puppet.animator.walk(true);
     let create = |name: &str| std::fs::File::create(frames.join(name)).map(std::io::BufWriter::new).map_err(|error| format!("{}: {error}", frames.join(name).display()));
-    let (mut points, mut depth_log) = (create("points.tsv")?, create("depths.tsv")?);
+    let mut points = create("points.tsv")?;
     let steps = (WALKED / DELTA).round() as usize;
     for number in 0..steps {
         let (worlds, body, _) = puppet.step(DELTA, |_| stand, 1.0, head, &[], 0.0, &mut pointing, std::time::Instant::now(), |_| None);
         if number % 3 != 0 {
             continue;
         }
-        let springs = puppet.model.spring_motion(&worlds).into_iter().map(|(_, name, _, at)| (name, at));
+        let springs = puppet.spring_motion(&worlds).into_iter().map(|(_, name, _, at)| (name, at));
         for (name, at) in puppet.model.humanoid_points(&worlds, &WALKERS).into_iter().map(|(name, at)| (name.to_owned(), at)).chain(springs) {
             writeln!(points, "{}\t{name}\t{}\t{}\t{}", number / 3, at.x, at.y, at.z).map_err(|error| format!("points.tsv: {error}"))?;
         }
-        let depths = puppet.model.collider_depths(&worlds);
-        let deepest = depths.iter().take(4).map(|(name, depth)| format!("\t{name}={depth:.4}")).collect::<String>();
-        writeln!(depth_log, "{}{deepest}", number / 3).map_err(|error| format!("depths.tsv: {error}"))?;
         puppet.draw(&worlds, local.mat4() * body);
         renderer.render(&puppet.drawn, eyes, glam::Mat4::IDENTITY, renderer.eye[0])?;
         let figure = left(&renderer)?;
@@ -290,7 +274,7 @@ pub fn walk(args: &[String]) -> Result<(), String> {
         let path = frames.join(format!("{:04}.png", number / 3));
         image::RgbaImage::from_raw(side, side, figure).ok_or("the eye's image is not square")?.save(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     }
-    points.flush().and(depth_log.flush()).map_err(|error| format!("{}: {error}", frames.display()))?;
+    points.flush().map_err(|error| format!("{}: {error}", frames.display()))?;
     println!("{file}: {} frames at 30 a second in {}", steps.div_ceil(3), frames.display());
     Ok(())
 }
@@ -313,7 +297,6 @@ fn worked(puppet: &mut Puppet, control: &Control, board: &mut Board, index: usiz
     let [x, y] = board.spot(index, [0.5, 0.5]).ok_or("the control left the page")?;
     let [off, on, _] = WORKED.map(|seconds| (seconds / CLOCK).round() as usize);
     let mut pointing = crate::point::Pointing::default();
-    puppet.springs.reset();
     for number in 0..(WORKED.iter().sum::<f32>() / CLOCK).round() as usize {
         let (_, controller) = puppet.parameters().ok_or("the menu went away")?;
         let pressed = number == off || number == off + on;
@@ -390,8 +373,6 @@ fn pair(before: &[u8], after: &[u8], path: &Path) -> Result<(), String> {
 }
 
 const RECORDED_DELTA: f32 = 1.0 / 60.0;
-/// The tip VRChat adds past a chain's last bone, which a converted file carries as that bone's only child.
-const LEAF_TIP: &str = "VRCLeafTipBone";
 
 /// Replays a reference recording of an avatar against the overlay's own runtime, off any headset: the root's motion, each
 /// step's parameters at its start frame, the springs' tips and the recording's camera views.
@@ -416,30 +397,15 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         let text = std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         Ok(text.lines().filter(|line| !line.is_empty()).map(|line| line.split('\t').map(str::to_owned).collect()).collect())
     };
-    let number = |field: &str| field.trim().parse::<f32>().map_err(|_| format!("not a number: {field}"));
     let frame_of = |field: &str| field.trim().parse::<i64>().map_err(|_| format!("not a frame: {field}"));
-    let mut track = Vec::new();
-    for row in table("track.tsv")?.iter().skip(1) {
-        let transform = |column: usize, name: &str| -> Result<glam::Mat4, String> {
-            let values = row.get(column).ok_or(format!("track.tsv: a row without a {name}"))?.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
-            let &[x, y, z, qx, qy, qz, qw] = &values[..] else { return Err(format!("track.tsv: {name} {values:?} is not a position and rotation")) };
-            Ok(from_unity(Vec3::new(x, y, z), glam::Quat::from_xyzw(qx, qy, qz, qw)))
-        };
-        track.push((frame_of(&row[0])?, transform(1, "root")?));
-    }
-    let mut steps: HashMap<i64, Vec<(String, f32)>> = HashMap::new();
     let mut window = (i64::MAX, i64::MIN);
     for row in table("steps.tsv")? {
-        let [_, start, frames, _, label, rest @ ..] = &row[..] else { return Err(format!("steps.tsv: short row {row:?}")) };
+        let [_, start, frames, _, label, ..] = &row[..] else { return Err(format!("steps.tsv: short row {row:?}")) };
         let (start, frames) = (frame_of(start)?, frame_of(frames)?);
         match label.as_str() {
             "motion" => window.0 = start,
             "settle" => window.1 = start + frames,
             _ => {}
-        }
-        for assignment in rest.first().map_or("", String::as_str).split(',').filter(|assignment| !assignment.is_empty()) {
-            let (name, value) = assignment.rsplit_once('=').ok_or(format!("steps.tsv: assignment {assignment} has no value"))?;
-            steps.entry(start).or_default().push((name.to_owned(), number(value)?));
         }
     }
     let mut renders: HashMap<i64, Vec<String>> = HashMap::new();
@@ -450,51 +416,16 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let camera: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(recording.join("camera.json")).map_err(|error| format!("camera.json: {error}"))?).map_err(|error| format!("camera.json: {error}"))?;
     let Camera { view, lights, width, height, background } = reference_camera(&camera)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
-    let model = crate::vrm::Model::parse(&bytes)?;
-    let mut core = if model.exporter { Some(Core::new(&bytes, recording)?) } else { None };
-    let mut moves: Vec<(i64, String, glam::Mat4)> = Vec::new();
-    if core.is_none() {
-        let mut humanoid = HashMap::new();
-        for row in table("drivers.tsv")?.iter().skip(1) {
-            let [path, roles, ..] = &row[..] else { continue };
-            for role in roles.split(',').filter_map(|role| role.strip_prefix("humanoid:")) {
-                let mut letters = role.chars();
-                let first = letters.next().map(|letter| letter.to_ascii_lowercase()).into_iter();
-                humanoid.insert(path.clone(), crate::vrm::bone_one(&first.chain(letters).collect::<String>()));
-            }
-        }
-        for row in table("poses.tsv")? {
-            let [frame, space, path, values, ..] = &row[..] else { continue };
-            let Some(bone) = humanoid.get(path).filter(|_| space == "root") else { continue };
-            let values = values.split(',').map(number).collect::<Result<Vec<_>, _>>()?;
-            let &[x, y, z, qx, qy, qz, qw, ..] = &values[..] else { return Err(format!("poses.tsv: {values:?} is not a position and rotation")) };
-            moves.push((frame_of(frame)?, bone.clone(), from_unity(Vec3::new(x, y, z), glam::Quat::from_xyzw(qx, qy, qz, qw))));
-        }
-        moves.sort_by_key(|&(frame, ..)| frame);
-        let posed: std::collections::HashSet<&str> = moves.iter().map(|(_, bone, _)| bone.as_str()).collect();
-        meta["notes"].as_array_mut().unwrap().push(format!("humanoid bones placed as recorded: {}", posed.len()).into());
-    }
-
+    let mut core = Core::new(&bytes, recording)?;
     let side = height.max(width);
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
     let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
-    let mut puppet = crate::dressed(crate::Fetched { model, clips: Default::default(), core: None }, file, &mut renderer, &Default::default())?;
-    let names: HashMap<String, usize> = (0..puppet.model.nodes()).rev().filter_map(|node| Some((normalized(puppet.model.name(node)?), node))).collect();
+    let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
+    drop(bytes);
     let mut tips = Vec::new();
     for row in table("chains.tsv")?.iter().skip(1) {
         let id = row[0].clone();
-        let mut path = id.rsplit(['|', '/']).map(unnumbered);
-        let (leaf, parent) = (path.next().unwrap_or_default(), path.next().unwrap_or_default());
-        let only_child = || {
-            let parent = *names.get(&normalized(parent))?;
-            let mut children = (0..puppet.model.nodes()).filter(|&node| puppet.model.parent(node) == Some(parent));
-            children.next().filter(|_| children.next().is_none())
-        };
-        let named = || names.get(&normalized(leaf)).copied();
-        let tip = match &core {
-            Some(core) => core.tips.iter().find(|tip| tip.name == avatar_core::replay::canonical(&id)).map(|tip| (tip.node, Vec3::from_array(tip.at.to_array()))),
-            None => if leaf == LEAF_TIP { only_child().or_else(named) } else { named() }.map(|node| (node, Vec3::ZERO)),
-        };
+        let tip = core.tips.iter().find(|tip| tip.name == avatar_core::replay::canonical(&id)).map(|tip| (tip.node, Vec3::from_array(tip.at.to_array())));
         match tip {
             Some(tip) => {
                 meta["matched"].as_array_mut().unwrap().push(id.as_str().into());
@@ -504,82 +435,35 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         }
     }
     let mut listing = String::new();
-    if let Some(controls) = puppet.model.controls.as_ref().map(|controls| &controls.menu).or(puppet.model.menu.as_ref().map(|menu| &menu.menu)) {
+    if let Some(controls) = puppet.model.controls.as_ref().map(|controls| &controls.menu) {
         list(controls, "", &mut listing);
     }
     let path = out.join("menu.tsv");
     std::fs::write(&path, listing).map_err(|error| format!("{}: {error}", path.display()))?;
-    match &puppet.model.menu {
-        _ if core.is_some() => meta["notes"].as_array_mut().unwrap().push("driven by avatar-core's evaluator".into()),
-        Some(menu) => {
-            let defined: Vec<&str> = menu.parameters.iter().map(|parameter| parameter.name.as_str()).collect();
-            let renamed = own_build_numbers(&defined, steps.values().flatten().map(|(name, _)| name.as_str()));
-            for (name, _) in steps.values_mut().flatten() {
-                if let Some(defined) = renamed.get(name.as_str()) {
-                    *name = defined.clone();
-                }
-            }
-            meta["notes"].as_array_mut().unwrap().push(format!("stepped parameters set under the avatar's own build number: {}", renamed.len()).into());
-            let mut unknown: Vec<&str> = steps.values().flatten().map(|(name, _)| name.as_str()).filter(|name| !defined.contains(name)).collect();
-            unknown.sort();
-            unknown.dedup();
-            if !unknown.is_empty() {
-                meta["notes"].as_array_mut().unwrap().push(format!("parameters the avatar's menu lacks, ignored: {}", unknown.join(", ")).into());
-            }
-        }
-        None => meta["notes"].as_array_mut().unwrap().push("no expression menu: assignments ignored".into()),
-    }
+    meta["notes"].as_array_mut().unwrap().push("driven by avatar-core's evaluator".into());
 
-    let to_root = glam::Mat4::from_quat(puppet.model.facing());
-    let mut held: HashMap<String, glam::Mat4> = HashMap::new();
-    let mut moved = moves.into_iter().peekable();
     let mut written = String::new();
-    let mut track = track.into_iter();
     let mut drew = vec![false; puppet.particles.len()];
     loop {
-        let (frame, pose) = match core.as_mut() {
-            Some(core) => match core.step(&puppet.model, &mut puppet.drawn.hidden)? {
-                Some((frame, pose, moved)) => {
-                    puppet.drawn.rematerial(&moved);
-                    if !puppet.particles.is_empty() {
-                        crate::evaluated::drive_particles(&core.evaluator, &mut puppet.particles);
-                        puppet.particles.step(&puppet.model.worlds(&pose), to_root, RECORDED_DELTA);
-                    }
-                    (frame, pose)
-                }
-                None => break,
-            },
-            None => {
-                let Some((frame, root)) = track.next() else { break };
-                if let Some(controller) = puppet.controller.as_mut() {
-                    for (name, value) in steps.get(&frame).into_iter().flatten() {
-                        controller.set(name, *value);
-                    }
-                }
-                while let Some((_, bone, at)) = moved.next_if(|&(at, ..)| at <= frame) {
-                    held.insert(bone, at);
-                }
-                let bones: Vec<(&str, glam::Mat4)> = held.iter().map(|(bone, at)| (bone.as_str(), *at)).collect();
-                let mut pose = puppet.model.pose(&puppet.standing);
-                let idle = puppet.express(&mut pose, 1, RECORDED_DELTA);
-                place_recorded(&puppet.model, &mut pose, &bones);
-                puppet.settle(&mut pose, root * to_root, &[], RECORDED_DELTA, &idle);
-                (frame, pose)
-            }
-        };
+        let Some((frame, pose, materials)) = core.step(&puppet.model, &mut puppet.drawn.hidden)? else { break };
+        puppet.drawn.rematerial(&materials);
+        if !puppet.particles.is_empty() {
+            crate::evaluated::drive_particles(&core.evaluator, &mut puppet.particles);
+            puppet.particles.step(&puppet.model.worlds(&pose), glam::Mat4::IDENTITY, RECORDED_DELTA);
+        }
         for (at, drew) in drew.iter_mut().enumerate() {
             *drew |= puppet.particles.shown(at);
         }
         let worlds = puppet.model.worlds(&pose);
         if (window.0..window.1).contains(&frame) {
             for (id, (node, offset)) in &tips {
-                let at = to_root.transform_point3(worlds[*node].transform_point3(*offset));
+                let at = worlds[*node].transform_point3(*offset);
                 written.push_str(&format!("{frame}\t{id}\t{}\t{}\t{}\n", -at.x, at.y, at.z));
             }
         }
         let Some(names) = renders.get(&frame) else { continue };
         puppet.changed = puppet.skinned.morph(&pose.weights);
-        puppet.draw(&worlds, to_root);
+        puppet.draw(&worlds, glam::Mat4::IDENTITY);
         renderer.render(&puppet.drawn, [Some(view), None], glam::Mat4::IDENTITY, side)?;
         let picture = left(&renderer)?;
         let (left_edge, top) = ((side - width) / 2, (side - height) / 2);
@@ -599,20 +483,6 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-fn own_build_numbers<'a>(defined: &[&str], stepped: impl Iterator<Item = &'a str>) -> HashMap<String, String> {
-    let rest = |name: &str| -> Option<String> {
-        let (number, rest) = name.strip_prefix("VF")?.split_once('_')?;
-        digits(number).then(|| rest.to_owned())
-    };
-    let mut by_rest: HashMap<String, Option<&str>> = HashMap::new();
-    for &name in defined {
-        if let Some(rest) = rest(name) {
-            by_rest.entry(rest).and_modify(|only| *only = None).or_insert(Some(name));
-        }
-    }
-    stepped.filter(|name| !defined.contains(name)).filter_map(|name| Some((name.to_owned(), by_rest.get(&rest(name)?).copied().flatten()?.to_owned()))).collect()
-}
-
 /// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it,
 /// its output laid over the figure as the overlay lays a live evaluator's.
 struct Core {
@@ -628,7 +498,7 @@ impl Core {
     }
 
     fn with(bytes: &[u8], file: impl Fn(&str) -> Result<String, String>) -> Result<Core, String> {
-        let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
+        let avatar = crate::vrm::core_avatar(bytes)?;
         let mut evaluator = avatar_core::evaluate::Evaluator::new(&avatar).map_err(|error| format!("{error:?}"))?;
         let replay = avatar_core::replay::Replay::new(&avatar, &mut evaluator, file)?;
         let nodes = avatar_core::physbones::Nodes::read(&avatar).map_err(|error| format!("{error:?}"))?;
@@ -679,13 +549,6 @@ fn reference_camera(camera: &serde_json::Value) -> Result<Camera, String> {
     Ok(Camera { view, lights, width, height, background })
 }
 
-/// A VRM 0 figure faces -Z, so a Unity bone's frame reaches its node turned by the figure's facing.
-fn place_recorded(model: &crate::vrm::Model, pose: &mut crate::vrm::Pose, recorded: &[(&str, glam::Mat4)]) {
-    let facing = glam::Mat4::from_quat(model.facing());
-    let placed: Vec<(&str, glam::Mat4)> = recorded.iter().map(|&(bone, from_root)| (bone, facing.inverse() * from_root * facing)).collect();
-    model.set_bone_worlds(pose, &placed);
-}
-
 /// A transform in Unity's left-handed axes, as the same transform in the overlay's right-handed ones.
 fn from_unity(position: Vec3, rotation: glam::Quat) -> glam::Mat4 {
     glam::Mat4::from_rotation_translation(glam::Quat::from_xyzw(rotation.x, -rotation.y, -rotation.z, rotation.w), Vec3::new(-position.x, position.y, position.z))
@@ -700,64 +563,10 @@ fn list(controls: &[Control], prefix: &str, out: &mut String) {
     }
 }
 
-/// A recorded path segment without the `#<n>` that tells a later sibling of the same name apart.
-fn unnumbered(segment: &str) -> &str {
-    segment.rsplit_once('#').filter(|(_, number)| digits(number)).map_or(segment, |(name, _)| name)
-}
-
-fn digits(text: &str) -> bool {
-    !text.is_empty() && text.bytes().all(|digit| digit.is_ascii_digit())
-}
-
-fn normalized(name: &str) -> String {
-    name.chars().filter(char::is_ascii_alphanumeric).map(|letter| letter.to_ascii_lowercase()).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vrm::tests::Builder;
-    use crate::vrm::{Model, Version};
-    use glam::{Mat4, Quat, Vec2};
-
-    #[test]
-    fn a_own_build_numbers_parameter_reaches_the_one_its_rest_names_once() {
-        let defined = ["VF3_Alpha", "VF4_Beta", "VF5_Beta", "Gamma", "VF6_Delta"];
-        let renamed = own_build_numbers(&defined, ["VF90_Alpha", "VF91_Beta", "VF92_Gamma", "VF6_Delta", "VF93_Epsilon", "VF_Alpha", "VFx_Alpha"].into_iter());
-        assert_eq!(renamed, HashMap::from([("VF90_Alpha".to_owned(), "VF3_Alpha".to_owned())]));
-    }
-
-    fn figure(version: Version) -> Model {
-        let mut builder = Builder::new(match version {
-            Version::One => serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "hips": { "node": 1 }, "spine": { "node": 2 }, "head": { "node": 3 } } } } }),
-            Version::Zero => serde_json::json!({ "VRM": { "humanoid": { "humanBones": [{ "bone": "hips", "node": 1 }, { "bone": "spine", "node": 2 }, { "bone": "head", "node": 3 }] } } }),
-        });
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1, 0.0]);
-        builder.set("nodes", serde_json::json!([
-            { "mesh": 0, "children": [1] },
-            { "translation": [0.0, 0.9, 0.05], "children": [2] },
-            { "translation": [0.0, 0.3, 0.0], "rotation": [0.2, 0.1, 0.05, 0.97], "children": [3] },
-            { "translation": [0.02, 0.35, -0.04], "rotation": [-0.1, 0.0, 0.08, 0.99] },
-        ]));
-        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
-        Model::parse(&builder.glb()).unwrap()
-    }
-
-    /// Unity's pinhole: a left-handed camera looking down its +Z, its euler applied Z, then X, then Y.
-    fn unity_pixel(camera: &serde_json::Value, point: Vec3) -> Vec2 {
-        let number = |key: &str, index: usize| camera[key][index].as_f64().unwrap() as f32;
-        let turn = Quat::from_euler(glam::EulerRot::YXZ, number("rotation_euler", 1).to_radians(), number("rotation_euler", 0).to_radians(), number("rotation_euler", 2).to_radians());
-        let local = turn.inverse() * (point - Vec3::new(number("position", 0), number("position", 1), number("position", 2)));
-        let focal = camera["height"].as_f64().unwrap() as f32 / 2.0 / (camera["fov_vertical"].as_f64().unwrap() as f32 / 2.0).to_radians().tan();
-        let (width, height) = (camera["width"].as_f64().unwrap() as f32, camera["height"].as_f64().unwrap() as f32);
-        Vec2::new(width / 2.0 + focal * local.x / local.z, height / 2.0 - focal * local.y / local.z)
-    }
-
-    fn replay_pixel(camera: &Camera, point: Vec3) -> Vec2 {
-        let side = camera.width.max(camera.height) as f32;
-        let at = camera.view.project_point3(point);
-        Vec2::new((at.x + 1.0) / 2.0 * side - (side - camera.width as f32) / 2.0, (at.y + 1.0) / 2.0 * side - (side - camera.height as f32) / 2.0)
-    }
+    use crate::vrm::Model;
 
     fn lighting() -> serde_json::Value {
         let flat = |constant: f32| serde_json::json!([0.0, 0.0, 0.0, constant]);
@@ -785,29 +594,6 @@ mod tests {
                 *short.pointer_mut(field).unwrap() = serde_json::json!(vec![0.5; length]);
                 let error = reference_camera(&short).err().unwrap_or_else(|| panic!("{field} of {length} numbers was accepted"));
                 assert_eq!(error, format!("camera.json: {field} is not 3 numbers"), "{field} of {length} numbers");
-            }
-        }
-    }
-
-    #[test]
-    fn a_replayed_head_is_drawn_where_unitys_camera_drew_the_recorded_one() {
-        let mirror = Vec3::new(-1.0, 1.0, 1.0);
-        let (head_at, head_turn) = (Vec3::new(0.012, 1.46, -0.016), Quat::from_euler(glam::EulerRot::XYZ, 0.06, -0.12, 0.03));
-        let hips = from_unity(Vec3::new(0.0, 0.76, 0.037), Quat::from_rotation_x(-0.02));
-        for (camera, version) in [
-            (serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() }), Version::One),
-            (serde_json::json!({ "position": [0.4, 1.3, 1.1], "rotation_euler": [4, 200, 2], "fov_vertical": 30, "width": 384, "height": 640, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() }), Version::Zero),
-        ] {
-            let model = figure(version);
-            let mut pose = model.pose(&model.standing());
-            place_recorded(&model, &mut pose, &[("head", from_unity(head_at, head_turn)), ("hips", hips)]);
-            let head = model.worlds(&pose)[3];
-            let drawn = Mat4::from_quat(model.facing()) * head;
-            let replay = reference_camera(&camera).unwrap();
-            for offset in [Vec3::ZERO, Vec3::new(0.032, 0.05, 0.07), Vec3::new(-0.032, 0.05, 0.07), Vec3::new(0.0, -0.06, 0.06)] {
-                let replayed = replay_pixel(&replay, drawn.transform_point3(model.facing() * (offset * mirror)));
-                let unity = unity_pixel(&camera, head_at + head_turn * offset);
-                assert!(replayed.distance(unity) < 0.05, "{version:?}: a point {offset} on the head drawn at {replayed}, Unity drew it at {unity}");
             }
         }
     }

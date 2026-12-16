@@ -1,8 +1,9 @@
 # Particle systems
 
-`UNITY_particles` carries an avatar's Unity ParticleSystems as `{"systems": [...],
-"meshes": [...]}`. The exporter samples every curve and gradient and mirrors every
-vector into the avatar's glTF axes, so the overlay needs none of Unity's types.
+An avatar's Unity ParticleSystems reach the overlay as `{"systems": [...], "meshes":
+[...]}`, read from an exporter file's records (below) with every curve and gradient
+sampled and every vector mirrored into the avatar's glTF axes, so drawing them needs
+none of Unity's types.
 
 A curve is `{"min": [...], "max": [...], "scale": [a, b]}`: samples evenly spaced
 from 0 to 1, read linearly between neighbours, a lone sample holding everywhere. Its
@@ -65,24 +66,18 @@ by one common share. A particle lives at most 1e4 s, starts at most 1e4 m/s, and
 linear colour channel is at most 1e4; a negative rate or distance emits nothing, and a
 burst gives at most its system's `max`.
 
-## Menu
+## Set values
 
-In `VRCHAT_expressions`, `particles` lists `{"system", "when"}` for each system a
-switch controls: it runs while every `[target, value]` in `when` holds, as a switched
-node shows, and stops with its particles cleared while any fails, as a GameObject
-switched off hides them. A target whose effect is `{"particle": {"system", "field",
-"end", "channel"}}` sets one value, its default being the file's own: `rate`,
-`distance`, `speed`, `size`, `lifetime` or `gravity` set their curve's scale at the
-`min` end, the `max` end or `both`; `color` sets a `channel` of the start colour's
-`end`; `material` chooses `renderer.materials[round(value)]`; `tint` and `emission`
-set a `channel` of every material's colour or emission (`emission` has no alpha).
-A value for a colour's red, green or blue is sRGB and made linear; one for alpha is
-linear. A `size` effect sets each of its axes. An effect naming a system the
-file lacks does nothing.
+A value set on a system's field: `rate`, `distance`, `speed`, `size`, `lifetime` or
+`gravity` set their curve's scale at the `min` end, the `max` end or `both`; `color`
+sets a `channel` of the start colour's `end`; `tint` and `emission` set a `channel` of
+every material's colour or emission (`emission` has no alpha). A value for a colour's
+red, green or blue is sRGB and made linear; one for alpha is linear. A `size` value
+sets each of its axes.
 
 ## Exporter files
 
-An Avatar Workshop exporter file carries no `UNITY_particles`: each record in its
+In an Avatar Workshop exporter file each record in its
 `particleSystems` holds the ParticleSystem's serialized Unity properties, and the
 overlay reads them into the form above as it loads the file. Modules switched off
 in the record are left out. Vectors and rotations are mirrored into glTF axes, the
@@ -99,7 +94,7 @@ No menu switches an exporter file's systems. During `voice-vr reference` the cor
 evaluator does, each frame: a system runs while its node is active in the hierarchy
 and shows while its renderer is enabled, and the start size, speed, lifetime, rate,
 distance, gravity and colour scalars, the tint and emission colour and the first
-slot its clips set reach it as the menu's effects would, scaled as the file was. A
+slot its clips set reach it as set values, scaled as the file was. A
 scalar sets both ends of a value unless the value is two constants, whose `scalar`
 and `minScalar` set its upper and lower ends; a start colour's `maxColor` and
 `minColor` set its ends when it is two colours, and `maxColor` all of it when it is
@@ -143,7 +138,6 @@ sub-emitter cycles and slot and index caps; burst, rate and distance emission co
 a negative rate owing nothing, and huge values staying finite; births waiting on the
 time budget; a loop's wrap; birth and death sub-emitters, a death burst held to its
 child's `max`, and a followed parent's speed limit; an emitter scaled to nothing; a
-system's clock starting again under a steady emitter; a switch clearing and replaying
-a system; menu effects on rate, material, emission and start colour; the life-curve
-rows; and an offscreen render of an opaque billboard, an additive billboard, a cutout
+system's clock starting again under a steady emitter; the core's evaluator setting and
+switching systems; the life-curve rows; and an offscreen render of an opaque billboard, an additive billboard, a cutout
 mesh, a multiply billboard over an opaque one and a billboard held to its maximum size.

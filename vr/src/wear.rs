@@ -8,7 +8,7 @@ use crate::point::Pointing;
 use crate::relay::{Relay, Token};
 use crate::render::{eye_projection, Renderer, PAGE_HEIGHT};
 use crate::vulkan::Gpu;
-use crate::vrm::spring::{Contact, Contacts};
+use crate::vrm::hands::{Contact, Contacts};
 use crate::{action, grown_window, lit, load, preview, touching, FINGERTIP, FLOOR, HEIGHT, QUAD};
 
 const FRAME: Duration = Duration::from_micros(11_111);
@@ -95,7 +95,6 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let gpu_before = gpu_time();
         let mut clipped = 0;
         let mut motion = Motion::default();
-        let mut constraints = Motion::default();
         let outlines = HashMap::from([(Hand::Right, OUTLINE)]);
         let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, mouth: f32, picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
             let started = Instant::now();
@@ -113,9 +112,6 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 for (node, name, rotation, position) in puppet.spring_motion(&posed) {
                     let position = body.transform_point3(position);
                     record_motion(&mut motion, node, name, rotation, position);
-                }
-                for (node, name, rotation, position) in puppet.model.constraint_motion(&posed, body) {
-                    record_motion(&mut constraints, node, name, rotation, position);
                 }
             }
             if picture.is_some() || kept.is_some() {
@@ -257,10 +253,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
-        let glided = match &puppet.core {
-            Some(core) => glide(&puppet, core, &relay.exporter(avatar)?)?,
-            None => String::new(),
-        };
+        let glided = glide(&puppet, &puppet.core, &crate::figure(&mut relay, avatar)?.0)?;
         // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
         puppet.animator = still();
         let mut grounded = Vec::new();
@@ -271,7 +264,6 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             }
         }
         write_motion(motion, clipped, &pictures.join("spring-motion.json"))?;
-        write_motion(constraints, clipped, &pictures.join("constraint-motion.json"))?;
         let pointed = pointing.hand().map_or("no reach".to_owned(), |hand| format!("{hand:?} hand"));
         let measured: Vec<f64> = work.iter().skip(45).map(|time| time.as_secs_f64() * 1e3).collect();
         let mut sorted = measured.clone();
@@ -281,10 +273,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             avatar.id,
             puppet.skinned.vertices.len(),
             puppet.skinned.joints(),
-            match &puppet.core {
-                Some(core) => format!("{} PhysBone tips moved by the core's evaluator", core.tips.len()),
-                None => format!("{} spring joints", puppet.model.spring_joints()),
-            },
+            format!("{} PhysBone tips moved by the core's evaluator", puppet.core.tips.len()),
             measured.len(),
             measured.iter().sum::<f64>() / measured.len() as f64,
             sorted[sorted.len() * 95 / 100],
@@ -306,7 +295,7 @@ const GLIDING: Duration = Duration::from_secs(4);
 /// figure's own scale, the hand-held size over its own: how far each PhysBone tip swings from where it stood, in its
 /// chain's length, in both, and how far the two part.
 fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8]) -> Result<String, String> {
-    let avatar = avatar_core::read(bytes).map_err(|error| format!("{}: {error}", crate::vrm::EXPORTER))?;
+    let avatar = crate::vrm::core_avatar(bytes)?;
     let mut carried = crate::evaluated::Evaluated::new(&avatar, &[], core.posed().iter().copied())?;
     let mut reference = crate::evaluated::Evaluated::new(&avatar, &[], std::iter::empty())?;
     drop(avatar);

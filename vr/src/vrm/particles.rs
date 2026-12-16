@@ -3,10 +3,9 @@ use std::collections::HashMap;
 use glam::{FloatExt, Mat3, Mat4, Quat, Vec2, Vec3, Vec4};
 use serde_json::Value;
 
-use super::expressions::{End, Expressions, ParticleEffect, ParticleField};
+use super::expressions::{End, ParticleEffect, ParticleField};
 use super::{srgb_to_linear, Image};
 
-pub const EXTENSION: &str = "UNITY_particles";
 const MAX_SYSTEMS: usize = 64;
 /// The most slots an avatar's systems hold together, and slots times the indices each draws.
 const MAX_SLOTS: usize = 10000;
@@ -750,7 +749,6 @@ struct Follow {
 
 struct Run {
     definition: System,
-    when: Vec<(usize, f32)>,
     on: bool,
     /// Whether its renderer is enabled: a disabled one's particles run unseen.
     enabled: bool,
@@ -782,7 +780,6 @@ impl Run {
         let channel = effect.channel;
         let colour = if channel == 3 { value } else { linear_channel(value) };
         match effect.field {
-            ParticleField::Material => self.chosen = (value.round().max(0.0) as usize).min(d.renderer.materials.len().saturating_sub(1)),
             ParticleField::Tint => {
                 let doubled = (colour * 2.0).min(if channel == 3 { 1.0 } else { MAX_LINEAR });
                 for (_, m) in d.renderer.materials.iter_mut().enumerate().filter(|(at, _)| only.is_empty() || only.contains(at)) {
@@ -859,8 +856,6 @@ impl Run {
 /// when particles are born, where and with what, and writes each once; the shader works out where a living one is.
 pub struct Particles {
     systems: Vec<Run>,
-    effects: Vec<(usize, ParticleEffect)>,
-    last: Vec<f32>,
     bindings: Bindings,
     random: fastrand::Rng,
     /// The map from this world into the avatar's model space at the last step.
@@ -873,10 +868,9 @@ pub struct Particles {
 }
 
 impl Particles {
-    pub fn new(definition: &Definition, menu: Option<&Expressions>) -> Particles {
+    pub fn new(definition: &Definition) -> Particles {
         let mut systems: Vec<Run> = definition.systems.iter().map(|d| Run {
             definition: d.clone(),
-            when: Vec::new(),
             on: true,
             enabled: true,
             chosen: 0,
@@ -898,15 +892,7 @@ impl Particles {
         for (run, &(on, enabled)) in systems.iter_mut().zip(&definition.bindings.rest) {
             (run.on, run.enabled) = (on, enabled);
         }
-        let mut effects = Vec::new();
-        if let Some(menu) = menu {
-            let count = systems.len();
-            for switched in menu.particles.iter().filter(|switched| switched.system < count) {
-                systems[switched.system].when = switched.when.clone();
-            }
-            effects = menu.particle_effects().filter(|(_, effect)| effect.system < count).collect();
-        }
-        Particles { systems, effects, last: Vec::new(), bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None, first: 0 }
+        Particles { systems, bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None, first: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -917,7 +903,7 @@ impl Particles {
         self.systems.is_empty()
     }
 
-    /// System `at` as the menu's effects have set it.
+    /// System `at` as the core's evaluator has set it.
     pub fn system(&self, at: usize) -> &System {
         &self.systems[at].definition
     }
@@ -927,22 +913,6 @@ impl Particles {
         for run in &mut self.systems {
             run.stop();
             (run.active, run.placed) = (false, false);
-        }
-    }
-
-    /// Takes the menu's `values`: which systems its switches run, and each particle effect's value where it changed.
-    pub fn apply(&mut self, values: &[f32]) {
-        self.last.resize(values.len(), f32::NAN);
-        for (target, effect) in &self.effects {
-            let Some(&value) = values.get(*target) else { continue };
-            if self.last[*target] == value {
-                continue;
-            }
-            self.systems[effect.system].set(effect, value, &[]);
-        }
-        self.last.copy_from_slice(values);
-        for run in &mut self.systems {
-            run.on = !super::expressions::off(&run.when, values);
         }
     }
 
@@ -1356,13 +1326,10 @@ mod tests {
         json!([{"time": 0, "count": {"min": [1], "max": [1], "scale": [count, count]}}])
     }
 
-    fn running(systems: Vec<Value>, menu: Option<&Expressions>) -> Particles {
+    fn running(systems: Vec<Value>) -> Particles {
         let definition = read(json!({"systems": systems})).unwrap();
-        let mut particles = Particles::new(&definition, menu);
+        let mut particles = Particles::new(&definition);
         particles.births = std::time::Duration::MAX;
-        if let Some(menu) = menu {
-            particles.apply(&menu.targets.iter().map(|target| target.default).collect::<Vec<_>>());
-        }
         particles
     }
 
@@ -1458,7 +1425,7 @@ mod tests {
         }))]})).unwrap();
         let [low, high, ..] = definition.systems[0].speed_ranges();
         assert!(high > low, "a range has width where its ends meet: {low} {high}");
-        let mut particles = Particles::new(&definition, None);
+        let mut particles = Particles::new(&definition);
         particles.births = std::time::Duration::MAX;
         particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         particles.step(&worlds(), Mat4::from_translation(Vec3::new(1e9, 0.0, 0.0)), 0.05);
@@ -1475,7 +1442,7 @@ mod tests {
         let shaped = system(json!({"bursts": burst(4.0), "shape": {"type": "cone", "angle": 0.3, "radius": 0.2}, "speed": {"min": [1], "max": [1], "scale": [1, 1]}}));
         for scale in [Vec3::ZERO, Vec3::new(0.0, 1.0, 1.0), Vec3::new(1e-30, 1e-30, 1e-30)] {
             let node = Mat4::from_scale_rotation_translation(scale, Quat::from_rotation_y(1.0), Vec3::new(0.0, 1.0, 0.0));
-            let mut particles = running(vec![shaped.clone()], None);
+            let mut particles = running(vec![shaped.clone()]);
             particles.step(&[Mat4::IDENTITY, node], Mat4::IDENTITY, 0.05);
             assert_eq!(particles.alive(0), 4);
             assert_eq!(particles.emitter(0), Mat4::from_translation(Vec3::new(0.0, 1.0, 0.0)), "{scale}");
@@ -1489,7 +1456,7 @@ mod tests {
 
     #[test]
     fn a_negative_rate_emits_nothing_and_owes_nothing_after() {
-        let mut particles = running(vec![system(json!({"loop": true, "duration": 10, "rate": {"min": [1], "max": [1], "scale": [-50, -50]}, "distance": {"min": [1], "max": [1], "scale": [-50, -50]}}))], None);
+        let mut particles = running(vec![system(json!({"loop": true, "duration": 10, "rate": {"min": [1], "max": [1], "scale": [-50, -50]}, "distance": {"min": [1], "max": [1], "scale": [-50, -50]}}))]);
         for step in 0..10 {
             particles.step(&worlds(), Mat4::from_translation(Vec3::new(step as f32 * 0.1, 0.0, 0.0)), 0.1);
         }
@@ -1504,7 +1471,7 @@ mod tests {
     #[test]
     fn a_steady_emitters_clock_starts_again_without_losing_or_reviving_a_particle() {
         let steady = system(json!({"loop": true, "duration": 10, "max": 2000, "world": true, "rate": {"min": [1], "max": [1], "scale": [2, 2]}, "lifetime": {"min": [1], "max": [1], "scale": [300, 300]}}));
-        let mut particles = running(vec![steady], None);
+        let mut particles = running(vec![steady]);
         let mut gpu = vec![EMPTY; 2000];
         let mut rebased = false;
         for step in 0..400 {
@@ -1527,7 +1494,7 @@ mod tests {
     fn a_death_burst_gives_at_most_its_childs_max() {
         let parent = system(json!({"bursts": burst(2.0), "subEmitters": [{"system": 1, "on": "death"}], "lifetime": {"min": [1], "max": [1], "scale": [0.1, 0.1]}}));
         let child = system(json!({"bursts": burst(1e8), "max": 5}));
-        let mut particles = running(vec![parent, child], None);
+        let mut particles = running(vec![parent, child]);
         for _ in 0..4 {
             particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         }
@@ -1545,7 +1512,7 @@ mod tests {
 
     #[test]
     fn births_past_the_steps_time_wait_for_the_next_and_a_full_ring_drops_them() {
-        let mut particles = running(vec![system(json!({"bursts": burst(30.0), "max": 20}))], None);
+        let mut particles = running(vec![system(json!({"bursts": burst(30.0), "max": 20}))]);
         particles.births = std::time::Duration::ZERO;
         particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         assert_eq!(particles.alive(0), 0);
@@ -1558,7 +1525,7 @@ mod tests {
     #[test]
     fn a_loop_fires_the_bursts_its_old_cycle_left_before_starting_the_next() {
         let looped = system(json!({"loop": true, "duration": 1, "bursts": [{"time": 0.9, "count": {"min": [1], "max": [1], "scale": [5, 5]}}]}));
-        let mut particles = running(vec![looped], None);
+        let mut particles = running(vec![looped]);
         particles.step(&worlds(), Mat4::IDENTITY, 0.8);
         assert_eq!(particles.alive(0), 0);
         particles.step(&worlds(), Mat4::IDENTITY, 0.3);
@@ -1568,7 +1535,7 @@ mod tests {
     #[test]
     fn a_followed_parent_slows_by_its_speed_limit_as_the_shader_has_it() {
         let parent = system(json!({"bursts": burst(1.0), "world": true, "speed": {"min": [1], "max": [1], "scale": [10, 10]}, "limit": {"speed": {"min": [1], "max": [1], "scale": [1, 1]}, "dampen": 0.5}, "subEmitters": [{"system": 1, "on": "birth"}]}));
-        let mut particles = running(vec![parent, system(json!({}))], None);
+        let mut particles = running(vec![parent, system(json!({}))]);
         particles.step(&worlds(), Mat4::IDENTITY, 0.01);
         let free = 10.0 * 2.0;
         let held = particles.position(0, 0, 2.0).distance(particles.position(0, 0, 0.0));
@@ -1587,7 +1554,7 @@ mod tests {
 
     #[test]
     fn a_burst_emits_its_count_once_and_rate_emits_over_time() {
-        let mut particles = running(vec![system(json!({"bursts": burst(7.0)})), system(json!({"rate": {"min": [1], "max": [1], "scale": [20, 20]}, "duration": 10}))], None);
+        let mut particles = running(vec![system(json!({"bursts": burst(7.0)})), system(json!({"rate": {"min": [1], "max": [1], "scale": [20, 20]}, "duration": 10}))]);
         for _ in 0..10 {
             particles.step(&worlds(), Mat4::IDENTITY, 0.1);
         }
@@ -1597,13 +1564,13 @@ mod tests {
 
     #[test]
     fn distance_emits_per_metre_the_emitter_moves() {
-        let mut particles = running(vec![system(json!({"distance": {"min": [1], "max": [1], "scale": [10, 10]}}))], None);
+        let mut particles = running(vec![system(json!({"distance": {"min": [1], "max": [1], "scale": [10, 10]}}))]);
         for step in 0..=20 {
             let body = Mat4::from_translation(Vec3::new(step as f32 * 0.05, 0.0, 0.0));
             particles.step(&worlds(), body, 0.01);
         }
         assert!((9..=10).contains(&particles.alive(0)), "a metre at ten a metre: {}", particles.alive(0));
-        let mut still = running(vec![system(json!({"distance": {"min": [1], "max": [1], "scale": [10, 10]}}))], None);
+        let mut still = running(vec![system(json!({"distance": {"min": [1], "max": [1], "scale": [10, 10]}}))]);
         for _ in 0..20 {
             still.step(&worlds(), Mat4::IDENTITY, 0.01);
         }
@@ -1614,7 +1581,7 @@ mod tests {
     fn birth_sub_emitters_follow_each_parent_particle() {
         let parent = system(json!({"bursts": burst(3.0), "subEmitters": [{"system": 1, "on": "birth"}], "world": true, "speed": {"min": [1], "max": [1], "scale": [1, 1]}}));
         let child = system(json!({"loop": false, "duration": 1, "bursts": burst(2.0), "world": true}));
-        let mut particles = running(vec![parent, child], None);
+        let mut particles = running(vec![parent, child]);
         particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         assert_eq!(particles.alive(0), 3);
@@ -1628,7 +1595,7 @@ mod tests {
     fn death_sub_emitters_burst_where_the_parent_died() {
         let parent = system(json!({"bursts": burst(2.0), "subEmitters": [{"system": 1, "on": "death"}], "lifetime": {"min": [1], "max": [1], "scale": [0.2, 0.2]}, "speed": {"min": [1], "max": [1], "scale": [0, 0]}}));
         let child = system(json!({"bursts": burst(3.0)}));
-        let mut particles = running(vec![parent, child], None);
+        let mut particles = running(vec![parent, child]);
         for _ in 0..3 {
             particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         }
@@ -1637,53 +1604,6 @@ mod tests {
             particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         }
         assert_eq!((particles.alive(0), particles.alive(1)), (0, 6));
-    }
-
-    fn menu(particles: Value, targets: Value) -> Expressions {
-        Expressions::parse(&json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": targets, "particles": particles})).unwrap()
-    }
-
-    #[test]
-    fn switching_a_system_off_clears_it_and_on_plays_it_again() {
-        let menu = menu(json!([{"system": 0, "when": [[0, 1]]}]), json!([{"effect": "switch", "default": 1}]));
-        let mut particles = running(vec![system(json!({"bursts": burst(4.0)}))], Some(&menu));
-        particles.step(&worlds(), Mat4::IDENTITY, 0.05);
-        assert_eq!(particles.alive(0), 4);
-        particles.written(|_, _, _| {});
-        particles.apply(&[0.0]);
-        particles.step(&worlds(), Mat4::IDENTITY, 0.05);
-        assert_eq!(particles.alive(0), 0);
-        let mut cleared = 0;
-        particles.written(|_, _, instance| { assert_eq!(instance.start[3], UNBORN); cleared += 1 });
-        assert_eq!(cleared, 4, "the cleared slots reach the GPU");
-        assert!(!particles.shown(0));
-        particles.apply(&[1.0]);
-        particles.step(&worlds(), Mat4::IDENTITY, 0.05);
-        assert_eq!(particles.alive(0), 4, "it plays from its start each time it turns on");
-    }
-
-    #[test]
-    fn a_particle_effect_sets_its_field() {
-        let menu = menu(json!([]), json!([
-            {"effect": {"particle": {"system": 0, "field": "rate"}}, "default": 0},
-            {"effect": {"particle": {"system": 0, "field": "material"}}, "default": 0},
-            {"effect": {"particle": {"system": 0, "field": "emission", "channel": 2}}, "default": 0},
-            {"effect": {"particle": {"system": 0, "field": "color", "end": "max", "channel": 1}}, "default": 1},
-            {"effect": {"particle": {"system": 7, "field": "rate"}}, "default": 0}
-        ]));
-        let mut particles = running(vec![system(json!({"duration": 10, "renderer": {"draw": true, "materials": [{"blend": "add"}, {"blend": "alpha"}]}}))], Some(&menu));
-        for _ in 0..10 {
-            particles.step(&worlds(), Mat4::IDENTITY, 0.1);
-        }
-        assert_eq!(particles.alive(0), 0, "the file's rate of zero");
-        particles.apply(&[30.0, 1.2, 0.5, 0.0, 9.0]);
-        for _ in 0..10 {
-            particles.step(&worlds(), Mat4::IDENTITY, 0.1);
-        }
-        assert!((29..=30).contains(&particles.alive(0)), "{}", particles.alive(0));
-        assert_eq!((particles.material(0).blend, particles.material(0).emission.z), (Blend::Alpha, srgb_to_linear(0.5)), "an sRGB value made linear");
-        let d = &particles.systems[0].definition;
-        assert_eq!((d.color.min[0].y, d.color.max[0].y), (1.0, 0.0), "only the end it names");
     }
 
     #[test]
@@ -1722,7 +1642,7 @@ mod tests {
         assert!(definition.systems[0].renderer.materials[0].legacy_tint, "a material tinting by _TintColor alone is a legacy one");
         assert_eq!(definition.bindings.properties[&node][tint].materials, vec![0], "a declared tint is animated on the material declaring it");
         assert_eq!(definition.systems[0].renderer.materials[0].color.w, 1.0, "a legacy shader doubles its tint");
-        let mut particles = Particles::new(definition, None);
+        let mut particles = Particles::new(definition);
         particles.births = std::time::Duration::MAX;
         let worlds = model.worlds(&model.rest());
         particles.apply_evaluated(&[(node, rate.to_owned(), 40.0)], &[(node, tint.to_owned(), 0.25)], &[], |_| true, |_| true);
@@ -1770,11 +1690,11 @@ mod tests {
         assert!(s.renderer.materials[0].untinted, "a toon material draws without the particle's colour");
         let node = s.node as u32;
         assert_eq!(definition.bindings.properties[&node]["EmissionModule.rateOverTime.scalar"].by, 2.0, "a rate runs at the simulation speed");
-        let mut particles = Particles::new(definition, None);
+        let mut particles = Particles::new(definition);
         particles.births = std::time::Duration::MAX;
         particles.apply_evaluated(&[(node, "EmissionModule.rateOverTime.scalar".to_owned(), 40.0)], &[], &[], |_| true, |_| false);
         assert_eq!(particles.system(0).rate.scale, [80.0; 2]);
-        let mut rest = Particles::new(definition, None);
+        let mut rest = Particles::new(definition);
         rest.births = std::time::Duration::MAX;
         let worlds = model.worlds(&model.rest());
         for _ in 0..30 {

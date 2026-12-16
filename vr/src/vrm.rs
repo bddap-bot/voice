@@ -1,28 +1,18 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
+use avatar_core::model::SourceFormat;
 use serde_json::Value;
 
 pub mod arms;
-pub mod constraint;
-pub mod contact;
 pub mod expressions;
 pub mod material_records;
 pub mod menu_records;
 pub mod particle_records;
 pub mod particles;
-pub mod spring;
-
-use expressions::Expressions;
-use spring::Rig;
+pub mod hands;
 
 const STANDING: &str = include_str!("../../docs/poses/standing.json");
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Version {
-    Zero,
-    One,
-}
 
 #[derive(Clone, Debug)]
 pub struct Image {
@@ -132,10 +122,6 @@ struct Mesh {
     weights: Vec<f32>,
 }
 
-struct Expression {
-    binds: Vec<(usize, usize, f32)>,
-    binary: bool,
-}
 
 /// How far a gaze angle (degrees) turns an eye: its bone's degrees, or its expression's weight.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,11 +136,69 @@ impl RangeMap {
     }
 }
 
+impl LookAt {
+    fn still() -> LookAt {
+        let none = RangeMap { input: 90.0, output: 0.0 };
+        LookAt { moves: false, offset: Vec3::ZERO, inner: none, outer: none, down: none, up: none }
+    }
+}
+
+/// A gaze angle's full turn of the eyes: VRM's bone look-at maps 90° of gaze to its output, which the importer keeps as the descriptor's turns.
+const GAZE_RANGE: f32 = 90.0;
+
+/// A figure imported from a VRM file's faces, from the clip the importer made of each of its expressions: their blendshape binds by name, and those
+/// beyond the VRM presets, which are the figure's own.
+fn imported_expressions(avatar: &avatar_core::Avatar) -> (HashMap<String, Vec<(usize, usize, f32)>>, Vec<String>) {
+    let mut expressions = HashMap::new();
+    let mut own = Vec::new();
+    for clip in &avatar.model.clips {
+        let mut binds: Vec<(usize, usize, f32)> = Vec::new();
+        for curve in &clip.curves {
+            let avatar_core::model::Binding::BlendShape { node, name } = &curve.binding else { continue };
+            let Some((mesh, target)) = crate::evaluated::morph_target(avatar, node.0 as usize, name) else { continue };
+            let weight = curve.curve.keys.first().map_or(0.0, |key| key.value / 100.0);
+            if !binds.iter().any(|&(at, of, _)| (at, of) == (mesh, target)) {
+                binds.push((mesh, target, weight));
+            }
+        }
+        if binds.is_empty() {
+            continue;
+        }
+        if !PRESETS.contains(&clip.name.to_lowercase().as_str()) {
+            own.push(clip.name.clone());
+        }
+        expressions.insert(clip.name.clone(), binds);
+    }
+    (expressions, own)
+}
+
+/// A figure imported from a VRM file's eye look: the descriptor's turns of each eye at the edge of its range, where the eyes look from beside the head.
+fn imported_look_at(avatar: &avatar_core::Avatar, nodes: &[Node], humanoid: &Bones<usize>) -> LookAt {
+    let mut look = LookAt::still();
+    let world = |node: usize| std::iter::successors(Some(node), |&node| nodes[node].parent).fold(Mat4::IDENTITY, |below, node| Mat4::from_scale_rotation_translation(nodes[node].scale, nodes[node].rotation, nodes[node].translation) * below);
+    if let Some(head) = humanoid.get("head") {
+        look.offset = world(head).inverse().transform_point3(Vec3::from(avatar.model.descriptor.view_position));
+    }
+    let Some(eyes) = &avatar.model.descriptor.eyes.look else { return look };
+    let turned = |straight: &avatar_core::model::EyeRotations, turned: &avatar_core::model::EyeRotations, left: bool| {
+        let pick = |rotations: &avatar_core::model::EyeRotations| Quat::from_array(if left { rotations.left } else { rotations.right });
+        RangeMap { input: GAZE_RANGE, output: pick(straight).angle_between(pick(turned)).to_degrees() }
+    };
+    // An eye turns outward by `outer`, toward the nose by `inner`: the left eye outward is a look to the figure's left, the right eye's to its right.
+    let left = eyes.left_eye.is_some();
+    let (outward, inward) = if left { (&eyes.left, &eyes.right) } else { (&eyes.right, &eyes.left) };
+    look.outer = turned(&eyes.straight, outward, left);
+    look.inner = turned(&eyes.straight, inward, left);
+    look.up = turned(&eyes.straight, &eyes.up, left);
+    look.down = turned(&eyes.straight, &eyes.down, left);
+    look.moves = humanoid.get("leftEye").is_some() || humanoid.get("rightEye").is_some();
+    look
+}
+
 #[derive(Clone, Debug)]
 struct LookAt {
     /// Whether the figure has eyes the settings can move.
     moves: bool,
-    expression: bool,
     offset: Vec3,
     inner: RangeMap,
     outer: RangeMap,
@@ -205,33 +249,33 @@ pub struct Reach {
 }
 
 pub struct Model {
-    pub version: Version,
     nodes: Vec<Node>,
     meshes: Vec<Mesh>,
     skins: Vec<Skin>,
     pub materials: Vec<Material>,
     pub images: Vec<Image>,
     humanoid: Bones<usize>,
-    expressions: HashMap<String, Expression>,
+    /// Each face's blendshape binds by name: mesh, morph target and weight.
+    expressions: HashMap<String, Vec<(usize, usize, f32)>>,
     /// The expressions the file names beyond the VRM presets, as it orders them.
     own: Vec<String>,
     look_at: LookAt,
     rest_turns: Vec<Quat>,
     rest_hips: Option<Vec3>,
     rest: Pose,
-    rig: Rig,
-    constraints: Vec<constraint::Constraint>,
     pub particles: particles::Definition,
     pub program: Option<ObjectProgram>,
     /// Whether the object's parts spread apart when the pointer pushes deep into it.
     pub spreads: bool,
-    pub menu: Option<Expressions>,
     /// An exporter file's expression menu, whose parameters the core's evaluator holds.
     pub controls: Option<menu_records::Controls>,
     /// An exporter file's looks, each material's own, which its materials name by `Material::look`.
     pub looks: Option<expressions::Looks>,
-    /// An exporter file, whose renderers the core's evaluator shows and hides: every one is drawn switchable.
+    /// An exporter file, or a VRM file through the core's VRM importer, whose renderers the core's evaluator shows and hides: every one is
+    /// drawn switchable.
     pub exporter: bool,
+    /// Read from a VRM file through the core's VRM importer.
+    pub imported: bool,
     /// The arm spread the file carries, or why it carries none this host may wear: the overlay refuses the figure then.
     pub arms: Result<arms::Spread, String>,
 }
@@ -350,17 +394,19 @@ const UNSEEN_TURN: f32 = 1e-3;
 pub struct Surface {
     pub hue: [f32; 4],
     pub color: [f32; 4],
-    /// The menu's tone by `expressions::Tone::channel`, at rest (1, 0, 0, 1): Poiyomi's under the hue mask's alpha, blue
-    /// and green, lilToon's saturation scale under its red, as lilToon's own mask is.
+    /// The tone, at rest (1, 0, 0, 1): Poiyomi's gamma, saturation and brightness offsets under the hue mask's alpha,
+    /// blue and green, lilToon's saturation scale under its red, as lilToon's own mask is.
     pub tone: [f32; 4],
-    /// Each animated look field's value by slot, a row per `expressions::Field`; the material's own where its bit in
-    /// `animated` (row * 4 + slot) is clear.
-    pub look: [[f32; 4]; expressions::FIELDS],
+    /// Each animated look field's value by slot, a row per field the shader names from `DECAL` to `BRIGHTNESS`; the
+    /// material's own where its bit in `animated` (row * 4 + slot) is clear.
+    pub look: [[f32; 4]; LOOK_FIELDS],
     pub animated: [u32; 4],
 }
 
+const LOOK_FIELDS: usize = 18;
+
 impl Default for Surface {
-    fn default() -> Self { Self { hue: [0.0; 4], color: [1.0, 1.0, 1.0, 0.0], tone: [1.0, 0.0, 0.0, 1.0], look: [[0.0; 4]; expressions::FIELDS], animated: [0; 4] } }
+    fn default() -> Self { Self { hue: [0.0; 4], color: [1.0, 1.0, 1.0, 0.0], tone: [1.0, 0.0, 0.0, 1.0], look: [[0.0; 4]; LOOK_FIELDS], animated: [0; 4] } }
 }
 
 pub struct Skinned {
@@ -376,11 +422,7 @@ pub struct Skinned {
     stamps: Vec<u32>,
     stamp: u32,
     spans: HashMap<usize, std::ops::Range<usize>>,
-    regions: HashMap<(usize, [u32; 4]), usize>,
     pub surfaces: Vec<Surface>,
-    uvs: Vec<[f32; 2]>,
-    moved: HashMap<usize, [f32; 4]>,
-    retextured: Vec<u32>,
 }
 
 #[derive(Clone, Default)]
@@ -389,8 +431,6 @@ pub struct Pose {
     translations: Vec<Vec3>,
     scales: Vec<Vec3>,
     pub weights: Weights,
-    /// The weights clips give constraints, by constrained node, over the weights the file saves.
-    constraint_weights: HashMap<usize, f32>,
 }
 
 /// Each mesh's blendshape weights, indexed by mesh, in one buffer.
@@ -528,8 +568,6 @@ struct Document<'a> {
     json: Value,
     binary: &'a [u8],
     object: bool,
-    /// An exporter file's images are whatever its textures were: PNG or JPEG.
-    exporter: bool,
     unstored: std::cell::Cell<usize>,
 }
 
@@ -594,52 +632,9 @@ fn index(value: &Value) -> Option<usize> {
     value.as_u64().map(|value| value as usize)
 }
 
-/// VRM 1.0's preset names and VRM 0.x's, lowercased: a custom expression of one of these names is no expression of the figure's own.
-const PRESETS: &[&str] = &["aa", "ih", "ou", "ee", "oh", "happy", "angry", "sad", "relaxed", "surprised", "neutral", "blink", "blinkleft", "blinkright", "lookup", "lookdown", "lookleft", "lookright", "joy", "sorrow", "fun"];
-
-fn expression_one(name: &str) -> &str {
-    match name {
-        "a" => "aa",
-        "i" => "ih",
-        "u" => "ou",
-        "e" => "ee",
-        "o" => "oh",
-        "joy" => "happy",
-        "sorrow" => "sad",
-        "fun" => "relaxed",
-        "blink_l" => "blinkLeft",
-        "blink_r" => "blinkRight",
-        "lookleft" => "lookLeft",
-        "lookright" => "lookRight",
-        "lookup" => "lookUp",
-        "lookdown" => "lookDown",
-        name => name,
-    }
-}
-
-/// Read as three-vrm reads it, raising a tiny input to its minimum.
-fn range_map(input: Option<&Value>, output: Option<&Value>, fallback: f32) -> RangeMap {
-    RangeMap { input: input.map_or(90.0, |value| number(value, 90.0)).max(0.01), output: output.map_or(fallback, |value| number(value, fallback)) }
-}
-
-fn look_at(version: Version, extensions: &Value) -> LookAt {
-    match version {
-        Version::One => {
-            let look = &extensions["VRMC_vrm"]["lookAt"];
-            let expression = look["type"].as_str() == Some("expression");
-            let map = |key: &str| range_map(look[key].get("inputMaxValue"), look[key].get("outputScale"), if expression { 1.0 } else { 10.0 });
-            LookAt { moves: look.is_object(), expression, offset: Vec3::from(floats(&look["offsetFromHeadBone"], [0.0, 0.06, 0.0])), inner: map("rangeMapHorizontalInner"), outer: map("rangeMapHorizontalOuter"), down: map("rangeMapVerticalDown"), up: map("rangeMapVerticalUp") }
-        }
-        Version::Zero => {
-            let look = &extensions["VRM"]["firstPerson"];
-            let expression = look["lookAtTypeName"].as_str() == Some("BlendShape");
-            let map = |key: &str| range_map(look[key].get("xRange"), look[key].get("yRange"), if expression { 1.0 } else { 10.0 });
-            let offset = &look["firstPersonBoneOffset"];
-            let offset = if offset.is_object() { Vec3::new(number(&offset["x"], 0.0), number(&offset["y"], 0.06), -number(&offset["z"], 0.0)) } else { Vec3::new(0.0, 0.06, 0.0) };
-            LookAt { moves: look.is_object(), expression, offset, inner: map("lookAtHorizontalInner"), outer: map("lookAtHorizontalOuter"), down: map("lookAtVerticalDown"), up: map("lookAtVerticalUp") }
-        }
-    }
-}
+/// VRM 1.0's preset names, lowercased, which the core's importer gives VRM 0.x's presets too: a custom expression of one of these names is no
+/// expression of the figure's own.
+const PRESETS: &[&str] = &["aa", "ih", "ou", "ee", "oh", "happy", "angry", "sad", "relaxed", "surprised", "neutral", "blink", "blinkleft", "blinkright", "lookup", "lookdown", "lookleft", "lookright"];
 
 /// Area-weighted vertex normals, for a primitive that carries none.
 fn smooth_normals(positions: &[Vec3], indices: &[u32]) -> Vec<Vec3> {
@@ -791,83 +786,19 @@ impl Document<'_> {
 
     fn image(&self, image: usize) -> Result<Image, String> {
         let entry = &self.json["images"][image];
-        if self.object || self.exporter {
-            let (bytes, _) = self.view(index(&entry["bufferView"]).ok_or("image without bufferView")?)?;
-            let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|error| format!("image {image}: {error}"));
-            let (width, height) = reader()?.into_dimensions().map_err(|error| format!("image {image}: {error}"))?;
-            if self.object && width.max(height) > OBJECT_TEXTURE {
-                return Err(format!("image {image} is {width}x{height}, over {OBJECT_TEXTURE} on a side"));
-            }
-            let rgba = reader()?.decode().map_err(|error| format!("image {image}: {error}"))?.into_rgba8();
-            return Ok(Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() });
-        }
-        if entry["mimeType"].as_str() != Some("image/webp") {
-            return Err(format!("image {image} is {}, but rendered textures are packed as lossless WebP", entry["mimeType"]));
-        }
         let (bytes, _) = self.view(index(&entry["bufferView"]).ok_or("image without bufferView")?)?;
-        let mut decoder = image_webp::WebPDecoder::new(std::io::Cursor::new(bytes)).map_err(|error| format!("image {image}: {error}"))?;
-        let (width, height) = decoder.dimensions();
-        let mut pixels = vec![0; decoder.output_buffer_size().ok_or("image too large")?];
-        decoder.read_image(&mut pixels).map_err(|error| format!("image {image}: {error}"))?;
-        let rgba = if decoder.has_alpha() { pixels } else { pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect() };
-        Ok(Image { width, height, rgba })
+        let reader = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().map_err(|error| format!("image {image}: {error}"));
+        let (width, height) = reader()?.into_dimensions().map_err(|error| format!("image {image}: {error}"))?;
+        if self.object && width.max(height) > OBJECT_TEXTURE {
+            return Err(format!("image {image} is {width}x{height}, over {OBJECT_TEXTURE} on a side"));
+        }
+        let rgba = reader()?.decode().map_err(|error| format!("image {image}: {error}"))?.into_rgba8();
+        Ok(Image { width: rgba.width(), height: rgba.height(), rgba: rgba.into_raw() })
     }
 
     fn texture_image(&self, texture: &Value) -> Option<usize> {
         let texture = &self.json["textures"][index(texture)?];
         index(&texture["extensions"]["EXT_texture_webp"]["source"]).or_else(|| index(&texture["source"]))
-    }
-}
-
-fn material_zero(document: &Document, material: &Value, properties: &Value) -> Material {
-    if properties["shader"].as_str() != Some("VRM/MToon") {
-        return material_one(document, material);
-    }
-    let float = |name: &str, fallback| number(&properties["floatProperties"][name], fallback);
-    let color = |name: &str| {
-        let fallback = if name == "_OutlineColor" { [0.0, 0.0, 0.0, 1.0] } else { [1.0; 4] };
-        let [r, g, b, a] = floats(&properties["vectorProperties"][name], fallback);
-        [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a]
-    };
-    let texture = |name: &str| document.texture_image(&properties["textureProperties"][name]);
-    let shade_shift = float("_ShadeShift", 0.0);
-    let shading_toony = shade_shift.mul_add(0.5, 0.5) * (1.0 - float("_ShadeToony", 0.9)) + float("_ShadeToony", 0.9);
-    let keyword = |name: &str| properties["keywordMap"][name].as_bool() == Some(true);
-    let alpha = if keyword("_ALPHABLEND_ON") {
-        Alpha::Blend
-    } else if keyword("_ALPHATEST_ON") {
-        Alpha::Cutout(float("_Cutoff", 0.5))
-    } else {
-        Alpha::Opaque
-    };
-    let [r, g, b, _] = color("_ShadeColor");
-    let width = match float("_OutlineWidthMode", 0.0) as i32 {
-        1 => Some(OutlineWidth::World),
-        2 => Some(OutlineWidth::Screen),
-        _ => None,
-    };
-    let [outline_r, outline_g, outline_b, _] = color("_OutlineColor");
-    Material {
-        base: color("_Color"),
-        base_image: texture("_MainTex"),
-        shade: [r, g, b],
-        shade_image: texture("_ShadeTexture"),
-        alpha,
-        depth_write: alpha != Alpha::Blend || float("_ZWrite", 0.0) == 1.0,
-        cull: if float("_CullMode", 2.0) as i32 == 0 { Cull::None } else { Cull::Back },
-        shading_shift: -shade_shift - (1.0 - shading_toony),
-        shading_toony,
-        equalization: 1.0 - float("_IndirectLightIntensity", 0.1),
-        queue: properties["renderQueue"].as_i64().map_or(2000, |queue| queue as i32),
-        outline: width.map(|width| Outline {
-            width,
-            factor: 0.01 * float("_OutlineWidth", 0.0),
-            width_image: texture("_OutlineWidthTexture"),
-            color: [outline_r, outline_g, outline_b],
-            lighting_mix: if float("_OutlineColorMode", 0.0) as i32 == 1 { float("_OutlineLightingMix", 1.0) } else { 0.0 },
-            layered: false,
-        }),
-        own: None,
     }
 }
 
@@ -971,7 +902,83 @@ fn material_record(document: &Document, material: &Value, record: &avatar_core::
         avatar_core::model::Cull::Back => Cull::Back,
         avatar_core::model::Cull::Front => Cull::Front,
     };
-    Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback }
+    let drawn = Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback };
+    match record.shader {
+        avatar_core::model::ShaderFamily::Mtoon => mtoon(document, record, drawn),
+        _ => drawn,
+    }
+}
+
+/// An MToon record's shade and outline: VRM 1.0's `VRM10/MToon10` properties, or the `VRM/MToon` ones a VRM 0.x file saved.
+fn mtoon(document: &Document, record: &avatar_core::model::Material, material: Material) -> Material {
+    use avatar_core::model::MaterialProperty;
+    let float = |name: &str, fallback: f32| match record.property(name) {
+        Some(MaterialProperty::Float(value)) => *value,
+        Some(MaterialProperty::Int(value)) => *value as f32,
+        _ => fallback,
+    };
+    let colour = |name: &str, fallback: [f32; 3]| match record.property(name) {
+        Some(MaterialProperty::Color(colour)) => [0, 1, 2].map(|at| srgb_to_linear(colour[at])),
+        _ => fallback,
+    };
+    let texture = |name: &str| match record.property(name) {
+        Some(MaterialProperty::Texture(texture)) => texture.texture.and_then(|texture| document.texture_image(&Value::from(texture.0))),
+        _ => None,
+    };
+    let width = match float("_OutlineWidthMode", 0.0) as i32 {
+        1 => Some(OutlineWidth::World),
+        2 => Some(OutlineWidth::Screen),
+        _ => None,
+    };
+    if record.version.as_deref() == Some("0.x") {
+        let shade_shift = float("_ShadeShift", 0.0);
+        let shading_toony = shade_shift.mul_add(0.5, 0.5) * (1.0 - float("_ShadeToony", 0.9)) + float("_ShadeToony", 0.9);
+        return Material {
+            shade: colour("_ShadeColor", [1.0; 3]),
+            shade_image: texture("_ShadeTexture"),
+            shading_shift: -shade_shift - (1.0 - shading_toony),
+            shading_toony,
+            equalization: 1.0 - float("_IndirectLightIntensity", 0.1),
+            outline: width.map(|width| Outline {
+                width,
+                factor: 0.01 * float("_OutlineWidth", 0.0),
+                width_image: texture("_OutlineWidthTexture"),
+                color: colour("_OutlineColor", [0.0; 3]),
+                lighting_mix: if float("_OutlineColorMode", 0.0) as i32 == 1 { float("_OutlineLightingMix", 1.0) } else { 0.0 },
+                layered: false,
+            }),
+            ..material
+        };
+    }
+    Material {
+        shade: colour("_ShadeColor", [0.0; 3]),
+        shade_image: texture("_ShadeTex"),
+        shading_shift: float("_ShadingShiftFactor", 0.0),
+        shading_toony: float("_ShadingToonyFactor", 0.9),
+        equalization: float("_GiEqualization", 0.9),
+        outline: width.map(|width| Outline {
+            width,
+            factor: float("_OutlineWidth", 0.0),
+            width_image: texture("_OutlineWidthTex"),
+            color: colour("_OutlineColor", [0.0; 3]),
+            lighting_mix: float("_OutlineLightingMix", 1.0),
+            layered: false,
+        }),
+        ..material
+    }
+}
+
+fn is_vrm(json: &Value) -> bool {
+    ["VRM", "VRMC_vrm"].iter().any(|name| json["extensions"].get(name).is_some())
+}
+
+/// A figure file as the core's model: an exporter file as it holds it, a VRM file through the core's VRM importer.
+pub fn core_avatar(bytes: &[u8]) -> Result<avatar_core::Avatar, String> {
+    let (json, _) = chunks(bytes)?;
+    if is_vrm(&json) {
+        return avatar_core::vrm::import(bytes).map_err(|error| format!("the core's VRM importer: {error}"));
+    }
+    avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))
 }
 
 impl Model {
@@ -992,31 +999,31 @@ impl Model {
     fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
         let (text, binary) = glb(bytes)?;
         let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
-        let exported = match json["extensions"].get(EXPORTER) {
-            Some(_) if !object => Some(avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?),
+        let vrm = is_vrm(&json);
+        let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(&json, text, binary) };
+        let exported = match object {
+            false if vrm || json["extensions"].get(EXPORTER).is_some() => Some(core_avatar(bytes)?),
             _ => None,
         };
         let exporter = exported.as_ref().map(|avatar| &avatar.model);
-        let document = Document { json, binary, object, exporter: exporter.is_some(), unstored: Default::default() };
+        let (json, binary) = match &exported {
+            Some(avatar) if vrm => (Value::Object(avatar.gltf.clone()), avatar.bin.as_slice()),
+            _ => (json, binary),
+        };
+        let document = Document { json, binary, object, unstored: Default::default() };
         let json = &document.json;
         let extensions = &json["extensions"];
-        let (version, humanoid): (Version, Bones<usize>) = if let Some(avatar) = &exporter {
+        let humanoid: Bones<usize> = if let Some(avatar) = &exporter {
             let name = |bone: &avatar_core::model::HumanBodyBone| {
                 let unity = serde_json::to_value(bone).ok()?.as_str()?.to_owned();
                 let mut letters = unity.chars();
                 Bone::named(&bone_one(&letters.next()?.to_lowercase().chain(letters).collect::<String>()))
             };
-            (Version::One, avatar.humanoid.bones.iter().filter_map(|(bone, human)| Some((name(bone)?, human.node.0 as usize))).collect())
-        } else if let Some(vrm) = extensions.get("VRMC_vrm") {
-            let bones = vrm["humanoid"]["humanBones"].as_object().ok_or("VRMC_vrm without humanBones")?;
-            (Version::One, bones.iter().filter_map(|(name, bone)| Some((Bone::named(name)?, index(&bone["node"])?))).collect())
-        } else if let Some(vrm) = extensions.get("VRM") {
-            let bones = vrm["humanoid"]["humanBones"].as_array().ok_or("VRM without humanBones")?;
-            (Version::Zero, bones.iter().filter_map(|bone| Some((Bone::named(&bone_one(bone["bone"].as_str()?))?, index(&bone["node"])?))).collect())
+            avatar.humanoid.bones.iter().filter_map(|(bone, human)| Some((name(bone)?, human.node.0 as usize))).collect()
         } else if object {
-            (Version::One, Bones::default())
+            Bones::default()
         } else {
-            return Err("file is not a VRM puppet".into());
+            return Err("file is neither a VRM puppet nor an exporter file".into());
         };
 
         let empty = Vec::new();
@@ -1145,14 +1152,12 @@ impl Model {
             }
         }
 
-        let properties = &extensions["VRM"]["materialProperties"];
         let mut materials: Vec<Material> = list("materials")
             .iter()
             .enumerate()
-            .map(|(at, material)| match (&exporter, version) {
-                (Some(avatar), _) => avatar.materials.get(at).map_or_else(|| material_one(&document, material), |record| material_record(&document, material, record)),
-                (None, Version::Zero) => material_zero(&document, material, &properties[at]),
-                (None, Version::One) => material_one(&document, material),
+            .map(|(at, material)| match exporter.and_then(|avatar| avatar.materials.get(at)) {
+                Some(record) => material_record(&document, material, record),
+                None => material_one(&document, material),
             })
             .collect();
         let fallback = materials.len();
@@ -1227,57 +1232,25 @@ impl Model {
                 outline.width_image = outline.width_image.map(|image| decoded[&image]);
             }
         }
-        let mut expressions = HashMap::new();
-        let mut own = Vec::new();
-        match version {
-            Version::One => {
-                for kind in ["preset", "custom"] {
-                    for (name, expression) in extensions["VRMC_vrm"]["expressions"][kind].as_object().into_iter().flatten() {
-                        let binds = expression["morphTargetBinds"].as_array().unwrap_or(&empty).iter().filter_map(|bind| Some((nodes.get(index(&bind["node"])?)?.mesh?, index(&bind["index"])?, number(&bind["weight"], 0.0)))).collect();
-                        if kind == "custom" && !PRESETS.contains(&name.to_lowercase().as_str()) {
-                            own.push(name.clone());
-                        }
-                        expressions.entry(name.clone()).or_insert(Expression { binds, binary: expression["isBinary"].as_bool() == Some(true) });
-                    }
-                }
+        let (expressions, own, look_at) = match exported.as_ref().filter(|avatar| matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1)) {
+            Some(avatar) => {
+                let (expressions, own) = imported_expressions(avatar);
+                (expressions, own, imported_look_at(avatar, &nodes, &humanoid))
             }
-            Version::Zero => {
-                for group in extensions["VRM"]["blendShapeMaster"]["blendShapeGroups"].as_array().into_iter().flatten() {
-                    let preset = group["presetName"].as_str().filter(|name| !name.is_empty() && *name != "unknown");
-                    let Some(name) = preset.map(|name| expression_one(name).to_owned()).or_else(|| group["name"].as_str().map(str::to_owned)) else { continue };
-                    let binds = group["binds"].as_array().unwrap_or(&empty).iter().filter_map(|bind| Some((index(&bind["mesh"])?, index(&bind["index"])?, number(&bind["weight"], 0.0) / 100.0))).collect();
-                    if preset.is_none() && !PRESETS.contains(&name.to_lowercase().as_str()) && !expressions.contains_key(&name) {
-                        own.push(name.clone());
-                    }
-                    expressions.entry(name).or_insert(Expression { binds, binary: group["isBinary"].as_bool() == Some(true) });
-                }
-            }
-        }
-        for expression in expressions.values_mut() {
-            expression.binds.retain(|&(mesh, target, _)| meshes.get(mesh).is_some_and(|mesh| target < mesh.weights.len()));
-        }
-        own.retain(|name| !expressions[name].binds.is_empty());
-        let mut look_at = look_at(version, extensions);
-        look_at.moves &= if look_at.expression {
-            ["lookLeft", "lookRight", "lookUp", "lookDown"].iter().any(|name| expressions.get(*name).is_some_and(|expression| !expression.binds.is_empty()))
-        } else {
-            humanoid.get("leftEye").is_some() || humanoid.get("rightEye").is_some()
+            None => (HashMap::new(), Vec::new(), LookAt::still()),
         };
-        let rig = Rig::parse(version, extensions, &nodes, &children);
-        let constraints = constraint::parse(extensions.get(constraint::EXTENSION), nodes.len())?;
-        let particles = match &exporter {
+        let particles = match exporter.filter(|_| !vrm) {
             Some(avatar) => {
                 let locals: Vec<Mat4> = nodes.iter().map(|node| Mat4::from_scale_rotation_translation(node.scale, node.rotation, node.translation)).collect();
                 let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent).collect();
                 let (extension, bindings) = particle_records::read(avatar, &locals, &parents, &|mesh| particle_mesh(&meshes, mesh), &|texture| document.texture_image(&Value::from(texture)));
-                particles::parse(Some(&extension), nodes.len(), list("images").len(), |image| document.image(image)).map(|definition| particles::Definition { bindings, ..definition })
+                particles::parse(Some(&extension), nodes.len(), list("images").len(), |image| document.image(image)).map(|definition| particles::Definition { bindings, ..definition }).unwrap_or_else(|error| {
+                    tracing::warn!("particle systems: {error}; the avatar draws none");
+                    particles::Definition::default()
+                })
             }
-            None => particles::parse(extensions.get(particles::EXTENSION), nodes.len(), list("images").len(), |image| document.image(image)),
-        }
-        .unwrap_or_else(|error| {
-            tracing::warn!("particle systems: {error}; the avatar draws none");
-            particles::Definition::default()
-        });
+            None => particles::Definition::default(),
+        };
         let program = match &extensions[PROGRAM] {
             Value::Null => None,
             program if object => {
@@ -1287,31 +1260,18 @@ impl Model {
             _ => None,
         };
         let spreads = object && extensions[SPREAD].is_object();
-        let menu = match extensions.get(expressions::EXTENSION) {
-            Some(value) => {
-                let mut menu = Expressions::parse(value)?;
-                menu.read_layers(|image| document.image(image))?;
-                Some(menu)
-            }
-            None => None,
-        };
-        if let Some(menu) = &menu {
-            menu.check(nodes.len(), &meshes)?;
-        }
-        if let Some(layer) = menu.as_ref().and_then(|menu| menu.looks.as_ref()?.outline.as_ref()) {
-            let image = images.len();
-            images.push(Texels::Made(layer.image.clone()));
-            for (material, json) in materials.iter_mut().zip(list("materials")) {
-                if json["extras"]["outline"].as_bool() == Some(true) {
-                    material.outline = Some(Outline { width: OutlineWidth::World, factor: layer.width, width_image: Some(image), color: [1.0; 3], lighting_mix: 0.0, layered: true });
-                }
-            }
-        }
-        let controls = exporter.map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
+        let controls = exporter.filter(|avatar| !avatar.menu.controls.is_empty()).map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
             document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a menu icon: {error}")).ok())
         }));
         let mut worn = None;
+        // A VRM file's MToon and glTF materials draw no look beyond their records' shade and outline.
         let looks = match &exported {
+            Some(avatar) if vrm => {
+                if moved {
+                    worn = Some((material_records::at_rest(avatar), humanoid.iter().map(|(_, node)| node).collect::<Vec<usize>>()));
+                }
+                None
+            }
             Some(avatar) => {
                 let built = material_records::at_rest(avatar);
                 let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
@@ -1354,19 +1314,13 @@ impl Model {
             Texels::Undecoded(image) => document.image(image),
             Texels::Made(image) => Ok(image),
         }).collect::<Result<Vec<Image>, String>>()?;
-        let arms = if object { Err("an object has no arms".to_owned()) } else { arms::parse(json, text, document.binary) };
-        let mut model = Model { version, nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), rig, constraints, particles, program, spreads, menu, controls, looks, exporter: exporter.is_some(), arms };
+        let mut model = Model { nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), particles, program, spreads, controls, looks, exporter: exporter.is_some(), imported: vrm, arms };
         model.settle_rest();
         let worn = match (worn, exported) {
             (Some((built, humanoid)), Some(avatar)) => Some(crate::evaluated::Unbuilt::new(avatar, built, humanoid)?),
             _ => None,
         };
         Ok((model, worn))
-    }
-
-    /// The looks its materials draw: an exporter file's own, else those the menu lays over the atlas.
-    pub fn looks(&self) -> Option<&expressions::Looks> {
-        self.looks.as_ref().or_else(|| self.menu.as_ref()?.looks.as_ref())
     }
 
     pub fn worlds(&self, pose: &Pose) -> Vec<Mat4> {
@@ -1438,7 +1392,7 @@ impl Model {
         let distance = |(hand, [upper, ..]): &(Hand, [usize; 3])| at(&worlds, *upper).distance(target) - if held == Some(*hand) { HAND_HELD } else { 0.0 };
         let (hand, [upper, lower, end]) = [Hand::Right, Hand::Left].into_iter().filter_map(arm).min_by(|a, b| distance(a).total_cmp(&distance(b)))?;
         let outward = hand.outward();
-        let body = |worlds: &[Mat4]| spine.last().map_or(self.facing(), |&node| self.frame(worlds, node));
+        let body = |worlds: &[Mat4]| spine.last().map_or(Quat::IDENTITY, |&node| self.frame(worlds, node));
         let azimuth = |ahead: Vec3| {
             let azimuth = (outward * ahead.x).atan2(ahead.z);
             if azimuth < (ARM_ACROSS + ARM_OUT) / 2.0 - std::f32::consts::PI { azimuth + std::f32::consts::TAU } else { azimuth }
@@ -1475,11 +1429,7 @@ impl Model {
             .iter()
             .filter_map(|(name, bone)| {
                 let [x, y, z, w] = floats(&bone["rotation"], [0.0, 0.0, 0.0, 1.0]);
-                let rotation = match self.version {
-                    Version::Zero => Quat::from_xyzw(x, y, z, w),
-                    Version::One => Quat::from_xyzw(-x, y, -z, w),
-                };
-                Some((Bone::named(&bone_one(name))?, rotation))
+                Some((Bone::named(&bone_one(name))?, Quat::from_xyzw(-x, y, -z, w)))
             })
             .collect();
         Humanoid { rotations, hips: None }
@@ -1491,7 +1441,7 @@ impl Model {
 
     /// Takes what posing reads of the rest pose from the nodes as they stand.
     fn settle_rest(&mut self) {
-        self.rest = Pose { rotations: self.nodes.iter().map(|node| node.rotation).collect(), translations: self.nodes.iter().map(|node| node.translation).collect(), scales: self.nodes.iter().map(|node| node.scale).collect(), weights: Weights::new(self.meshes.iter().map(|mesh| mesh.weights.as_slice())), constraint_weights: HashMap::new() };
+        self.rest = Pose { rotations: self.nodes.iter().map(|node| node.rotation).collect(), translations: self.nodes.iter().map(|node| node.translation).collect(), scales: self.nodes.iter().map(|node| node.scale).collect(), weights: Weights::new(self.meshes.iter().map(|mesh| mesh.weights.as_slice())) };
         let worlds = self.worlds(&self.rest);
         self.rest_turns = worlds.iter().map(rotation).collect();
         self.rest_hips = self.humanoid.at(Bone::HIPS).map(|hips| worlds[hips].w_axis.truncate());
@@ -1538,7 +1488,7 @@ impl Model {
             let Some(node) = self.humanoid.at(bone) else { continue };
             let parent = parent_rotation(node);
             let normalized = match bone.name().strip_suffix("UpperArm") {
-                Some(side) if spread != 0.0 => normalized * arms::turn(self.version, side, spread),
+                Some(side) if spread != 0.0 => normalized * arms::turn(side, spread),
                 _ => normalized,
             };
             pose.rotations[node] = (parent.inverse() * normalized * parent * self.nodes[node].rotation).normalize();
@@ -1555,19 +1505,15 @@ impl Model {
         self.own.clone()
     }
 
-    pub fn express(&self, pose: &mut Pose, name: &str, weight: f32) {
-        let Some(expression) = self.expressions.get(name) else { return };
-        let weight = if expression.binary { if weight > 0.5 { 1.0 } else { 0.0 } } else { weight };
-        for &(mesh, target, bind) in &expression.binds {
-            pose.weights[mesh][target] += weight * bind;
-        }
+    /// Whether it draws faces of its own by name: a figure imported from a VRM file, whose moods, blink and mouth are its expressions.
+    pub fn has_faces(&self) -> bool {
+        !self.expressions.is_empty()
     }
 
-    /// VRM 0 figures face -Z.
-    pub fn facing(&self) -> Quat {
-        match self.version {
-            Version::Zero => Quat::from_rotation_y(std::f32::consts::PI),
-            Version::One => Quat::IDENTITY,
+    pub fn express(&self, pose: &mut Pose, name: &str, weight: f32) {
+        let Some(binds) = self.expressions.get(name) else { return };
+        for &(mesh, target, bind) in binds {
+            pose.weights[mesh][target] += weight * bind;
         }
     }
 
@@ -1579,7 +1525,7 @@ impl Model {
 
     /// A bone's frame: +Z ahead, +Y up, +X to the figure's left, in model space.
     fn frame(&self, worlds: &[Mat4], node: usize) -> Quat {
-        rotation(&worlds[node]) * self.rest_turns[node].inverse() * self.facing()
+        rotation(&worlds[node]) * self.rest_turns[node].inverse()
     }
 
     /// The gaze angles, radians, at which the eyes stop following: sideways, up and down.
@@ -1588,7 +1534,7 @@ impl Model {
         if !look.moves {
             return [0.0; 3];
         }
-        let sideways = if look.expression { look.outer.input } else { look.inner.input.min(look.outer.input) };
+        let sideways = look.inner.input.min(look.outer.input);
         [sideways, look.up.input, look.down.input].map(f32::to_radians)
     }
 
@@ -1605,37 +1551,18 @@ impl Model {
     /// Turns the eyes `yaw` degrees toward the figure's left and `pitch` degrees up through the look-at range maps, the up map for an upward gaze as the maps are named (three-vrm's bone applier swaps them).
     pub fn turn_eyes(&self, pose: &mut Pose, yaw: f32, pitch: f32) {
         let look = &self.look_at;
-        if look.expression {
-            self.express(pose, "lookLeft", look.outer.map(yaw));
-            self.express(pose, "lookRight", look.outer.map(-yaw));
-            self.express(pose, "lookUp", look.up.map(pitch));
-            self.express(pose, "lookDown", look.down.map(-pitch));
-            return;
-        }
         let vertical = if pitch >= 0.0 { -look.up.map(pitch) } else { look.down.map(-pitch) };
         for (bone, leftward, rightward) in [("leftEye", look.outer, look.inner), ("rightEye", look.inner, look.outer)] {
             let Some(node) = self.humanoid.get(bone) else { continue };
             let horizontal = if yaw >= 0.0 { leftward.map(yaw) } else { -rightward.map(-yaw) };
             let turn = Quat::from_rotation_y(horizontal.to_radians()) * Quat::from_rotation_x(vertical.to_radians());
-            let normalized = self.facing() * turn * self.facing().inverse();
             let parent = self.nodes[node].parent.map_or(Quat::IDENTITY, |parent| self.rest_turns[parent]);
-            pose.rotations[node] = (parent.inverse() * normalized * parent * self.nodes[node].rotation).normalize();
+            pose.rotations[node] = (parent.inverse() * turn * parent * self.nodes[node].rotation).normalize();
         }
     }
 
     pub fn feet(&self, worlds: &[Mat4]) -> Option<[Vec3; 2]> {
         Some([self.humanoid.get("leftFoot")?, self.humanoid.get("rightFoot")?].map(|node| worlds[node].w_axis.truncate()))
-    }
-
-    /// A node the list leaves out keeps its own turn under the placed ones, so placing hips and head leaves the torso between as posed.
-    pub fn set_bone_worlds(&self, pose: &mut Pose, placed: &[(&str, Mat4)]) {
-        let mut placed: Vec<(usize, Mat4)> = placed.iter().filter_map(|(bone, world)| Some((self.humanoid.get(bone)?, *world))).collect();
-        placed.sort_by_key(|&(node, _)| std::iter::successors(self.nodes[node].parent, |&parent| self.nodes[parent].parent).count());
-        for (node, world) in placed {
-            let parent = self.nodes[node].parent.map_or(Mat4::IDENTITY, |parent| self.worlds(pose)[parent]);
-            let (_, rotation, translation) = (parent.inverse() * world).to_scale_rotation_translation();
-            (pose.rotations[node], pose.translations[node]) = (rotation.normalize(), translation);
-        }
     }
 
     /// Where each named humanoid bone of the file stands at `worlds`, in its name's order.
@@ -1655,15 +1582,6 @@ impl Model {
         self.nodes.iter().enumerate().filter(|&(at, node)| node.mesh.is_some() && (node.undrawn || self.hidden_in_file(at))).map(|(at, _)| at).collect()
     }
 
-    /// The switched renderers hidden before anything moves the menu: those its defaults hide, and those the file holds hidden.
-    pub fn hidden_by_default(&self, pose: &mut Pose) -> HashSet<usize> {
-        let mut hidden = self.hidden_at_rest();
-        if let Some(menu) = &self.menu {
-            hidden.extend(menu.apply(&menu.targets.iter().map(|target| target.default).collect::<Vec<_>>(), pose));
-        }
-        hidden
-    }
-
     pub fn skinned(&self) -> Result<Skinned, String> {
         let palette_index = |index: usize| u16::try_from(index).map_err(|_| "the model has 65536 or more joints".to_owned());
         let mut vertices = Vec::new();
@@ -1672,7 +1590,7 @@ impl Model {
         let mut draws = Vec::new();
         let mut joints = Vec::new();
         let mut morphs = Vec::new();
-        let switched: std::collections::HashSet<usize> = if self.exporter { self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some()).map(|(at, _)| at).collect() } else { self.menu.iter().flat_map(Expressions::switched).collect() };
+        let switched: HashSet<usize> = if self.exporter { self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some()).map(|(at, _)| at).collect() } else { HashSet::new() };
         let mut spans = HashMap::new();
         let mut skin_slots: HashMap<usize, Vec<u16>> = HashMap::new();
         // Skins that list the same bone with the same bind share its palette entry, since they skin by the same matrix.
@@ -1745,31 +1663,23 @@ impl Model {
             }
             joins
         });
-        let looks = self.looks();
-        let moves: Vec<(std::ops::Range<usize>, &[[f32; 4]])> = self.menu.iter().flat_map(|menu| &menu.targets).filter_map(|target| match &target.effect {
-            expressions::Effect::Material { node, choices } => spans.get(node).map(|span: &std::ops::Range<usize>| (span.clone(), &choices[..])),
-            _ => None,
-        }).collect();
-        if let Some((index, looks)) = looks.and_then(|looks| Some((looks.index.as_ref()?, looks))) {
+        if let Some((index, looks)) = self.looks.as_ref().and_then(|looks| Some((looks.index.as_ref()?, looks))) {
             let by_value: Vec<Features> = std::iter::once(Features::default()).chain(looks.materials.iter().map(Features::of)).collect();
             let every = by_value.iter().fold(Features::default(), |all, &features| all | features);
             let size = Vec2::new(index.width as f32, index.height as f32);
             let texel = |uv: Vec2| (uv * size).clamp(Vec2::ZERO, size - 1.0).as_uvec2();
             for draw in &mut draws {
                 for triangle in indices[draw.first as usize..(draw.first + draw.count) as usize].chunks_exact(3) {
-                    let chosen = moves.iter().filter(|(span, _)| span.contains(&(triangle[0] as usize))).flat_map(|(_, choices)| choices.iter());
-                    for &[sx, sy, ox, oy] in std::iter::once(&[1.0, 1.0, 0.0, 0.0]).chain(chosen) {
-                        let uvs = triangle.iter().map(|&vertex| Vec2::from(vertices[vertex as usize].uv) * Vec2::new(sx, sy) + Vec2::new(ox, oy));
-                        let (low, high) = uvs.fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
-                        // A pixel its edge only grazes is shaded at its centre, past the triangle: its UVs run on
-                        // about one triangle further, so the looks found there are counted too.
-                        let reach = high - low + 1.0 / size;
-                        let (from, to) = (texel(low - reach), texel(high + reach));
-                        for y in from.y..=to.y {
-                            for x in from.x..=to.x {
-                                let value = index.rgba[((y * index.width + x) * 4) as usize] as usize;
-                                draw.features = draw.features | by_value.get(value).copied().unwrap_or_default();
-                            }
+                    let uvs = triangle.iter().map(|&vertex| Vec2::from(vertices[vertex as usize].uv));
+                    let (low, high) = uvs.fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
+                    // A pixel its edge only grazes is shaded at its centre, past the triangle: its UVs run on
+                    // about one triangle further, so the looks found there are counted too.
+                    let reach = high - low + 1.0 / size;
+                    let (from, to) = (texel(low - reach), texel(high + reach));
+                    for y in from.y..=to.y {
+                        for x in from.x..=to.x {
+                            let value = index.rgba[((y * index.width + x) * 4) as usize] as usize;
+                            draw.features = draw.features | by_value.get(value).copied().unwrap_or_default();
                         }
                     }
                     if draw.features == every {
@@ -1802,120 +1712,10 @@ impl Model {
             let reach = morph.deltas.iter().fold(0.0f32, |reach, delta| reach.max(shares[delta.slot as usize] as f32 * (delta.position.length() / UNSEEN_MOVE).max(delta.normal.length() / UNSEEN_TURN)));
             morph.unseen_step = 1.0 / reach;
         }
-        let uvs = vertices.iter().map(|vertex| vertex.uv).collect();
-        let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans, uvs, moved: HashMap::new(), retextured: Vec::new(), regions: HashMap::new(), surfaces: vec![Surface::default()] };
-        if let Some(menu) = &self.menu {
-            let hues = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Hue(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
-            let colors = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Color(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
-            let tones = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Tone(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
-            let looks = menu.targets.iter().filter_map(|target| match &target.effect { expressions::Effect::Look(regions) => Some(regions), _ => None }).flatten().map(|region| (region.node, region.rect));
-            for (node, rect) in hues.chain(colors).chain(tones).chain(looks) {
-                let key = (node, rect.map(f32::to_bits));
-                if skinned.regions.contains_key(&key) { continue; }
-                let surface = skinned.surfaces.len();
-                skinned.regions.insert(key, surface);
-                skinned.surfaces.push(Surface::default());
-                let [left, top, right, bottom] = rect;
-                for at in skinned.spans.get(&node).into_iter().cloned().flatten() {
-                    let [u, v] = skinned.uvs[at];
-                    if u >= left && u <= right && v >= top && v <= bottom { skinned.vertices[at].surface = surface as u32; }
-                }
-            }
-            skinned.surface_values(menu, &menu.targets.iter().map(|target| target.default).collect::<Vec<_>>());
-        }
+        let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans, surfaces: vec![Surface::default()] };
         skinned.morph(&self.rest().weights);
         Ok(skinned)
     }
-}
-
-impl Skinned {
-    pub fn surface_values(&mut self, menu: &expressions::Expressions, values: &[f32]) {
-        set_surfaces(&self.regions, &mut self.surfaces, menu, values);
-    }
-
-    /// Along each radial's bar, what its parameter makes of the part it recolours most: the mean colour of that part's
-    /// texels under the avatar's own clips at each of `samples` evenly spaced values, as the shader draws them unlit.
-    pub fn swatches(&self, model: &Model, menu: &expressions::Expressions, controller: &expressions::Controller, samples: usize) -> HashMap<String, Vec<[u8; 4]>> {
-        fn radials(controls: &[expressions::Control], out: &mut Vec<String>) {
-            for control in controls {
-                if control.kind == expressions::Kind::Radial {
-                    out.extend(control.axes.first().cloned());
-                }
-                radials(&control.controls, out);
-            }
-        }
-        let mut parameters = Vec::new();
-        radials(&menu.menu, &mut parameters);
-        parameters.sort();
-        parameters.dedup();
-        let mut out = HashMap::new();
-        for parameter in parameters {
-            let values: Vec<Vec<f32>> = (0..samples).map(|sample| {
-                let mut trial = controller.clone();
-                trial.set(&parameter, (sample as f32 + 0.5) / samples as f32);
-                trial.step(menu, 0.0)
-            }).collect();
-            let nodes = menu.targets.iter().enumerate().filter(|&(target, _)| values.iter().any(|at| at[target] != values[0][target])).flat_map(|(_, target)| match &target.effect {
-                expressions::Effect::Material { node, .. } => vec![*node],
-                expressions::Effect::Hue(regions) => regions.iter().map(|region| region.node).collect(),
-                expressions::Effect::Color(regions) => regions.iter().map(|region| region.node).collect(),
-                expressions::Effect::Tone(regions) => regions.iter().map(|region| region.node).collect(),
-                _ => Vec::new(),
-            });
-            let Some(node) = nodes.max_by_key(|node| self.spans.get(node).map_or(0, |span| span.len())) else { continue };
-            let Some(span) = self.spans.get(&node).cloned().filter(|span| !span.is_empty()) else { continue };
-            let mut material_of = HashMap::new();
-            for draw in &self.draws {
-                for &vertex in &self.indices[draw.first as usize..(draw.first + draw.count) as usize] {
-                    if span.contains(&(vertex as usize)) {
-                        material_of.insert(vertex as usize, draw.material);
-                    }
-                }
-            }
-            let mut drawn: Vec<usize> = material_of.keys().copied().collect();
-            drawn.sort_unstable();
-            let drawn: Vec<usize> = drawn.iter().copied().step_by((drawn.len() / 512).max(1)).collect();
-            let strip = values.iter().map(|at| {
-                let [sx, sy, ox, oy] = menu.materials(at).find(|&(moved, _)| moved == node).map_or([1.0, 1.0, 0.0, 0.0], |(_, choice)| choice);
-                let mut surfaces = self.surfaces.clone();
-                set_surfaces(&self.regions, &mut surfaces, menu, at);
-                let mut sum = [0.0f32; 3];
-                let mut weight = 0.0;
-                for &vertex in &drawn {
-                    let material = &model.materials[material_of[&vertex]];
-                    let [u, v] = self.uvs[vertex];
-                    let uv = [u * sx + ox, v * sy + oy];
-                    let surface = &surfaces[self.vertices[vertex].surface as usize];
-                    let sampled = material.base_image.map_or([1.0; 4], |image| texel(&model.images[image], uv));
-                    let raw = menu.untinted.as_ref().and_then(|untinted| untinted.at(uv).map(|at| texel(&untinted.image, at))).unwrap_or([1.0; 4]);
-                    let mask = menu.hue_mask.as_ref().map_or(1.0, |mask| texel(mask, uv)[0]);
-                    let base: [f32; 3] = std::array::from_fn(|c| {
-                        let tinted = sampled[c] * material.base[c];
-                        tinted + (raw[c] * surface.color[c] * material.base[c] - tinted) * surface.color[3]
-                    });
-                    let shifted = hue(base, surface.hue);
-                    let alpha = sampled[3] * material.base[3];
-                    for c in 0..3 {
-                        sum[c] += (base[c] + (shifted[c] - base[c]) * mask) * alpha;
-                    }
-                    weight += alpha;
-                }
-                let [r, g, b] = sum.map(|channel| ((channel / weight.max(1e-6)).clamp(0.0, 1.0) * 255.0).round() as u8);
-                [r, g, b, 255]
-            }).collect::<Vec<_>>();
-            if strip.iter().any(|&colour| colour != strip[0]) {
-                out.insert(parameter, strip);
-            }
-        }
-        out
-    }
-}
-
-fn texel(image: &Image, [u, v]: [f32; 2]) -> [f32; 4] {
-    let x = ((u.rem_euclid(1.0) * image.width as f32) as u32).min(image.width - 1);
-    let y = ((v.rem_euclid(1.0) * image.height as f32) as u32).min(image.height - 1);
-    let at = ((y * image.width + x) * 4) as usize;
-    std::array::from_fn(|channel| image.rgba[at + channel] as f32 / 255.0)
 }
 
 /// The shader's `hue`, on one colour.
@@ -1961,51 +1761,7 @@ fn hue(color: [f32; 3], [shift, space, select, on]: [f32; 4]) -> [f32; 3] {
         .map(|row: [f32; 3]| (row[0] * cubes[0] + row[1] * cubes[1] + row[2] * cubes[2]).max(0.0))
 }
 
-fn set_surfaces(surface_of: &HashMap<(usize, [u32; 4]), usize>, surfaces: &mut [Surface], menu: &expressions::Expressions, values: &[f32]) {
-    for (target, &value) in menu.targets.iter().zip(values) {
-        match &target.effect {
-            expressions::Effect::Hue(regions) => for region in regions {
-                let at = surface_of[&(region.node, region.rect.map(f32::to_bits))];
-                surfaces[at].hue = [value, region.space, region.shift, 1.0];
-            },
-            expressions::Effect::Tone(regions) => for region in regions {
-                let at = surface_of[&(region.node, region.rect.map(f32::to_bits))];
-                surfaces[at].tone[region.channel] = value;
-            },
-            expressions::Effect::Color(regions) => for region in regions {
-                let at = surface_of[&(region.node, region.rect.map(f32::to_bits))];
-                let color = &mut surfaces[at].color;
-                if color[3] == 0.0 { *color = [region.color[0], region.color[1], region.color[2], 1.0]; }
-                color[region.channel] = value;
-            },
-            // A renderer's materials each keep their own saved value until a clip moves it off the one the target rests at.
-            expressions::Effect::Look(regions) => for region in regions {
-                let surface = &mut surfaces[surface_of[&(region.node, region.rect.map(f32::to_bits))]];
-                let row = region.field as usize;
-                surface.look[row][region.slot] = if region.field == expressions::Field::Decal { value.clamp(0.0, 1.0) } else { value };
-                let bit = row * 4 + region.slot;
-                if value == target.default { surface.animated[bit / 32] &= !(1 << (bit % 32)); } else { surface.animated[bit / 32] |= 1 << (bit % 32); }
-            },
-            _ => {}
-        }
-    }
-}
-
 impl Skinned {
-    pub fn retexture(&mut self, node: usize, moved: [f32; 4]) {
-        let Some(span) = self.spans.get(&node).cloned() else { return };
-        if self.moved.get(&node).map_or(moved == [1.0, 1.0, 0.0, 0.0], |&last| last == moved) {
-            return;
-        }
-        self.moved.insert(node, moved);
-        let [sx, sy, ox, oy] = moved;
-        for vertex in span.clone() {
-            let [u, v] = self.uvs[vertex];
-            self.vertices[vertex].uv = [u * sx + ox, v * sy + oy];
-        }
-        self.retextured.extend(span.map(|vertex| vertex as u32));
-    }
-
     pub fn palette(&self, worlds: &[Mat4], placement: Mat4) -> Vec<Mat4> {
         let mut palette = vec![Mat4::IDENTITY; self.joints.len()];
         self.write_palette(worlds, placement, &mut palette);
@@ -2079,7 +1835,6 @@ impl Skinned {
                 }
             }
         }
-        updated.append(&mut self.retextured);
         updated
     }
 
@@ -2104,8 +1859,8 @@ pub struct Fit {
 
 impl Fit {
     pub fn new(model: &Model, skinned: &Skinned, height: f32) -> Fit {
-        let mut pose = model.rest();
-        let hidden = model.hidden_by_default(&mut pose);
+        let pose = model.rest();
+        let hidden = model.hidden_at_rest();
         let worlds = model.worlds(&pose);
         let points = skinned.positions(&skinned.palette(&worlds, Mat4::IDENTITY), &hidden);
         let (_, high) = bounds(&points);
@@ -2115,15 +1870,15 @@ impl Fit {
     }
 
     pub fn placement(&self, model: &Model, worlds: &[Mat4], floor: f32) -> Mat4 {
-        let oriented = Mat4::from_quat(model.facing()) * Mat4::from_scale(Vec3::splat(self.scale));
+        let scale = Mat4::from_scale(Vec3::splat(self.scale));
         let shift = match model.feet(worlds) {
             Some(feet) => {
-                let [left, right] = feet.map(|foot| oriented.transform_point3(foot));
+                let [left, right] = feet.map(|foot| scale.transform_point3(foot));
                 Vec3::new(-(left.x + right.x) / 2.0, floor + self.ankle * self.scale - left.y.min(right.y), -(left.z + right.z) / 2.0)
             }
             None => Vec3::new(0.0, floor, 0.0),
         };
-        Mat4::from_translation(shift) * oriented
+        Mat4::from_translation(shift) * scale
     }
 }
 
@@ -2134,6 +1889,13 @@ pub fn bounds(points: &[Vec3]) -> (Vec3, Vec3) {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    /// The VRM version a test file is written in.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Version {
+        Zero,
+        One,
+    }
 
     #[derive(Clone)]
     pub struct Builder {
@@ -2188,7 +1950,33 @@ pub mod tests {
             images.as_array().unwrap().len() - 1
         }
 
+        /// Every VRM humanoid names its hips and head; a test file that has no use for them gets each as a node of its own.
+        fn required_bones(&mut self) {
+            for bone in ["hips", "head"] {
+                let at = self.json["nodes"].as_array().map_or(0, Vec::len);
+                let named = match &mut self.json["extensions"] {
+                    Value::Object(extensions) if extensions.contains_key("VRMC_vrm") => {
+                        let bones = &mut extensions["VRMC_vrm"]["humanoid"]["humanBones"];
+                        (!bones.get(bone).is_some()).then(|| bones[bone] = serde_json::json!({ "node": at })).is_some()
+                    }
+                    Value::Object(extensions) if extensions.contains_key("VRM") => {
+                        let bones = &mut extensions["VRM"]["humanoid"]["humanBones"];
+                        let missing = !bones.as_array().is_some_and(|bones| bones.iter().any(|named| named["bone"] == bone));
+                        if missing {
+                            bones.as_array_mut().unwrap().push(serde_json::json!({ "bone": bone, "node": at }));
+                        }
+                        missing
+                    }
+                    _ => false,
+                };
+                if named {
+                    self.json.as_object_mut().unwrap().entry("nodes").or_insert(serde_json::json!([])).as_array_mut().unwrap().push(serde_json::json!({}));
+                }
+            }
+        }
+
         pub fn glb(mut self) -> Vec<u8> {
+            self.required_bones();
             self.json["buffers"][0]["byteLength"] = self.binary.len().into();
             let mut json = serde_json::to_vec(&self.json).unwrap();
             while json.len() % 4 != 0 {
@@ -2249,9 +2037,10 @@ pub mod tests {
         let inverse = builder.accessor("MAT4", &[Mat4::IDENTITY.to_cols_array(), Mat4::from_translation(Vec3::new(-0.2, -0.95, 0.0)).to_cols_array()].concat());
         let image = builder.webp(2, 2, &checker());
         builder.set("nodes", serde_json::json!([
-            { "children": [1], "mesh": 0, "skin": 0 },
+            { "children": [1, 3] },
             { "children": [2] },
             { "translation": [0.2, 0.95, 0.0] },
+            { "mesh": 0, "skin": 0 },
         ]));
         builder.set("skins", serde_json::json!([{ "joints": [1, 2], "inverseBindMatrices": inverse }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv, "JOINTS_0": joints, "WEIGHTS_0": weights }, "indices": indices, "material": 0 }] }]));
@@ -2268,7 +2057,7 @@ pub mod tests {
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "indices": indices }] }]));
         let bytes = builder.glb();
-        assert_eq!(Model::parse(&bytes).err().as_deref(), Some("file is not a VRM puppet"));
+        assert_eq!(Model::parse(&bytes).err().as_deref(), Some("file is neither a VRM puppet nor an exporter file"));
         let skinned = Model::object(&bytes).unwrap().skinned().unwrap();
         let normals: Vec<[f32; 3]> = skinned.vertices.iter().map(|vertex| vertex.normal.map(|value| (value * 1e3).round() / 1e3)).collect();
         let diagonal = std::f32::consts::FRAC_1_SQRT_2;
@@ -2280,7 +2069,6 @@ pub mod tests {
     fn a_packed_figure_loads_with_its_lossless_texture_exactly() {
         for version in [Version::Zero, Version::One] {
             let model = Model::parse(&figure(version)).unwrap();
-            assert_eq!(model.version, version);
             assert_eq!(model.images.len(), 1);
             assert_eq!((model.images[0].width, model.images[0].height), (2, 2));
             assert_eq!(model.images[0].rgba, checker(), "lossless WebP decodes to the packed pixels");
@@ -2302,7 +2090,8 @@ pub mod tests {
         assert!(parse(serde_json::json!([{ "mesh": 0, "children": [1] }, { "children": [0] }]), serde_json::json!({})).unwrap().contains("cycle"));
         assert!(parse(serde_json::json!([{ "mesh": 0 }, { "children": [2] }, { "children": [1] }]), serde_json::json!({})).unwrap().contains("cycle"));
         assert!(parse(serde_json::json!([{ "mesh": 0 }, { "mesh": 5 }]), serde_json::json!({})).unwrap().contains("out of range"));
-        assert!(parse(serde_json::json!([{ "mesh": 0 }]), serde_json::json!({ "hips": { "node": 9 } })).unwrap().contains("out of range"));
+        let stray = parse(serde_json::json!([{ "mesh": 0 }]), serde_json::json!({ "hips": { "node": 9 } })).unwrap();
+        assert!(stray.contains("names node 9"), "{stray}");
         assert!(parse(serde_json::json!([{ "mesh": 0 }]), serde_json::json!({ "hips": { "node": 0 } })).is_none());
     }
 
@@ -2383,19 +2172,12 @@ pub mod tests {
     }
 
     #[test]
-    fn a_rendered_texture_that_is_not_webp_is_refused() {
-        let mut bytes = figure(Version::One);
-        let at = bytes.windows(10).position(|window| window == b"image/webp").unwrap();
-        bytes[at..at + 10].copy_from_slice(b"image/jpeg");
-        assert!(Model::parse(&bytes).err().unwrap().contains("lossless WebP"));
-    }
-
-    #[test]
     fn a_primitive_naming_a_missing_material_is_refused() {
         let mut bytes = figure(Version::One);
         let at = bytes.windows(12).position(|window| window == b"\"material\":0").unwrap();
         bytes[at + 11] = b'7';
-        assert!(Model::parse(&bytes).err().unwrap().contains("material out of range"));
+        let refused = Model::parse(&bytes).err().unwrap();
+        assert!(refused.contains("material 7, but there are 1"), "{refused}");
     }
 
     fn positions(model: &Model, pose: &Pose) -> Vec<Vec3> {
@@ -2439,14 +2221,15 @@ pub mod tests {
 
     #[test]
     fn under_a_turned_parent_the_normalized_rotation_is_conjugated() {
-        let mut model = Model::parse(&figure(Version::Zero)).unwrap();
+        let mut model = Model::parse(&figure(Version::One)).unwrap();
         let turn = Quat::from_rotation_z(0.5);
         model.nodes[1].rotation = turn;
         model.nodes[0].scale = Vec3::splat(0.01);
         model.settle_rest();
         let pose = model.pose(&model.standing());
         let preset: Value = serde_json::from_str(STANDING).unwrap();
-        let normalized = Quat::from_array(floats(&preset["data"]["rightUpperArm"]["rotation"], [0.0; 4]));
+        let [x, y, z, w] = floats(&preset["data"]["rightUpperArm"]["rotation"], [0.0; 4]);
+        let normalized = Quat::from_xyzw(-x, y, -z, w);
         assert!(pose.rotations[2].abs_diff_eq(turn.inverse() * normalized * turn, 1e-5));
     }
 
@@ -2471,39 +2254,10 @@ pub mod tests {
             let placement = fit.placement(&model, &worlds, -0.17);
             let (low, high) = bounds(&skinned.positions(&skinned.palette(&worlds, placement), &HashSet::new()));
             assert!((low.y + 0.17).abs() < 1e-5 && (high.y - 0.13).abs() < 1e-5, "{low} {high}");
-            let facing = placement.transform_vector3(Vec3::from(skinned.vertices[0].normal));
-            assert!(facing.z > 0.0, "a VRM 0 figure faces -Z and is turned toward the viewer ({version:?})");
+            let vertex = &skinned.vertices[0];
+            let facing = skinned.palette(&worlds, placement)[vertex.joints[0] as usize].transform_vector3(Vec3::from(vertex.normal));
+            assert!(facing.z > 0.0, "a VRM 0 figure, which faces -Z, is imported turned toward the viewer as a VRM 1 one faces ({version:?})");
         }
-    }
-
-    #[test]
-    fn a_material_swap_updates_a_part_that_is_always_visible() {
-        let mut builder = Builder::new(serde_json::json!({
-            "VRMC_vrm": {"humanoid": {"humanBones": {}}},
-            "VRCHAT_expressions": {
-                "menu": [], "parameters": [], "layers": [], "clips": [],
-                "targets": [{"effect": {"material": {"node": 0, "choices": [[1, 1, 0, 0], [0.5, 1, 0.5, 0]]}}}]
-            }
-        }));
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let uv = builder.accessor("VEC2", &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
-        builder.set("nodes", serde_json::json!([{"mesh": 0}]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position, "TEXCOORD_0": uv}}]}]));
-        let model = Model::parse(&builder.glb()).unwrap();
-        let mut skinned = model.skinned().unwrap();
-        let menu = model.menu.as_ref().unwrap();
-        let original: Vec<_> = skinned.vertices.iter().map(|vertex| vertex.uv).collect();
-        let weights = model.rest().weights;
-        let (node, moved) = menu.materials(&[1.0]).next().unwrap();
-        skinned.retexture(node, moved);
-        assert_eq!(skinned.vertices[0].uv, [0.5, 0.0]);
-        skinned.retexture(node, moved);
-        assert_eq!(skinned.morph(&weights), vec![0, 1, 2], "a swap reaches the next upload, however many steps it waits for it");
-        assert!(skinned.morph(&weights).is_empty());
-        let (node, moved) = menu.materials(&[0.0]).next().unwrap();
-        skinned.retexture(node, moved);
-        assert_eq!(skinned.vertices.iter().map(|vertex| vertex.uv).collect::<Vec<_>>(), original);
-        assert_eq!(skinned.morph(&weights), vec![0, 1, 2]);
     }
 
     #[test]
@@ -2517,154 +2271,6 @@ pub mod tests {
         assert!((fit.scale - 0.2).abs() < 1e-6, "sized from the floor to the top: {}", fit.scale);
         let placement = fit.placement(&model, &model.worlds(&model.rest()), -0.17);
         assert!((placement.transform_point3(Vec3::ZERO).y + 0.17).abs() < 1e-6, "the origin is on the floor");
-    }
-
-    fn layered(layers: impl FnOnce(&[usize]) -> Value) -> Vec<u8> {
-        let mut builder = Builder::new(Value::Null);
-        let images: Vec<usize> = [(2, 1), (3, 1), (4, 1), (1, 1), (2, 2), (5, 1), (6, 1), (7, 1), (1, 2)].into_iter().map(|(width, height)| {
-            let rgba: Vec<u8> = (0..width * height).flat_map(|_| [1, 2, 3, 255]).collect();
-            builder.webp(width, height, &rgba)
-        }).collect();
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        builder.set("extensions", serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}, "VRCHAT_expressions": layers(&images)}));
-        builder.set("nodes", serde_json::json!([{"mesh": 0}]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position}}]}]));
-        builder.glb()
-    }
-
-    fn layers(images: &[usize]) -> Value {
-        let look = serde_json::json!({"rect": [0, 0, 1, 1], "decals": [null, null, null, null], "matcaps": [null, null, null, null], "lighting": {"model": "lit"}});
-        serde_json::json!({
-            "menu": [{"name": "Icon", "type": "button", "parameter": "Icon", "icon": 0}], "parameters": [], "layers": [], "clips": [], "targets": [],
-            "icons": [images[8]], "hueMask": images[1],
-            "untinted": {"image": images[2], "cells": [[0.0, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0]]},
-            "looks": {"index": images[3], "materials": [look], "matcaps": [images[4]], "matcapMasks": images[5], "emission": images[6], "decals": [images[7]]}
-        })
-    }
-
-    #[test]
-    fn expression_layers_are_read_from_the_glb_images_they_name() {
-        let model = Model::parse(&layered(layers)).unwrap();
-        let menu = model.menu.as_ref().unwrap();
-        let looks = menu.looks.as_ref().unwrap();
-        let size = |image: &Image| (image.width, image.height);
-        assert_eq!(menu.icons.iter().map(size).collect::<Vec<_>>(), [(1, 2)]);
-        assert_eq!(menu.hue_mask.as_ref().map(size), Some((3, 1)));
-        let untinted = menu.untinted.as_ref().unwrap();
-        assert_eq!((size(&untinted.image), untinted.cells.len()), ((4, 1), 1));
-        assert_eq!((size(looks.index.as_ref().unwrap()), looks.matcaps.iter().map(size).collect::<Vec<_>>(), looks.matcap_masks.as_ref().map(size), looks.emission.as_ref().map(size), looks.decals.iter().map(size).collect::<Vec<_>>()),
-            ((1, 1), vec![(2, 2)], Some((5, 1)), Some((6, 1)), vec![(7, 1)]));
-        assert_eq!(menu.icons[0].rgba, [1, 2, 3, 255, 1, 2, 3, 255], "an opaque icon keeps its colour as it premultiplies");
-    }
-
-    #[test]
-    fn a_layer_naming_an_image_the_file_lacks_or_a_broken_cell_is_refused() {
-        for (layer, broken) in [("hueMask", serde_json::json!(9)), ("untinted", serde_json::json!({"image": 9, "cells": []})), ("untinted", serde_json::json!({"image": 2, "cells": [[0.5, 0.0, 0.5, 1.0, 0.0, 0.0, 1.0, 1.0]]}))] {
-            let error = Model::parse(&layered(|images| {
-                let mut layers = layers(images);
-                layers[layer] = broken.clone();
-                layers
-            })).err();
-            assert!(error.as_ref().is_some_and(|error| error.contains(expressions::EXTENSION)), "{layer} {broken}: {error:?}");
-        }
-    }
-
-    #[test]
-    fn a_radial_strip_shows_each_step_of_a_swap_and_the_sweep_of_a_hue() {
-        let mut builder = Builder::new(serde_json::json!({
-            "VRMC_vrm": {"humanoid": {"humanBones": {}}},
-            "VRCHAT_expressions": {
-                "menu": [{"name": "Colour", "type": "radial", "axes": ["Swap"]}, {"name": "Hue", "type": "radial", "axes": ["Shift"]}, {"name": "Flat", "type": "radial", "axes": ["Unused"]}],
-                "parameters": [{"name": "Swap", "type": "float"}, {"name": "Shift", "type": "float"}, {"name": "Unused", "type": "float"}],
-                "layers": [
-                    {"states": [{"motion": {"clip": 0, "time": "Swap"}}]},
-                    {"states": [{"motion": {"clip": 1, "time": "Shift"}}]}
-                ],
-                "clips": [
-                    {"length": 1, "curves": [{"target": 0, "step": true, "keys": [[0, 0], [0.5, 1]]}]},
-                    {"length": 1, "curves": [{"target": 1, "keys": [[0, 0], [1, 6.2831855]]}]}
-                ],
-                "targets": [
-                    {"effect": {"material": {"node": 0, "choices": [[0.5, 1, 0, 0], [0.5, 1, 0.5, 0]]}}},
-                    {"effect": {"hue": [{"node": 0, "rect": [0, 0, 1, 1], "space": 2, "shift": 1}]}}
-                ]
-            }
-        }));
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let uv = builder.accessor("VEC2", &[0.1, 0.1, 0.9, 0.1, 0.1, 0.9]);
-        let image = builder.webp(2, 1, &[255, 0, 0, 255, 0, 0, 255, 255]);
-        builder.set("nodes", serde_json::json!([{"mesh": 0}]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position, "TEXCOORD_0": uv}, "material": 0}]}]));
-        builder.set("textures", serde_json::json!([{ "extensions": { "EXT_texture_webp": { "source": image } } }]));
-        builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]));
-        let model = Model::parse(&builder.glb()).unwrap();
-        let skinned = model.skinned().unwrap();
-        let menu = model.menu.as_ref().unwrap();
-        let controller = expressions::Controller::new(menu, &Default::default());
-        let strips = skinned.swatches(&model, menu, &controller, 8);
-        let swap = &strips["Swap"];
-        assert_eq!(swap[..4].iter().collect::<HashSet<_>>().len(), 1, "one choice holds below the step: {swap:?}");
-        assert_eq!(swap[4..].iter().collect::<HashSet<_>>().len(), 1);
-        assert!(swap[0][0] > 200 && swap[0][2] < 50 && swap[7][2] > 200 && swap[7][0] < 50, "red, then blue: {swap:?}");
-        let shift = &strips["Shift"];
-        assert_eq!(shift.iter().collect::<HashSet<_>>().len(), 8, "a hue sweep differs at every sample: {shift:?}");
-        assert!(!strips.contains_key("Unused"), "a radial that changes no colour gets no strip");
-    }
-
-    #[test]
-    fn hidden_parts_do_not_shrink_the_avatar_or_expand_its_window() {
-        let mut builder = Builder::new(serde_json::json!({
-            "VRMC_vrm": {"humanoid": {"humanBones": {}}},
-            "VRCHAT_expressions": {
-                "menu": [], "parameters": [], "layers": [], "clips": [],
-                "targets": [{"effect": "switch", "default": 0}],
-                "shown": [{"node": 1, "when": [[0, 1]]}]
-            }
-        }));
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        builder.set("nodes", serde_json::json!([{"mesh": 0}, {"mesh": 0, "translation": [0, 100, 0], "scale": [100, 100, 100]}]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position}}]}]));
-        let model = Model::parse(&builder.glb()).unwrap();
-        let skinned = model.skinned().unwrap();
-        let fit = Fit::new(&model, &skinned, 0.3);
-        assert!((fit.scale - 0.3).abs() < 1e-6);
-        let mut pose = model.rest();
-        let menu = model.menu.as_ref().unwrap();
-        let hidden = menu.apply(&[0.0], &mut pose);
-        let palette = skinned.palette(&model.worlds(&pose), Mat4::IDENTITY);
-        assert_eq!(bounds(&skinned.positions(&palette, &hidden)).1.y, 1.0);
-        let shown = menu.apply(&[1.0], &mut pose);
-        assert_eq!(bounds(&skinned.positions(&palette, &shown)).1.y, 200.0);
-    }
-
-    #[test]
-    fn nodes_the_file_hides_are_not_drawn_unless_the_menu_switches_them() {
-        let mut builder = Builder::new(serde_json::json!({
-            "VRMC_vrm": {"humanoid": {"humanBones": {}}},
-            "VRCHAT_expressions": {
-                "menu": [], "parameters": [], "layers": [], "clips": [],
-                "targets": [{"effect": "switch", "default": 0}],
-                "shown": [{"node": 3, "when": [[0, 1]]}]
-            }
-        }));
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let hidden = serde_json::json!({"KHR_node_visibility": {"visible": false}});
-        builder.set("nodes", serde_json::json!([
-            {"mesh": 0, "extensions": {"KHR_node_visibility": {"visible": true}}},
-            {"mesh": 0, "translation": [0, 10, 0], "extensions": hidden, "children": [2]},
-            {"mesh": 0, "translation": [0, 10, 0]},
-            {"mesh": 0, "translation": [0, 100, 0], "extensions": hidden}
-        ]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position}}]}]));
-        let model = Model::parse(&builder.glb()).unwrap();
-        let skinned = model.skinned().unwrap();
-        assert_eq!(skinned.spans.keys().copied().collect::<HashSet<_>>(), HashSet::from([0, 3]), "a hidden node and its child are not drawn");
-        assert_eq!(skinned.draws.iter().filter_map(|draw| draw.switched).collect::<Vec<_>>(), vec![3]);
-        let mut pose = model.rest();
-        let menu = model.menu.as_ref().unwrap();
-        let palette = skinned.palette(&model.worlds(&pose), Mat4::IDENTITY);
-        assert_eq!(bounds(&skinned.positions(&palette, &menu.apply(&[0.0], &mut pose))).1.y, 1.0);
-        assert_eq!(bounds(&skinned.positions(&palette, &menu.apply(&[1.0], &mut pose))).1.y, 101.0, "the menu still shows what the file hides");
     }
 
     #[test]
@@ -2687,7 +2293,7 @@ pub mod tests {
 
     #[test]
     fn an_expression_drives_its_morph_targets_and_only_their_vertices_change() {
-        let mut builder = Builder::new(serde_json::json!({ "VRM": { "humanoid": { "humanBones": [] }, "blendShapeMaster": { "blendShapeGroups": [{ "presetName": "blink", "binds": [{ "mesh": 0, "index": 0, "weight": 100 }] }, { "presetName": "a", "isBinary": true, "binds": [{ "mesh": 0, "index": 1, "weight": 50 }] }] } } }));
+        let mut builder = Builder::new(serde_json::json!({ "VRM": { "humanoid": { "humanBones": [] }, "blendShapeMaster": { "blendShapeGroups": [{ "presetName": "blink", "binds": [{ "mesh": 0, "index": 0, "weight": 100 }] }, { "presetName": "a", "binds": [{ "mesh": 0, "index": 1, "weight": 50 }] }] } } }));
         let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         let blink = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
         let open = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0]);
@@ -2702,7 +2308,7 @@ pub mod tests {
         changed.sort();
         assert_eq!(changed, vec![1, 2]);
         assert_eq!(skinned.vertices[2].position, [0.0, 0.5, 0.0]);
-        assert_eq!(skinned.vertices[1].position, [1.0, 0.25, 0.0], "a binary expression applies fully, at its bind weight");
+        assert_eq!(skinned.vertices[1].position, [1.0, 0.15, 0.0], "VRM 0.x's a is the aa preset, at its weight times its bind's");
         assert!(skinned.morph(&pose.weights).is_empty(), "unchanged weights touch nothing");
         let rest = model.rest();
         skinned.morph(&rest.weights);
@@ -2820,8 +2426,8 @@ pub mod tests {
     #[test]
     fn outline_and_depth_write_settings_read_as_three_vrm_reads_them() {
         let mut builder = Builder::new(serde_json::json!({ "VRM": { "humanoid": { "humanBones": [] }, "materialProperties": [
-            { "shader": "VRM/MToon", "keywordMap": { "_ALPHABLEND_ON": true }, "floatProperties": { "_BlendMode": 3, "_ZWrite": 1, "_OutlineWidthMode": 1, "_OutlineWidth": 0.08, "_OutlineColorMode": 1, "_OutlineLightingMix": 0.5 }, "vectorProperties": {}, "textureProperties": {}, "renderQueue": 2501 },
-            { "shader": "VRM/MToon", "keywordMap": { "_ALPHABLEND_ON": true }, "floatProperties": { "_BlendMode": 2, "_ZWrite": 0, "_OutlineWidthMode": 0, "_OutlineWidth": 0.08 }, "vectorProperties": {}, "textureProperties": {}, "renderQueue": 3000 },
+            { "shader": "VRM/MToon", "keywordMap": { "_ALPHABLEND_ON": true }, "floatProperties": { "_BlendMode": 3, "_SrcBlend": 5, "_DstBlend": 10, "_ZWrite": 1, "_OutlineWidthMode": 1, "_OutlineWidth": 0.08, "_OutlineColorMode": 1, "_OutlineLightingMix": 0.5 }, "vectorProperties": {}, "textureProperties": {}, "renderQueue": 2501 },
+            { "shader": "VRM/MToon", "keywordMap": { "_ALPHABLEND_ON": true }, "floatProperties": { "_BlendMode": 2, "_SrcBlend": 5, "_DstBlend": 10, "_ZWrite": 0, "_OutlineWidthMode": 0, "_OutlineWidth": 0.08 }, "vectorProperties": {}, "textureProperties": {}, "renderQueue": 3000 },
             { "shader": "VRM/MToon", "keywordMap": { "_ALPHATEST_ON": true }, "floatProperties": { "_BlendMode": 1, "_OutlineWidthMode": 2, "_OutlineWidth": 0.5 }, "vectorProperties": { "_OutlineColor": [1.0, 0.5, 0.0, 1.0] }, "textureProperties": {}, "renderQueue": 2450 },
             { "shader": "VRM/MToon", "keywordMap": { "_ALPHATEST_ON": true }, "floatProperties": { "_BlendMode": 3, "_Cutoff": 0.3 }, "vectorProperties": {}, "textureProperties": {}, "renderQueue": 2450 }
         ] } }));
@@ -2842,27 +2448,6 @@ pub mod tests {
     }
 
     #[test]
-    fn a_material_whose_extras_say_outline_draws_the_looks_outline_layer() {
-        let read = |layered: bool| {
-            let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
-            let looks = if layered { serde_json::json!({ "outline": builder.webp(2, 1, &[40, 20, 10, 128, 40, 20, 10, 128]), "outlineWidth": 0.002 }) } else { serde_json::json!({}) };
-            builder.json["extensions"]["VRCHAT_expressions"] = serde_json::json!({ "menu": [], "parameters": [], "layers": [], "clips": [], "targets": [], "shown": [], "icons": [], "looks": looks });
-            let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-            builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
-            builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "material": 0 }] }]));
-            builder.set("materials", serde_json::json!([{ "extras": { "outline": true, "depthWrite": true } }, {}]));
-            Model::parse(&builder.glb()).unwrap()
-        };
-        let model = read(true);
-        let outline = model.materials[0].outline.clone().expect("the extras' material draws the layer");
-        assert!(outline.layered && outline.width == OutlineWidth::World && outline.factor == 0.002);
-        let image = &model.images[outline.width_image.unwrap()];
-        assert_eq!((image.width, image.height, &image.rgba[..4]), (2, 1, &[40, 20, 10, 128][..]));
-        assert!(model.materials[1].outline.is_none(), "a material without the extras draws no hull");
-        assert!(read(false).materials[0].outline.is_none(), "without a layer the extras draw nothing");
-    }
-
-    #[test]
     fn sparse_morph_targets_expand_and_blend_by_weight() {
         let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
         let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
@@ -2876,132 +2461,6 @@ pub mod tests {
         let skinned = model.skinned().unwrap();
         assert_eq!(skinned.vertices[1].position, [1.0, 0.0, 0.0]);
         assert_eq!(skinned.vertices[2].position, [0.0, 1.25, 0.0], "the mesh's default weight applies at load");
-    }
-
-    /// Two narrow triangles over the left and right halves of an atlas whose 10x1 look index gives the left half a
-    /// clear-coated material, its look `coat` and the file's looks `extra` keys; the left triangle carries a second UV.
-    fn coated(coat: Value, extra: Value, coat_uvs: &[f32]) -> Result<Model, String> {
-        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
-        let index = builder.webp(10, 1, &(0..10).flat_map(|x| [(x < 5) as u8, 0, 0, 255]).collect::<Vec<u8>>());
-        let map = builder.webp(2, 2, &checker());
-        let fallback = builder.webp(expressions::FALLBACK_WIDTH, expressions::FALLBACK_LEVELS * expressions::FALLBACK_LEVEL_HEIGHT, &fallback_rgbm());
-        let mut looks = serde_json::json!({
-            "index": index,
-            "materials": [{"rect": [0, 0, 0.5, 1], "decals": [null, null, null, null], "matcaps": [null, null, null, null], "lighting": {"model": "lit"}, "clearcoat": coat}, {"rect": [0.5, 0, 1, 1], "decals": [null, null, null, null], "matcaps": [null, null, null, null], "lighting": {"model": "lit"}}],
-            "clearcoatMaps": [map],
-            "clearcoatFallbacks": [fallback],
-        });
-        looks.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
-        builder.json["extensions"][expressions::EXTENSION] = serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": [
-            {"effect": {"look": [{"node": 0, "rect": [0, 0, 0.5, 1], "field": "clearcoatST", "slot": 2}]}, "default": 0.25}
-        ], "looks": looks});
-        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        let left = builder.accessor("VEC2", &[0.1, 0.1, 0.2, 0.1, 0.1, 0.9]);
-        let right = builder.accessor("VEC2", &[0.8, 0.1, 0.9, 0.1, 0.8, 0.9]);
-        let second = builder.accessor("VEC2", coat_uvs);
-        builder.set("nodes", serde_json::json!([{"mesh": 0}, {"mesh": 1}]));
-        builder.set("meshes", serde_json::json!([
-            {"primitives": [{"attributes": {"POSITION": position, "TEXCOORD_0": left, "TEXCOORD_1": second}, "material": 0}]},
-            {"primitives": [{"attributes": {"POSITION": position, "TEXCOORD_0": right}, "material": 1}]}
-        ]));
-        builder.set("materials", serde_json::json!([{}, {}]));
-        Model::parse(&builder.glb())
-    }
-
-    fn coat() -> Value {
-        serde_json::json!({"strength": 0.8, "smoothness": 0.7, "reflection": 0.6, "specular": 0.5, "fresnel": 1, "specularTint": [1, 0.5, 0.25], "reflectionTint": [0.25, 0.5, 1], "st": [2, 3, 0.25, 0.5], "inverts": [false, true, false, false], "gsaa": [0.15, 0.1], "fresnelStrength": 0.75, "exposureOcclusion": 0.5, "map": 0, "fallback": 0, "litFallback": true, "forceFallback": false})
-    }
-
-    /// A fallback whose every texel differs, its alpha well short of opaque as an RGBM texel's is.
-    fn fallback_rgbm() -> Vec<u8> {
-        (0..expressions::FALLBACK_LEVELS * expressions::FALLBACK_LEVEL_HEIGHT).flat_map(|y| (0..expressions::FALLBACK_WIDTH).flat_map(move |x| [x as u8, y as u8, 7, 2])).collect()
-    }
-
-    #[test]
-    fn a_clear_coat_reads_with_its_map_and_second_uv_and_only_its_draws_are_coated() {
-        let model = coated(coat(), serde_json::json!({}), &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0]).unwrap();
-        let looks = model.menu.as_ref().unwrap().looks.as_ref().unwrap();
-        assert_eq!(looks.materials[0].clearcoat, Some(expressions::ClearCoat { strength: 0.8, smoothness: 0.7, reflection: 0.6, specular: 0.5, fresnel: 1.0, specular_tint: [1.0, 0.5, 0.25], reflection_tint: [0.25, 0.5, 1.0], st: [2.0, 3.0, 0.25, 0.5], inverts: [false, true, false, false], gsaa: [0.15, 0.1], fresnel_strength: Some(0.75), exposure_occlusion: 0.5, map: Some(0), fallback: Some(0), lit_fallback: true, force_fallback: () }));
-        assert_eq!(looks.materials[1].clearcoat, None, "a look without the key has no coat");
-        assert_eq!((looks.clearcoat_maps[0].width, looks.clearcoat_maps[0].height, &looks.clearcoat_maps[0].rgba), (2, 2, &checker()), "the map decodes to its packed levels");
-        assert_eq!((looks.clearcoat_fallbacks[0].width, looks.clearcoat_fallbacks[0].height), (256, 896));
-        assert!(looks.clearcoat_fallbacks[0].rgba == fallback_rgbm(), "the fallback keeps its RGBM texels, colour under a transparent alpha included");
-        let skinned = model.skinned().unwrap();
-        let draws: Vec<(usize, bool)> = skinned.draws.iter().map(|draw| (draw.material, draw.features.coat)).collect();
-        assert_eq!(draws, vec![(0, true), (1, false)], "only the draw over the coated cell pays for the coat");
-        assert_eq!(skinned.coat_uvs, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0; 2], [0.0; 2], [0.0; 2]], "a primitive without a second UV reads zeros");
-        let mapless = coated(serde_json::json!(coat().as_object().unwrap().clone().into_iter().map(|(key, value)| if key == "map" { (key, (-1).into()) } else { (key, value) }).collect::<serde_json::Map<_, _>>()), serde_json::json!({}), &[0.0; 6]).unwrap();
-        assert_eq!(mapless.menu.as_ref().unwrap().looks.as_ref().unwrap().materials[0].clearcoat.as_ref().unwrap().map, None);
-        let past = coated(serde_json::json!(coat().as_object().unwrap().clone().into_iter().map(|(key, value)| if key == "map" { (key, 1.into()) } else { (key, value) }).collect::<serde_json::Map<_, _>>()), serde_json::json!({}), &[0.0; 6]).unwrap();
-        assert_eq!(past.menu.as_ref().unwrap().looks.as_ref().unwrap().materials[0].clearcoat.as_ref().unwrap().map, None, "a map past clearcoatMaps reads as none");
-        let with = |key: &str, value: Value| { let mut coat = coat(); coat[key] = value; coated(coat, serde_json::json!({}), &[0.0; 6]).unwrap().menu.unwrap().looks.unwrap().materials[0].clearcoat.clone().unwrap() };
-        assert_eq!(with("fallback", (-1).into()).fallback, None, "a fallback of -1 reflects Unity's default cube");
-        assert_eq!(with("fallback", 1.into()).fallback, None, "a fallback past clearcoatFallbacks reads as none");
-        assert!(!with("litFallback", false.into()).lit_fallback);
-        with("forceFallback", true.into());
-        assert_eq!(with("fresnelStrength", Value::Null).fresnel_strength, None, "a null Fresnel strength is a shader before it had one");
-        assert_eq!(with("exposureOcclusion", 0.into()).exposure_occlusion, 0.0);
-        assert!(coated(Value::Null, serde_json::json!({}), &[0.0; 6]).unwrap().skinned().unwrap().draws.iter().all(|draw| !draw.features.coat), "a null coat is none");
-    }
-
-    #[test]
-    fn a_draw_a_material_choice_moves_onto_a_coated_cell_is_coated() {
-        let mut model = coated(coat(), serde_json::json!({}), &[0.0; 6]).unwrap();
-        let mut moved = |choices: Vec<[f32; 4]>| {
-            model.menu.as_mut().unwrap().targets.push(expressions::Target { effect: expressions::Effect::Material { node: 1, choices }, default: 0.0 });
-            let draws: Vec<(usize, bool)> = model.skinned().unwrap().draws.iter().map(|draw| (draw.material, draw.features.coat)).collect();
-            model.menu.as_mut().unwrap().targets.pop();
-            draws
-        };
-        assert_eq!(moved(vec![[1.0, 1.0, 0.05, 0.0]]), vec![(0, true), (1, false)], "a choice that stays on its uncoated cell keeps the draw plain");
-        assert_eq!(moved(vec![[1.0, 1.0, 0.05, 0.0], [1.0, 1.0, -0.5, 0.0]]), vec![(0, true), (1, true)], "a choice onto the coated cell, though not the default, coats the draw");
-    }
-
-    #[test]
-    fn a_malformed_clear_coat_is_refused() {
-        let with = |key: &str, value: Value| { let mut coat = coat(); coat[key] = value; coat };
-        for (coat, extra, why) in [
-            (with("map", (-2).into()), serde_json::json!({}), "a map below -1"),
-            (with("inverts", serde_json::json!([false, true, false])), serde_json::json!({}), "three inverts"),
-            (with("gsaa", serde_json::json!([0.15])), serde_json::json!({}), "a gsaa of one"),
-            ({ let mut coat = coat(); coat.as_object_mut().unwrap().remove("gsaa"); coat }, serde_json::json!({}), "a coat without gsaa"),
-            (with("st", serde_json::json!([1, 1, 0])), serde_json::json!({}), "an st of three"),
-            (with("strength", "wet".into()), serde_json::json!({}), "a strength that is no number"),
-            (coat(), serde_json::json!({"clearcoatMaps": [7]}), "a map image the file lacks"),
-            (with("fallback", (-2).into()), serde_json::json!({}), "a fallback below -1"),
-            (with("litFallback", 1.into()), serde_json::json!({}), "a litFallback that is no bool"),
-            (with("forceFallback", 1.into()), serde_json::json!({}), "a forceFallback that is no bool"),
-            (with("fresnelStrength", true.into()), serde_json::json!({}), "a fresnelStrength that is neither null nor a number"),
-            (with("fresnelStrength", "strong".into()), serde_json::json!({}), "a fresnelStrength in words"),
-            (with("exposureOcclusion", Value::Null), serde_json::json!({}), "a null exposureOcclusion"),
-            (with("exposureOcclusion", serde_json::json!([0])), serde_json::json!({}), "an exposureOcclusion in a list"),
-            (coat(), serde_json::json!({"clearcoatFallbacks": [7]}), "a fallback image the file lacks"),
-            (coat(), serde_json::json!({"clearcoatFallbacks": [1]}), "a fallback image of another size"),
-        ] {
-            assert!(coated(coat, extra, &[0.0; 6]).is_err(), "{why} is refused");
-        }
-        for key in ["fallback", "litFallback", "forceFallback", "fresnelStrength", "exposureOcclusion"] {
-            let mut coat = coat();
-            coat.as_object_mut().unwrap().remove(key);
-            assert!(coated(coat, serde_json::json!({}), &[0.0; 6]).is_err(), "a coat without {key} is refused");
-        }
-        assert!(coated(with("fallback", (-2).into()), serde_json::json!({}), &[0.0; 6]).err().is_some_and(|error| error.contains("a clear coat's fallback is -1 or a place in clearcoatFallbacks")), "the refusal names its key");
-        assert!(coated(coat(), serde_json::json!({}), &[0.0; 4]).is_err(), "a second UV of another length is refused");
-    }
-
-    #[test]
-    fn an_animated_clear_coat_offset_reaches_its_regions_surface() {
-        let model = coated(coat(), serde_json::json!({}), &[0.0; 6]).unwrap();
-        let menu = model.menu.as_ref().unwrap();
-        let mut skinned = model.skinned().unwrap();
-        let surface = skinned.vertices[0].surface as usize;
-        assert!(surface != 0 && skinned.vertices[3..].iter().all(|vertex| vertex.surface == 0), "the region's vertices take a surface of their own");
-        let row = expressions::Field::ClearCoatSt as usize;
-        let bit = row * 4 + 2;
-        assert_eq!(skinned.surfaces[surface].animated[bit / 32] & (1 << (bit % 32)), 0, "at its default the material's own st holds");
-        skinned.surface_values(menu, &[0.75]);
-        assert_eq!(skinned.surfaces[surface].look[row][2], 0.75);
-        assert_ne!(skinned.surfaces[surface].animated[bit / 32] & (1 << (bit % 32)), 0, "an animated offset x replaces the material's");
     }
 
     pub fn exporter_fixture() -> Vec<u8> {

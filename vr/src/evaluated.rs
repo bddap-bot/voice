@@ -9,7 +9,7 @@ use avatar_core::model::{ContactShape, LipSync, MaterialProperty};
 use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
-use crate::vrm::spring::{Hand, Reach};
+use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::{Material, Model, Pose};
 
 /// The descriptor's viseme order puts `aa` here.
@@ -17,7 +17,7 @@ const AA: f32 = 10.0;
 /// The host's name for the wearer, whose controllers and fingertip touch the figure as another player's hands do.
 const WEARER: u64 = 1;
 /// The wearer's hands the figure feels, each named across frames by its place here, with its contact tags.
-const HANDS: [(&str, &[&str]); 3] = [("left controller", crate::vrm::contact::HAND[0]), ("right controller", crate::vrm::contact::HAND[1]), (crate::FINGERTIP, crate::vrm::contact::FINGER)];
+const HANDS: [(&str, &[&str]); 3] = [("left controller", crate::vrm::hands::HAND[0]), ("right controller", crate::vrm::hands::HAND[1]), (crate::FINGERTIP, crate::vrm::hands::FINGER)];
 
 /// Where a PhysBone chain ends, as the core's replay places its tips, with the chain's length to it from its root at
 /// rest.
@@ -105,7 +105,7 @@ impl Targets {
     }
 }
 
-fn morph_target(avatar: &avatar_core::Avatar, node: usize, name: &str) -> Option<(usize, usize)> {
+pub fn morph_target(avatar: &avatar_core::Avatar, node: usize, name: &str) -> Option<(usize, usize)> {
     let mesh = avatar.gltf["nodes"].as_array()?.get(node)?["mesh"].as_u64()? as usize;
     let target = avatar.gltf["meshes"][mesh]["extras"]["targetNames"].as_array()?.iter().position(|target| target.as_str() == Some(name))?;
     (target < avatar.gltf["meshes"][mesh]["primitives"][0]["targets"].as_array()?.len()).then_some((mesh, target))
@@ -275,7 +275,7 @@ impl Evaluated {
             .iter()
             .map(|hand| {
                 let nearest = self.bones.iter().map(|&(from, to, at, radius)| {
-                    let (a, b) = crate::vrm::contact::closest(hand.from, hand.to, place(from, Vec3::ZERO), place(to, at));
+                    let (a, b) = crate::vrm::hands::closest(hand.from, hand.to, place(from, Vec3::ZERO), place(to, at));
                     (a.distance(b) - hand.radius - radius * space[to].scale.x.abs() * scale, to)
                 });
                 let (gap, node) = nearest.min_by(|a, b| a.0.total_cmp(&b.0)).map_or((f32::INFINITY, None), |(gap, node)| (gap, Some(node)));
@@ -562,7 +562,7 @@ mod tests {
         crate::operate(&mut toggled, hat, [0.5, 0.5]);
         let after = drawn(&mut toggled);
         assert_ne!(before, after, "the toggle changes what the figure draws");
-        let kept = Configuration::of(crate::settings::shown(menu, &toggled));
+        let kept = Configuration { parameters: crate::settings::shown(menu, &toggled) };
         assert_eq!(kept.parameters.get("Hat"), Some(&hat.value));
         let mut again = fresh();
         again.restore(&kept);

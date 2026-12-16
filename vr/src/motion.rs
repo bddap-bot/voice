@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use glam::{Quat, Vec3};
 use serde::Deserialize;
 
-use crate::vrm::{Bone, Bones, Humanoid, Version};
+use crate::vrm::{Bone, Bones, Humanoid};
 
 /// The family of the standing idles: the overlay rotates through every clip of it.
 pub const IDLE: &str = "idle";
@@ -99,12 +99,11 @@ pub struct Clip {
 }
 
 impl Clip {
-    pub fn parse(bytes: &[u8], version: Version, rest_hips: Option<Vec3>) -> Result<Clip, String> {
+    pub fn parse(bytes: &[u8], rest_hips: Option<Vec3>) -> Result<Clip, String> {
         let source: Source = serde_json::from_slice(bytes).map_err(|error| format!("invalid motion: {error}"))?;
         if !source.duration.is_finite() || source.duration <= 0.0 {
             return Err("invalid motion duration".into());
         }
-        let mirrored = version == Version::Zero;
         let mut tracks: Vec<(Vec<f32>, Vec<(Bone, Vec<Quat>)>)> = Vec::new();
         let mut hips = None;
         for track in source.tracks {
@@ -115,7 +114,7 @@ impl Clip {
             }
             if width == 4 {
                 let Some(bone) = Bone::named(bone) else { continue };
-                let values = track.values.chunks_exact(4).map(|v| if mirrored { Quat::from_xyzw(-v[0], v[1], -v[2], v[3]) } else { Quat::from_xyzw(v[0], v[1], v[2], v[3]) }).collect();
+                let values = track.values.chunks_exact(4).map(|v| Quat::from_xyzw(v[0], v[1], v[2], v[3])).collect();
                 for (_, shared) in &mut tracks {
                     shared.retain(|&(listed, _)| listed != bone);
                 }
@@ -127,7 +126,7 @@ impl Clip {
                 let Some(rest) = rest_hips else { continue };
                 let height = source.hips_height.filter(|&height| height > 0.0).ok_or("motion has no source hips height")?;
                 let scale = rest.y.abs() / height;
-                let values = track.values.chunks_exact(3).map(|v| Vec3::new(v[0], v[1], v[2]) * scale * if mirrored { Vec3::new(-1.0, 1.0, -1.0) } else { Vec3::ONE }).collect();
+                let values = track.values.chunks_exact(3).map(|v| Vec3::new(v[0], v[1], v[2]) * scale).collect();
                 hips = Some(Keys { times: track.times, values });
             }
         }
@@ -392,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_track_interpolates_between_keys_and_holds_past_its_ends() {
-        let clip = Clip::parse(&motion(&[0.0, 1.0, 0.5], None), Version::One, None).unwrap();
+        let clip = Clip::parse(&motion(&[0.0, 1.0, 0.5], None), None).unwrap();
         for (time, expected) in [(-1.0, 0.0), (0.5, 0.5), (1.5, 0.75), (2.5, 0.5)] {
             assert!((angle(clip.sample(time).rotations["spine"]) - expected).abs() < 1e-4, "at {time}");
         }
@@ -407,30 +406,28 @@ mod tests {
             { "name": "spine.quaternion", "times": [0.0], "values": first },
             { "name": "spine.quaternion", "times": [0.0, 1.0], "values": last },
         ] });
-        let clip = Clip::parse(&serde_json::to_vec(&json).unwrap(), Version::One, None).unwrap();
+        let clip = Clip::parse(&serde_json::to_vec(&json).unwrap(), None).unwrap();
         assert!((angle(clip.sample(0.5).rotations["spine"]) - 0.7).abs() < 1e-5);
     }
 
     #[test]
-    fn a_vrm_0_figure_takes_the_motion_mirrored_and_hips_scaled_to_its_own_height() {
-        let clip = Clip::parse(&motion(&[0.4, 0.4], Some(&[50.0, 50.0])), Version::Zero, Some(Vec3::new(0.0, 0.9, 0.0))).unwrap();
-        let rotation = clip.rotations[0].keys.values[0];
-        assert!(rotation.abs_diff_eq(Quat::from_xyzw(-0.0, 0.0, -(0.2f32).sin(), (0.2f32).cos()), 1e-6));
+    fn the_hips_are_scaled_to_the_figures_own_height() {
+        let clip = Clip::parse(&motion(&[0.4, 0.4], Some(&[50.0, 50.0])), Some(Vec3::new(0.0, 0.9, 0.0))).unwrap();
         assert!(clip.hips.unwrap().values[0].abs_diff_eq(Vec3::new(0.0, 0.45, 0.0), 1e-6));
     }
 
     #[test]
     fn an_invalid_motion_is_refused() {
-        assert!(Clip::parse(b"{}", Version::One, None).is_err());
+        assert!(Clip::parse(b"{}", None).is_err());
         let short = serde_json::json!({ "duration": 1.0, "tracks": [{ "name": "spine.quaternion", "times": [0.0], "values": [0.0, 0.0] }] });
-        assert!(Clip::parse(&serde_json::to_vec(&short).unwrap(), Version::One, None).err().unwrap().contains("disagrees"));
+        assert!(Clip::parse(&serde_json::to_vec(&short).unwrap(), None).err().unwrap().contains("disagrees"));
         let scale = serde_json::json!({ "duration": 1.0, "tracks": [{ "name": "spine.scale", "times": [0.0], "values": [1.0, 1.0, 1.0] }] });
-        assert!(Clip::parse(&serde_json::to_vec(&scale).unwrap(), Version::One, None).is_err());
+        assert!(Clip::parse(&serde_json::to_vec(&scale).unwrap(), None).is_err());
     }
 
     #[test]
     fn a_single_clip_keeps_its_authored_pose_instead_of_the_fallback() {
-        let clip = Clip::parse(&motion(&[0.3, 0.5], Some(&[50.0, 60.0])), Version::One, Some(Vec3::Y)).unwrap();
+        let clip = Clip::parse(&motion(&[0.3, 0.5], Some(&[50.0, 60.0])), Some(Vec3::Y)).unwrap();
         let standing = Humanoid { rotations: [(Bone::named("spine").unwrap(), Quat::from_rotation_z(1.0))].into_iter().collect(), hips: None };
         let mut animator = Animator::new(HashMap::from([("idle".to_owned(), clip)]), Vec::new(), Random(7));
         for (delta, expected) in [(0.0, 0.3), (0.5, 0.4), (0.5, 0.5)] {
@@ -444,18 +441,16 @@ mod tests {
     #[test]
     fn the_bundled_walk_has_no_leg_jump_at_the_loop_seam() {
         let bytes = include_bytes!("../motions/walk.json");
-        for version in [Version::Zero, Version::One] {
-            let clip = Clip::parse(bytes, version, Some(Vec3::Y)).unwrap();
-            let (start, end) = (clip.sample(0.0), clip.sample(clip.duration()));
-            for bone in ["leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot"] {
-                assert!(start.rotations[bone].angle_between(end.rotations[bone]) < 1e-3, "{bone}");
-            }
-            assert!(start.hips.unwrap().abs_diff_eq(end.hips.unwrap(), 1e-5));
+        let clip = Clip::parse(bytes, Some(Vec3::Y)).unwrap();
+        let (start, end) = (clip.sample(0.0), clip.sample(clip.duration()));
+        for bone in ["leftUpperLeg", "leftLowerLeg", "leftFoot", "rightUpperLeg", "rightLowerLeg", "rightFoot"] {
+            assert!(start.rotations[bone].angle_between(end.rotations[bone]) < 1e-3, "{bone}");
         }
+        assert!(start.hips.unwrap().abs_diff_eq(end.hips.unwrap(), 1e-5));
     }
 
     fn animator(names: &[&str]) -> Animator {
-        let clips = names.iter().enumerate().map(|(at, name)| (name.to_string(), Clip::parse(&motion(&[at as f32 * 0.5; 20], None), Version::One, None).unwrap())).collect();
+        let clips = names.iter().enumerate().map(|(at, name)| (name.to_string(), Clip::parse(&motion(&[at as f32 * 0.5; 20], None), None).unwrap())).collect();
         Animator::new(clips, Vec::new(), Random(7))
     }
 
@@ -491,7 +486,7 @@ mod tests {
         let first = serde_json::json!({ "name": "a", "duration": 1.0, "hipsHeight": 100.0, "tracks": [neck(0.6), hips] });
         let second = serde_json::json!({ "name": "b", "duration": 1.0, "tracks": [{ "name": "spine.quaternion", "times": [0.0], "values": [0.0, 0.0, 0.0, 1.0] }] });
         let rest = Some(Vec3::new(0.0, 1.0, 0.0));
-        let clips = [("idle", first), ("idle-2", second)].map(|(name, json)| (name.to_owned(), Clip::parse(&serde_json::to_vec(&json).unwrap(), Version::One, rest).unwrap()));
+        let clips = [("idle", first), ("idle-2", second)].map(|(name, json)| (name.to_owned(), Clip::parse(&serde_json::to_vec(&json).unwrap(), rest).unwrap()));
         let mut animator = Animator::new(HashMap::new(), Vec::new(), Random(3));
         animator.clips = clips.into_iter().collect();
         animator.play(Some("idle"), IDLE_FADE, false);
@@ -517,7 +512,7 @@ mod tests {
 
     #[test]
     fn it_walks_exactly_while_asked_then_stands() {
-        let clip = Clip::parse(include_bytes!("../motions/walk.json"), Version::One, Some(Vec3::Y)).unwrap();
+        let clip = Clip::parse(include_bytes!("../motions/walk.json"), Some(Vec3::Y)).unwrap();
         let mut animator = animator(&["idle", "wave"]);
         animator.clips.insert(WALK.to_owned(), clip);
         for _ in 0..1000 { animator.update(0.05); assert!(!walking(&animator), "standing unless asked"); }
@@ -628,7 +623,7 @@ mod tests {
 
     #[test]
     fn an_idle_change_sometimes_shows_one_of_the_figures_own_expressions_over_the_mood() {
-        let clips = ["idle", "idle-2"].iter().map(|name| (name.to_string(), Clip::parse(&motion(&[0.0; 4], None), Version::One, None).unwrap())).collect();
+        let clips = ["idle", "idle-2"].iter().map(|name| (name.to_string(), Clip::parse(&motion(&[0.0; 4], None), None).unwrap())).collect();
         let mut animator = Animator::new(clips, vec!["smug".into()], Random(11));
         animator.mood("pleased");
         let mut shown = 0;

@@ -33,7 +33,7 @@ fn clips(relay: &mut Relay, model: &Model, staged: Option<&Path>) -> Result<(Vec
         return Err(format!("clips a spread is measured against did not read: {}", unread.join("; ")));
     }
     let mut clips: Vec<(String, Clip)> = served.into_iter().filter(|(name, _)| reference(name)).collect();
-    clips.push((WALK.to_owned(), Clip::parse(arms::WALK, model.version, model.rest_hips())?));
+    clips.push((WALK.to_owned(), Clip::parse(arms::WALK, model.rest_hips())?));
     clips.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((clips, digest))
 }

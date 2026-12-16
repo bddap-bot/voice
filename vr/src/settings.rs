@@ -61,29 +61,35 @@ pub fn shown(controls: &[Control], controller: &dyn Parameters) -> HashMap<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vrm::expressions::{Controller, Expressions};
+
+    struct Values(HashMap<String, f32>);
+
+    impl Parameters for Values {
+        fn get(&self, name: &str) -> f32 {
+            self.0.get(name).copied().unwrap_or(0.0)
+        }
+
+        fn set(&mut self, name: &str, value: f32) {
+            self.0.insert(name.to_owned(), value);
+        }
+    }
 
     #[test]
     fn a_setting_survives_a_new_reader_and_stays_with_its_avatar() {
         let directory = std::env::temp_dir().join(format!("voice-vr-settings-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let _ = std::fs::remove_file(directory.join("menus.json"));
-        let expressions = Expressions::parse(&serde_json::json!({
-            "menu": [{"name": "Hat", "type": "toggle", "parameter": "Hat"}, {"name": "Wave", "type": "button", "parameter": "Wave"}],
-            "parameters": [{"name": "Hat", "type": "bool"}, {"name": "Wave", "type": "bool"}],
-            "layers": [], "clips": [], "targets": []
-        }))
-        .unwrap();
+        let control = |name: &str, kind: Kind| Control { name: name.to_owned(), kind, parameter: name.to_owned(), value: 1.0, axes: Vec::new(), controls: Vec::new(), icon: None };
+        let menu = [control("Hat", Kind::Toggle), control("Wave", Kind::Button)];
+        let mut values = Values(HashMap::new());
+        values.set("Hat", 1.0);
+        values.set("Wave", 1.0);
         let mut settings = Settings::read(&directory);
-        let mut controller = Controller::new(&expressions, &settings.of("a"));
-        controller.set("Hat", 1.0);
-        controller.set("Wave", 1.0);
-        settings.keep("a", controller.configuration(shown(&expressions.menu, &controller))).unwrap();
+        settings.keep("a", Configuration { parameters: shown(&menu, &values) }).unwrap();
         let again = Settings::read(&directory);
         assert_eq!(again.of("a").parameters, HashMap::from([("Hat".to_owned(), 1.0)]));
         assert!(again.of("b").parameters.is_empty());
-        assert_eq!(Controller::new(&expressions, &again.of("a")).get("Hat"), 1.0);
-        settings.keep("b", controller.configuration(shown(&expressions.menu, &controller))).unwrap();
+        settings.keep("b", Configuration { parameters: shown(&menu, &values) }).unwrap();
         settings.forget("a").unwrap();
         let reset = Settings::read(&directory);
         assert!(reset.of("a").parameters.is_empty(), "defaults clear what was kept");

@@ -380,8 +380,8 @@ struct ThemeData {
     exposure: f32,
 }
 
-fn look_data(look: &crate::vrm::expressions::Look, menu: Option<&crate::vrm::expressions::Expressions>, places: &[Place], rim_tint_layer: i32) -> LookData {
-    use crate::vrm::expressions::{Field, Lighting, Mapping};
+fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_layer: i32) -> LookData {
+    use crate::vrm::expressions::{Lighting, Mapping};
     let decal = |value: fn(&crate::vrm::expressions::Decal) -> f32| look.decals.each_ref().map(|decal| decal.as_ref().map_or(0.0, value));
     let emission = look.emission.as_ref();
     let shadow = match &look.lighting {
@@ -421,8 +421,8 @@ fn look_data(look: &crate::vrm::expressions::Look, menu: Option<&crate::vrm::exp
             Lighting::Lit { shadow_tint, .. } => shadow_tint,
             _ => 0.0,
         },
-        light_add: menu.and_then(|menu| menu.look_rest(look, Field::LightAdd)).unwrap_or(0.0),
-        brightness: menu.and_then(|menu| menu.look_rest(look, Field::Brightness)).unwrap_or(1.0),
+        light_add: 0.0,
+        brightness: 1.0,
         shadowed: features.shadow as u32,
         shadow_border: shadow.map_or(0.0, |shadow| shadow.border),
         shadow_blur: shadow.map_or(0.0, |shadow| shadow.blur),
@@ -1147,14 +1147,13 @@ impl Renderer {
     }
 
     pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let looks = model.looks();
+        let looks = model.looks.as_ref();
         let decals = looks.map(|looks| &looks.decals[..]).unwrap_or_default();
         let (pages, places) = decal_pages(decals);
         if pages.len() > *DECAL_PAGES {
             return Err(format!("the decals take {} pages, over {}", pages.len(), *DECAL_PAGES));
         }
         let prepassed = |material: &crate::vrm::Material| material.alpha != Alpha::Blend && material.depth_write;
-        let untinted = model.menu.as_ref().and_then(|menu| menu.untinted.as_ref()).is_some_and(|untinted| !untinted.cells.is_empty());
         let key = |material: &crate::vrm::Material, features: Features, outline: bool, depth: bool| {
             let outline_unlit = outline && material.outline.as_ref().is_some_and(|outline| outline.layered || outline.lighting_mix == 0.0);
             let shading = if depth {
@@ -1163,7 +1162,7 @@ impl Renderer {
                 Shading { outline_unlit, ..Shading::default() }
             } else {
                 let features = Features { coat: features.coat && !outline, ..features };
-                Shading { pages: if features.decals == 0 { 0 } else { pages.len() }, features, untinted, outline_unlit }
+                Shading { pages: if features.decals == 0 { 0 } else { pages.len() }, features, untinted: false, outline_unlit }
             };
             PipelineKey {
             blend: material.alpha == Alpha::Blend,
@@ -1192,12 +1191,8 @@ impl Renderer {
         let joints = skinned.joints();
         let material_data: Vec<MaterialData> = model.materials.iter().map(material_data).collect();
         let places = &places;
-        let look_data: Vec<LookData> = std::iter::once(LookData { page: [-1; 4], rim_tint_layer: -1, brightness: 1.0, ..LookData::default() }).chain(looks.into_iter().flat_map(|looks| looks.materials.iter().map(move |look| look_data(look, model.menu.as_ref(), places, if looks.rim_tint.is_some() { looks.shades.len() as i32 } else { -1 })))).collect();
-        let untinted = model.menu.as_ref().and_then(|menu| menu.untinted.as_ref());
-        let untinted_cells: Vec<[f32; 8]> = match untinted.map(|untinted| &untinted.cells[..]) {
-            Some(cells) if !cells.is_empty() => cells.to_vec(),
-            _ => vec![[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]],
-        };
+        let look_data: Vec<LookData> = std::iter::once(LookData { page: [-1; 4], rim_tint_layer: -1, brightness: 1.0, ..LookData::default() }).chain(looks.into_iter().flat_map(|looks| looks.materials.iter().map(move |look| look_data(look, places, if looks.rim_tint.is_some() { looks.shades.len() as i32 } else { -1 })))).collect();
+        let untinted_cells: [[f32; 8]; 1] = [[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0]];
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut appearance = Appearance {
             id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1228,16 +1223,6 @@ impl Renderer {
         for (at, image) in model.images.iter().enumerate() {
             appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, if masks.contains(&at) { vk::Format::R8G8B8A8_UNORM } else { FORMAT })?);
         }
-        let hue_mask = if let Some(mask) = model.menu.as_ref().and_then(|menu| menu.hue_mask.as_ref()) {
-            let index = appearance.textures.len();
-            appearance.textures.push(texture(gpu, mask.width, mask.height, &mask.rgba, vk::Format::R8G8B8A8_UNORM)?);
-            Some(index)
-        } else { None };
-        let untinted = if let Some(untinted) = untinted {
-            let index = appearance.textures.len();
-            appearance.textures.push(texture(gpu, untinted.image.width, untinted.image.height, &untinted.image.rgba, FORMAT)?);
-            Some(index)
-        } else { None };
         let mut array = |layers: &[&crate::vrm::Image], empty: [u8; 4]| -> Result<usize, String> {
             appearance.textures.push(match layers {
                 [] => layered(gpu, 1, 1, 1, &empty, FORMAT, vk::ImageViewType::TYPE_2D_ARRAY, true)?,
@@ -1297,8 +1282,7 @@ impl Renderer {
         for (material, &set) in model.materials.iter().zip(&sets) {
             let image = |index: Option<usize>| [vk::DescriptorImageInfo::default().image_view(appearance.textures[index.unwrap_or(white)].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let (base, shade, width) = (image(material.base_image), image(material.shade_image), image(material.outline.as_ref().and_then(|outline| outline.width_image)));
-            let mask = image(hue_mask);
-            let untinted = image(untinted);
+            let (mask, untinted) = (image(None), image(None));
             let decal: Vec<_> = decal_textures.iter().map(|&texture| vk::DescriptorImageInfo::default().image_view(appearance.textures[texture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
             let (masks, glow) = match material.own {
                 Some(own) => (image(own.matcap_mask), image(own.emission)),
@@ -1995,7 +1979,7 @@ fn layered(gpu: &Gpu, width: u32, height: u32, layers: u32, texels: &[u8], forma
 mod tests {
     use super::*;
     use crate::vrm::expressions::DecalBlend;
-    use crate::vrm::{tests::figure, Version};
+    use crate::vrm::tests::{figure, Version};
 
     const COVERAGE: f32 = 0.95;
     const COLOR: f32 = 12.0;
@@ -2289,80 +2273,21 @@ mod tests {
     }
 
     #[test]
-    fn material_controls_change_color_without_changing_coverage() {
-        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
-        let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
-        let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(8));
-        let uv = builder.accessor("VEC2", &[[0.25, 0.25].repeat(4), [0.75, 0.25].repeat(4)].concat());
-        let indices = builder.indices(&[0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
-        builder.set("nodes", serde_json::json!([{"mesh": 0}]));
-        builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv}, "indices": indices, "material": 0}]}]));
-        builder.set("materials", serde_json::json!([{"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]));
-        let data = builder.glb();
-        for (space, value) in [(1.0, 1.0 / 3.0), (0.0, 0.5), (2.0, std::f32::consts::TAU / 3.0), (3.0, 1.0), (4.0, 2.0), (5.0, -1.0), (6.0, 1.0), (7.0, 1.0), (8.0, 1.0), (9.0, 1.0), (10.0, 1.0), (11.0, 0.0)] {
-            let tone = [4.0, 5.0, 6.0, 11.0].iter().position(|&at| at == space);
-            let mut model = Model::parse(&data).unwrap();
-            model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: if tone.is_some() || space == 10.0 { vec![128, 64, 32, 255] } else { vec![255, 0, 0, 255] } });
-            model.materials[0].base_image = Some(0);
-            model.materials[0].shade_image = Some(0);
-            let rect = [0.0, 0.0, if space == 2.0 || space >= 4.0 { 1.0 } else { 0.5 }, 1.0];
-            let effect = if let Some(channel) = tone {
-                serde_json::json!({"tone": [{"node": 0, "rect": rect, "channel": channel}]})
-            } else if space == 3.0 {
-                serde_json::json!({"color": [{"node": 0, "rect": rect, "channel": 1, "color": [0.0, 0.0, 0.0]}]})
-            } else if space >= 7.0 {
-                serde_json::json!({"look": [{"node": 0, "rect": rect, "field": "decal", "slot": 1}]})
-            } else {
-                serde_json::json!({"hue": [{"node": 0, "rect": rect, "space": space, "shift": 1.0}]})
+    fn a_decal_lays_its_colour_on_by_its_blend_mode() {
+        use crate::vrm::expressions::Decal;
+        for (blend, albedo, colour) in [(DecalBlend::Replace, [255, 0, 0, 255], [0, 255, 0]), (DecalBlend::Multiply, [255, 0, 0, 255], [0, 255, 0]), (DecalBlend::Lighten, [255, 0, 0, 255], [0, 255, 0]), (DecalBlend::Darken, [128, 64, 32, 255], [64, 255, 255])] {
+            let drawn = |alpha: f32| {
+                let mut look = looks_test::look();
+                look.decals[1] = Some(Decal { alpha, intensity: 1.0, color_blend: blend, image: 0, hue: None });
+                faces_drawn(albedo, look, [[0.0, 0.0, 1.0]; 2], Faces { decals: vec![texel(colour)], ..Faces::default() })[0]
             };
-            let rest = if space == 4.0 || space == 11.0 { 1.0 } else { 0.0 };
-            let mut menu = crate::vrm::expressions::Expressions::parse(&serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": [{"effect": effect, "default": rest}]})).unwrap();
-            let mut mask = vec![255, 255, 255, 255, 0, 0, 0, 255];
-            if let Some(tone) = tone {
-                let channel = [3, 2, 1, 0][tone];
-                mask[..4].fill(0);
-                mask[4..].fill(255);
-                mask[channel] = 255;
-                mask[4 + channel] = 0;
+            let (initial, center) = (drawn(0.0), drawn(1.0));
+            match blend {
+                DecalBlend::Multiply => assert!(center[0] < initial[0] / 4 && center[1] < 8, "multiplying red by green leaves black: {center:?}"),
+                DecalBlend::Lighten => assert!(center[0].abs_diff(initial[0]) <= 2 && center[1] > initial[0] / 2, "lightening red by green keeps the red and lays the green, yellow: {center:?}"),
+                DecalBlend::Darken => assert!(center[0] > initial[0] / 3 && center[0] < initial[0] - initial[0] / 4 && center[1].abs_diff(initial[1]) <= 2 && center[2].abs_diff(initial[2]) <= 2, "darkening brown by cyan keeps the darker red, the cyan's, and the brown's green and blue: {initial:?} to {center:?}"),
+                _ => assert!(center[1] > center[0], "a replacing green decal draws green: {center:?}"),
             }
-            menu.hue_mask = Some(crate::vrm::Image { width: 2, height: 1, rgba: mask });
-            menu.untinted = Some(crate::vrm::expressions::Untinted { image: crate::vrm::Image { width: 4, height: 1, rgba: [[255, 0, 0, 255], [255, 0, 0, 255], [255; 4], [255; 4]].concat() }, cells: vec![[0.0, 0.0, 1.0, 1.0, 0.5, 0.0, 1.0, 1.0]] });
-            let mut look = looks_test::look();
-            look.decals[1] = Some(crate::vrm::expressions::Decal { alpha: 0.0, intensity: 1.0, color_blend: [(8.0, DecalBlend::Multiply), (9.0, DecalBlend::Lighten), (10.0, DecalBlend::Darken)].into_iter().find(|(at, _)| *at == space).map_or(DecalBlend::Replace, |(_, blend)| blend), image: 0, hue: None });
-            menu.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![1, 0, 0, 255] }), materials: vec![look], decals: vec![crate::vrm::Image { width: 2, height: 1, rgba: if space == 10.0 { vec![64, 255, 255, 255, 0, 0, 0, 0] } else { vec![0, 255, 0, 255, 0, 0, 0, 0] } }], matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None });
-            model.menu = Some(menu);
-            let mut skinned = model.skinned().unwrap();
-            let original_vertices = bytes_of(&skinned.vertices).to_vec();
-            let worlds = model.worlds(&model.rest());
-            let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
-            let placement = fit.placement(&model, &worlds, crate::FLOOR);
-            let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
-            let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-            let eyes = [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None];
-            let mut capture = |skinned: &Skinned| {
-                appearance.update(skinned, &worlds, placement, &[]);
-                renderer.render(&appearance, eyes, Mat4::IDENTITY, 32).unwrap();
-                renderer.read().unwrap()
-            };
-            let before = capture(&skinned);
-            skinned.surface_values(model.menu.as_ref().unwrap(), &[value]);
-            let after = capture(&skinned);
-            assert_eq!(bytes_of(&skinned.vertices), original_vertices, "material animation does not rewrite the mesh");
-            assert!(before.chunks_exact(4).zip(after.chunks_exact(4)).all(|(a, b)| a[3] == b[3]));
-            let center = pixel(&after, 64, 8, 16);
-            assert_eq!(pixel(&after, 64, 24, 16), pixel(&before, 64, 24, 16), "the neighboring atlas region or masked texel stays unchanged");
-            let initial = pixel(&before, 64, 8, 16);
-            if space == 4.0 { assert!(center[0] < initial[0], "gamma darkens the midtone"); }
-            else if space == 5.0 { assert!(center[0] < initial[0] && center[1] > initial[1], "desaturation moves red toward luminance"); }
-            else if space == 6.0 { assert!(center[0] > initial[0], "brightness raises the midtone"); }
-            else if space == 11.0 { assert!(center[0].abs_diff(initial[0]) <= 2 && center[2] > initial[2] + 16 && center[1] > initial[1], "an HSV saturation of 0 greys brown at its red's value: {initial:?} to {center:?}"); }
-            else if space == 8.0 { assert!(center[0] < initial[0] / 4 && center[1] < 8, "multiplying red by green leaves black: {center:?}"); }
-            else if space == 9.0 { assert!(center[0].abs_diff(initial[0]) <= 2 && center[1] > initial[0] / 2, "lightening red by green keeps the red and lays the green, yellow: {center:?}"); }
-            else if space == 10.0 { assert!(center[0] > initial[0] / 3 && center[0] < initial[0] - initial[0] / 4 && center[1].abs_diff(initial[1]) <= 2 && center[2].abs_diff(initial[2]) <= 2, "darkening brown by cyan keeps the darker red, the cyan's, and the brown's green and blue: {initial:?} to {center:?}"); }
-            else { assert!(center[1] > center[0], "material control {space} produces green: {center:?}"); }
-            skinned.surface_values(model.menu.as_ref().unwrap(), &[rest]);
-            let again = capture(&skinned);
-            assert!(before.iter().zip(again).all(|(&a, b)| a.abs_diff(b) <= 1));
         }
     }
 
@@ -2407,7 +2332,7 @@ mod tests {
         });
         let own = crate::vrm::OwnLook { look: 0, emission: add(emission), matcap_mask: add(matcap_mask) };
         model.materials[0].own = Some(own);
-        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None });
+        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None });
         let skinned = model.skinned().unwrap();
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
@@ -2617,17 +2542,16 @@ mod tests {
     const LATER: f64 = 20.0 / 3.0;
 
     /// Two quads over the left and right texels of a 2x1 atlas of `rgba`, the left one's material carrying `look`, drawn
-    /// before and after its one target `effect` moves from `rest` to `value`: the left quad's pixel each time, and whether
-    /// the right one stayed as it was.
-    fn look_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, effect: Option<serde_json::Value>, rest: f32, value: f32, matcaps: Vec<crate::vrm::Image>) -> ([u8; 4], [u8; 4], bool) {
-        coat_drawn(rgba, look, effect, rest, value, matcaps, Vec::new(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z)
+    /// at the start and `LATER`: the left quad's pixel each time, and whether the right one stayed as it was.
+    fn look_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>) -> ([u8; 4], [u8; 4], bool) {
+        coat_drawn(rgba, look, matcaps, Vec::new(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z)
     }
 
     /// `look_drawn` with `clearcoat_maps`, read through a second UV equal to the first, and `clearcoat_fallbacks`. The
     /// figure's model space is `turn`ed in the space it is placed in, where it stands and faces as it does unturned, so
     /// it draws the same but for what its model space reaches. `normal` is a corner's normal there by its x.
     #[allow(clippy::too_many_arguments)]
-    fn coat_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, effect: Option<serde_json::Value>, rest: f32, value: f32, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, clearcoat_fallbacks: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
+    fn coat_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, clearcoat_fallbacks: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| (turn.inverse() * Vec3::new(x, y, 0.0)).to_array()).collect::<Vec<_>>());
@@ -2641,9 +2565,7 @@ mod tests {
         model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: rgba.to_vec() });
         model.materials[0].base_image = Some(0);
         model.materials[0].shade_image = Some(0);
-        let targets: Vec<serde_json::Value> = effect.into_iter().map(|effect| serde_json::json!({"effect": effect, "default": rest})).collect();
-        let mut menu = crate::vrm::expressions::Expressions::parse(&serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": targets})).unwrap();
-        menu.looks = Some(crate::vrm::expressions::Looks {
+        model.looks = Some(crate::vrm::expressions::Looks {
             index: Some(crate::vrm::Image { width: 2, height: 1, rgba: vec![1, 0, 0, 255, 0, 0, 0, 255] }),
             materials: vec![look],
             decals: vec![crate::vrm::Image { width: 1, height: 1, rgba: vec![0, 255, 0, 255] }],
@@ -2651,13 +2573,11 @@ mod tests {
             matcap_masks: None,
             emission: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![255; 4] }),
             clearcoat_maps,
-            outline: None,
             shades: Vec::new(),
             rim_tint: None,
             clearcoat_fallbacks,
         });
-        model.menu = Some(menu);
-        let mut skinned = model.skinned().unwrap();
+        let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
         let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT)) * Mat4::from_quat(turn);
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
@@ -2670,8 +2590,6 @@ mod tests {
             renderer.read().unwrap()
         };
         let before = capture(&skinned, 0.0);
-        let targets = model.menu.as_ref().unwrap().targets.len();
-        skinned.surface_values(model.menu.as_ref().unwrap(), &vec![value; targets]);
         let after = capture(&skinned, LATER);
         (pixel(&before, 64, 8, 16), pixel(&after, 64, 8, 16), pixel(&before, 64, 24, 16) == pixel(&after, 64, 24, 16))
     }
@@ -2680,24 +2598,22 @@ mod tests {
     fn a_flat_material_draws_its_albedo_under_its_cap_whichever_way_it_faces() {
         let mut flat = looks_test::look();
         flat.lighting = crate::vrm::expressions::Lighting::Flat { cap: Some(1.0), shadow: None };
-        let (drawn, _, _) = look_drawn([128, 64, 32, 255], flat.clone(), None, 0.0, 0.0, Vec::new());
+        let (drawn, _, _) = look_drawn([128, 64, 32, 255], flat.clone(), Vec::new());
         assert!(drawn[..3].iter().zip([128, 64, 32]).all(|(&a, b)| a.abs_diff(b) <= 2), "capped at 1 under the overlay's lights, the albedo as its texture holds it: {drawn:?}");
-        let (lit, _, _) = look_drawn([128, 64, 32, 255], looks_test::look(), None, 0.0, 0.0, Vec::new());
+        let (lit, _, _) = look_drawn([128, 64, 32, 255], looks_test::look(), Vec::new());
         assert!(lit[..3].iter().zip([128, 64, 32]).any(|(&a, b)| a.abs_diff(b) > 8), "a lit material facing the viewer is shaded by its lights' angles: {lit:?}");
         flat.lighting = crate::vrm::expressions::Lighting::Flat { cap: None, shadow: None };
-        let (uncapped, _, _) = look_drawn([128, 64, 32, 255], flat, None, 0.0, 0.0, Vec::new());
+        let (uncapped, _, _) = look_drawn([128, 64, 32, 255], flat, Vec::new());
         assert!(uncapped[0] > 140, "uncapped, it takes its main and ambient light whole: {uncapped:?}");
     }
 
-    /// What `faces_drawn` lays beyond its look: the looks' decal and matcap images, shade layers and rim tint, the menu's targets,
-    /// each at its default, and whether the quads turn their back faces to the viewer, drawn two-sided.
+    /// What `faces_drawn` lays beyond its look: the looks' decal and matcap images, shade layers and rim tint, and whether the quads turn their back faces to the viewer, drawn two-sided.
     #[derive(Default)]
     struct Faces {
         decals: Vec<crate::vrm::Image>,
         matcaps: Vec<crate::vrm::Image>,
         shades: Vec<crate::vrm::Image>,
         rim_tint: Option<crate::vrm::Image>,
-        targets: Vec<serde_json::Value>,
         back: bool,
     }
 
@@ -2715,9 +2631,7 @@ mod tests {
         let mut model = Model::parse(&builder.glb()).unwrap();
         model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: rgba.to_vec() });
         model.materials[0].base_image = Some(0);
-        let mut menu = crate::vrm::expressions::Expressions::parse(&serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": faces.targets})).unwrap();
-        menu.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![1, 0, 0, 255] }), materials: vec![look], decals: faces.decals, matcaps: faces.matcaps, matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: faces.shades, rim_tint: faces.rim_tint });
-        model.menu = Some(menu);
+        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![1, 0, 0, 255] }), materials: vec![look], decals: faces.decals, matcaps: faces.matcaps, matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: faces.shades, rim_tint: faces.rim_tint });
         let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
         [8, 24].map(|x| pixel(&pixels, 64, x, 16))
     }
@@ -2740,20 +2654,7 @@ mod tests {
     }
 
     #[test]
-    fn a_colour_region_moves_the_shade_as_it_moves_the_albedo() {
-        use crate::vrm::expressions::{Lighting, Shadow};
-        let mut look = looks_test::look();
-        look.lighting = Lighting::Flat { cap: Some(1.0), shadow: Some(Shadow { border: 0.5, blur: 0.1, strength: 1.0, second: None, edge: None }) };
-        let [toward, away] = [[0.4685, 0.7496, 0.5622], [-0.4685, -0.7496, 0.5622]];
-        let grey = 0.21586;
-        let doubled = serde_json::json!({"effect": {"color": [{"node": 0, "rect": [0, 0, 1, 1], "channel": 0, "color": [grey, grey, grey]}]}, "default": 2.0 * grey});
-        let [lit, dark] = faces_drawn([128, 128, 128, 255], look, [toward, away], Faces { shades: vec![texel([64, 64, 64])], targets: vec![doubled], ..Faces::default() });
-        assert!(lit[0].abs_diff(176) <= 3 && lit[1].abs_diff(128) <= 2, "the region doubles the albedo's linear red: {lit:?}");
-        assert!(dark[0].abs_diff(90) <= 3 && dark[1].abs_diff(64) <= 2, "and the shade's, which a shade the region left would hold at its own: {dark:?}");
-    }
-
-    #[test]
-    fn a_shade_keeps_of_what_the_menu_and_a_decal_make_of_the_albedo_the_share_it_keeps_of_each_channel() {
+    fn a_shade_keeps_of_what_a_decal_makes_of_the_albedo_the_share_it_keeps_of_each_channel() {
         use crate::vrm::expressions::{Decal, DecalBlend, Lighting, SecondShadow, Shadow};
         const ALBEDO: [u8; 3] = [230, 128, 0];
         const DECAL: [u8; 3] = [128, 230, 128];
@@ -2768,23 +2669,17 @@ mod tests {
             })
         };
         let [toward, away] = [[0.4685, 0.7496, 0.5622], [-0.4685, -0.7496, 0.5622]];
-        let turned = serde_json::json!({"effect": {"hue": [{"node": 0, "rect": [0, 0, 1, 1], "space": 1.0, "shift": 1.0}]}, "default": 1.0 / 3.0});
-        let unsaturated = serde_json::json!({"effect": {"tone": [{"node": 0, "rect": [0, 0, 1, 1], "channel": 3}]}, "default": 0.0});
         for (second, shade) in [(None, [128, 64, 0]), (Some(SecondShadow { border: 0.5, blur: 0.1, weight: 1.0 }), [64, 128, 0])] {
             let mut look = looks_test::look();
             look.lighting = Lighting::Flat { cap: Some(1.0), shadow: Some(Shadow { border: 0.5, blur: 0.1, strength: 1.0, second: second.clone(), edge: None }) };
             let shades = if second.is_some() { vec![texel([128, 64, 0]), texel(shade)] } else { vec![texel(shade)] };
-            let drawn = |look: &crate::vrm::expressions::Look, targets: Vec<serde_json::Value>| faces_drawn([ALBEDO[0], ALBEDO[1], ALBEDO[2], 255], look.clone(), [toward, away], Faces { shades: shades.clone(), decals: vec![texel(DECAL)], targets, ..Faces::default() });
+            let drawn = |look: &crate::vrm::expressions::Look| faces_drawn([ALBEDO[0], ALBEDO[1], ALBEDO[2], 255], look.clone(), [toward, away], Faces { shades: shades.clone(), decals: vec![texel(DECAL)], ..Faces::default() });
             let near = |drawn: [u8; 4], expected: [u8; 3]| drawn[..3].iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 4);
-            let [_, rest] = drawn(&look, Vec::new());
+            let [_, rest] = drawn(&look);
             assert!(near(rest, shade), "the side turned from the key light draws the shade: {rest:?}");
-            let third = [ALBEDO[2], ALBEDO[0], ALBEDO[1]];
-            let [lit, dark] = drawn(&look, vec![turned.clone()]);
-            assert!(near(lit, third) && near(dark, kept(shade, third)), "a hue turn of a third turns the orange albedo green, and its shade keeps of each channel the share it kept at rest: {lit:?}, {dark:?} for {:?}", kept(shade, third));
             look.decals[0] = Some(Decal { alpha: 1.0, intensity: 1.0, color_blend: DecalBlend::Replace, image: 0, hue: None });
-            let [lit, dark] = drawn(&look, Vec::new());
+            let [lit, dark] = drawn(&look);
             assert!(near(lit, DECAL) && near(dark, kept(shade, DECAL)), "under an opaque decal the shade keeps of the decal the share of each channel it keeps of the albedo: {lit:?}, {dark:?} for {:?}", kept(shade, DECAL));
-            assert_eq!(drawn(&look, vec![unsaturated.clone()]), [lit, dark], "a saturation of nothing greys the albedo under the decal, and the decal and its shade stay");
         }
     }
 
@@ -2877,46 +2772,39 @@ mod tests {
 
     #[test]
     fn a_ramp_lit_material_takes_its_main_light_through_its_ramp() {
-        let lighting = |json: serde_json::Value| serde_json::from_value::<crate::vrm::expressions::Lighting>(json).unwrap();
+        use crate::vrm::expressions::Lighting;
         let mut look = looks_test::look();
-        look.lighting = lighting(serde_json::json!({"model": "lit", "ramp": [1.0, 1.0], "shadowTint": 0.5, "cap": 1.0}));
-        let (whole, _, _) = look_drawn([128, 64, 32, 255], look.clone(), None, 0.0, 0.0, Vec::new());
+        look.lighting = Lighting::Lit { ramp: Some(vec![1.0, 1.0]), shadow_tint: 0.5, cap: Some(1.0) };
+        let (whole, _, _) = look_drawn([128, 64, 32, 255], look.clone(), Vec::new());
         assert!(whole[..3].iter().zip([128, 64, 32]).all(|(&a, b)| a.abs_diff(b) <= 2), "a ramp whole at every angle, capped at 1, draws the albedo as a flat one does: {whole:?}");
-        look.lighting = lighting(serde_json::json!({"model": "lit", "ramp": [0.0, 0.0]}));
-        let (dark, _, _) = look_drawn([128, 64, 32, 255], look.clone(), None, 0.0, 0.0, Vec::new());
+        look.lighting = Lighting::Lit { ramp: Some(vec![0.0, 0.0]), shadow_tint: 0.0, cap: None };
+        let (dark, _, _) = look_drawn([128, 64, 32, 255], look.clone(), Vec::new());
         assert!(dark[0] < 100, "a ramp dark at every angle with no shadow tint leaves the ambient alone: {dark:?}");
-        look.lighting = lighting(serde_json::json!({"model": "lit", "ramp": [0.0, 0.0], "shadowTint": 1.0}));
-        let (tinted, _, _) = look_drawn([128, 64, 32, 255], look, None, 0.0, 0.0, Vec::new());
+        look.lighting = Lighting::Lit { ramp: Some(vec![0.0, 0.0]), shadow_tint: 1.0, cap: None };
+        let (tinted, _, _) = look_drawn([128, 64, 32, 255], look, Vec::new());
         assert!(tinted[0] > dark[0] + 4 && tinted[2] <= dark[2] + 2, "a whole shadow tint lends the shade the albedo, its red more than its blue: {tinted:?} over {dark:?}");
-        assert_eq!(lighting(serde_json::json!({"model": "lit"})), crate::vrm::expressions::Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }, "a lit material without a ramp is lit by angle");
     }
 
     #[test]
-    fn a_decal_no_clip_animates_draws_at_its_saved_alpha() {
+    fn a_decal_draws_at_its_saved_alpha() {
         let mut look = looks_test::look();
         look.decals[1] = Some(crate::vrm::expressions::Decal { alpha: 1.0, intensity: 1.0, color_blend: DecalBlend::Replace, image: 0, hue: None });
-        let (shown, _, _) = look_drawn([255, 0, 0, 255], look.clone(), None, 0.0, 0.0, Vec::new());
+        let (shown, _, _) = look_drawn([255, 0, 0, 255], look.clone(), Vec::new());
         assert!(shown[1] > shown[0], "the texel's material lays its decal on with no surface value: {shown:?}");
-        let (hidden, _, _) = look_drawn([255, 0, 0, 255], looks_test::look(), None, 0.0, 0.0, Vec::new());
+        let (hidden, _, _) = look_drawn([255, 0, 0, 255], looks_test::look(), Vec::new());
         assert!(hidden[0] > hidden[1], "a slot without a decal draws none: {hidden:?}");
-        let effect = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "decal", "slot": 1}]});
-        let (kept, cleared, right) = look_drawn([255, 0, 0, 255], look, Some(effect), 0.5, 0.0, Vec::new());
-        assert!(kept[1] > kept[0], "a target at rest leaves the material its own alpha: {kept:?}");
-        assert!(cleared[0] > cleared[1] && right, "an animated alpha overrides the saved one wherever the renderer shows: {cleared:?}");
     }
 
     #[test]
-    fn a_clip_turns_a_decals_hue_and_its_rest_turn_holds_without_one() {
+    fn a_decal_draws_turned_by_its_saved_hue_shift() {
         let mut look = looks_test::look();
         let hue = crate::vrm::expressions::HueShift { shift: 0.0, space: 1.0, select: 1.0 };
         look.decals[1] = Some(crate::vrm::expressions::Decal { alpha: 1.0, intensity: 1.0, color_blend: DecalBlend::Replace, image: 0, hue: Some(hue.clone()) });
-        let effect = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "decalHue", "slot": 1}]});
-        let (rest, turned, _) = look_drawn([0, 0, 0, 255], look.clone(), Some(effect), 0.0, 1.0 / 3.0, Vec::new());
-        assert!(rest[1] > 2 * rest[2], "at its rest turn the green decal stays green: {rest:?}");
-        assert!(turned[2] > 2 * turned[1], "a third of a turn in HSV takes green to blue: {turned:?}");
+        let (rest, _, _) = look_drawn([0, 0, 0, 255], look.clone(), Vec::new());
+        assert!(rest[1] > 2 * rest[2], "unturned, the green decal stays green: {rest:?}");
         look.decals[1].as_mut().unwrap().hue = Some(crate::vrm::expressions::HueShift { shift: 1.0 / 3.0, ..hue });
-        let (saved, _, _) = look_drawn([0, 0, 0, 255], look, None, 0.0, 0.0, Vec::new());
-        assert!(saved[2] > 2 * saved[1], "no clip: the decal draws turned by its saved shift: {saved:?}");
+        let (saved, _, _) = look_drawn([0, 0, 0, 255], look, Vec::new());
+        assert!(saved[2] > 2 * saved[1], "a third of a turn in HSV takes green to blue: {saved:?}");
     }
 
     /// A square quad textured black over the whole atlas, whose 8x8 look index gives material 1 the top-right quarter,
@@ -2934,14 +2822,12 @@ mod tests {
         model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: vec![0, 0, 0, 255] });
         model.materials[0].base_image = Some(0);
         model.materials[0].shade_image = Some(0);
-        let mut menu = crate::vrm::expressions::Expressions::parse(&serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": []})).unwrap();
         let mut look = looks_test::look();
         look.rect = [0.5, 0.0, 1.0, 0.5];
         look.decals[0] = Some(crate::vrm::expressions::Decal { alpha: 1.0, intensity: 1.0, color_blend: DecalBlend::Replace, image: 1, hue: None });
         let index = (0..64).flat_map(|at| [(at % 8 >= 4 && at / 8 < 4) as u8, 0, 0, 255]).collect();
         let unused = crate::vrm::Image { width: 3, height: 5, rgba: vec![255; 60] };
-        menu.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 8, height: 8, rgba: index }), materials: vec![look], decals: vec![unused, decal], matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), outline: None, shades: Vec::new(), rim_tint: None });
-        model.menu = Some(menu);
+        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 8, height: 8, rgba: index }), materials: vec![look], decals: vec![unused, decal], matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None });
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
         let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
@@ -2999,78 +2885,39 @@ mod tests {
 
     #[test]
     fn emission_glows_unlit_and_turns_by_its_hue() {
-        let mut look = looks_test::look();
-        look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue: 0.0, shifts_hue: true, theme: None });
-        let effect = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "emissionHue", "slot": 0}]});
-        let (red, green, right) = look_drawn([0, 0, 0, 255], look, Some(effect), 0.0, std::f32::consts::TAU / 3.0, Vec::new());
+        let glowing = |hue: f32| {
+            let mut look = looks_test::look();
+            look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue, shifts_hue: true, theme: None });
+            look_drawn([0, 0, 0, 255], look, Vec::new())
+        };
+        let (red, _, right) = glowing(0.0);
         assert!(red[0] > 200 && red[1] < 40, "a black albedo glows its emission colour: {red:?}");
-        assert!(green[1] > 200 && green[0] < 40, "a third of a turn takes red to green: {green:?}");
         assert!(right, "a texel of a material without emission stays dark");
+        let (green, _, _) = glowing(std::f32::consts::TAU / 3.0);
+        assert!(green[1] > 200 && green[0] < 40, "a third of a turn takes red to green: {green:?}");
     }
 
     #[test]
     fn a_theme_colours_offsets_recolour_the_emission_drawn_in_it() {
         let theme = |hue: f32, speed: f32| crate::vrm::expressions::Theme { hsv: [0.0, 1.0, 0.5], exposure: 2.0, hue, saturation: 0.0, value: 0.0, speed };
+        let offset = |saturation: f32, value: f32| crate::vrm::expressions::Theme { saturation, value, ..theme(0.0, 0.0) };
         let themed = |theme: crate::vrm::expressions::Theme| {
             let mut look = looks_test::look();
             look.emission = Some(crate::vrm::expressions::Emission { color: [1.0, 0.0, 0.0], strength: 1.0, hue: 0.0, shifts_hue: false, theme: Some(2) });
             look.themes[2] = Some(theme);
             look
         };
-        let look = themed(theme(0.0, 0.0));
-        let effect = |field: &str| serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": field, "slot": 2}]});
-        let (red, green, right) = look_drawn([0, 0, 0, 255], look.clone(), Some(effect("themeHue")), 0.0, 1.0 / 3.0, Vec::new());
+        let (red, _, right) = look_drawn([0, 0, 0, 255], themed(theme(0.0, 0.0)), Vec::new());
         assert!(red[0] > 200 && red[1] < 40, "a black albedo glows its theme colour, at its exposure: {red:?}");
-        assert!(green[1] > 200 && green[0] < 40, "a third of a turn of the theme's hue takes red to green: {green:?}");
         assert!(right, "a texel of a material without emission stays dark");
-        let (_, grey, _) = look_drawn([0, 0, 0, 255], look.clone(), Some(effect("themeSaturation")), 0.0, -1.0, Vec::new());
+        let (grey, _, _) = look_drawn([0, 0, 0, 255], themed(offset(-1.0, 0.0)), Vec::new());
         assert!(grey[0] > 200 && grey[1] > 200 && grey[2] > 200, "the theme's saturation taken to nothing makes it white: {grey:?}");
-        let (_, dark, _) = look_drawn([0, 0, 0, 255], look.clone(), Some(effect("themeValue")), 0.0, -0.5, Vec::new());
+        let (dark, _, _) = look_drawn([0, 0, 0, 255], themed(offset(0.0, -0.5)), Vec::new());
         assert!(dark[0] < 24, "the theme's value taken down by its own makes it dark: {dark:?}");
-        let (_, turned, _) = look_drawn([0, 0, 0, 255], look.clone(), Some(effect("themeSpeed")), 0.0, 1.0, Vec::new());
-        assert!(turned[1] > 200 && turned[0] < 40, "a hue speed of one turns it a third in a third of twenty seconds: {turned:?}");
-        let (_, kept, _) = look_drawn([0, 0, 0, 255], look, Some(serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "themeHue", "slot": 1}]})), 0.0, 1.0 / 3.0, Vec::new());
-        assert!(kept[0] > 200 && kept[1] < 40, "another theme's hue leaves it: {kept:?}");
-        let (shifted, _, _) = look_drawn([0, 0, 0, 255], themed(theme(1.0 / 3.0, 0.0)), None, 0.0, 0.0, Vec::new());
-        assert!(shifted[1] > 200 && shifted[0] < 40, "a theme resting a third of a turn round glows green with no clip: {shifted:?}");
-        let (start, later, _) = look_drawn([0, 0, 0, 255], themed(theme(0.0, 1.0)), None, 0.0, 0.0, Vec::new());
-        assert!(start[0] > 200 && start[1] < 40 && later[1] > 200 && later[0] < 40, "a theme turning at rest turns with no clip: {start:?} then {later:?}");
-    }
-
-    #[test]
-    fn an_added_light_lifts_a_flat_material_past_its_cap_and_brightness_scales_its_colour() {
-        let mut flat = looks_test::look();
-        flat.lighting = crate::vrm::expressions::Lighting::Flat { cap: Some(1.0), shadow: None };
-        flat.rect = [0.0, 0.0, 0.5, 1.0];
-        let linear = |byte: u8| {
-            let c = byte as f32 / 255.0;
-            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-        };
-        let ratio = |after: [u8; 4], before: [u8; 4], channel: usize| linear(after[channel]) / linear(before[channel]);
-        let effect = |field: &str, rest: Option<f32>| {
-            let mut region = serde_json::json!({"node": 0, "rect": flat.rect, "field": field, "slot": 0});
-            if let Some(rest) = rest {
-                region["rest"] = rest.into();
-            }
-            serde_json::json!({"look": [region]})
-        };
-        let (capped, lifted, right) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("lightAdd", None)), 0.0, 1.0, Vec::new());
-        assert!(capped[..2].iter().zip([128, 64]).all(|(&a, b)| a.abs_diff(b) <= 2), "at rest no light is added over the cap: {capped:?}");
-        assert!((0..2).all(|channel| (ratio(lifted, capped, channel) - 2.0).abs() < 0.1), "a light of one added after a cap of one doubles the albedo it lights: {capped:?} to {lifted:?}");
-        assert!(right, "the added light stays on its material's texels");
-        let (_, dark, _) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("lightAdd", None)), 0.0, -2.0, Vec::new());
-        assert_eq!(dark[..3], [0; 3], "light taken below nothing draws black: {dark:?}");
-        let (full, halved, right) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("brightness", None)), 1.0, 0.5, Vec::new());
-        assert!((0..2).all(|channel| (ratio(halved, full, channel) - 0.5).abs() < 0.05), "a brightness of a half halves the colour: {full:?} to {halved:?}");
-        assert!(right, "the brightness stays on its material's texels");
-        let (_, black, _) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("brightness", None)), 1.0, -0.5, Vec::new());
-        assert_eq!(black[..3], [0; 3], "a negative brightness draws black: {black:?}");
-        let (dim, kept, _) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("brightness", Some(0.5))), 1.0, 1.0, Vec::new());
-        assert!((ratio(dim, full, 0) - 0.5).abs() < 0.05 && dim == kept, "at the target's rest a material keeps the brightness it saves: {full:?} to {dim:?}");
-        let (_, moved, _) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("brightness", Some(0.5))), 1.0, 0.25, Vec::new());
-        assert!((ratio(moved, full, 0) - 0.25).abs() < 0.05, "off its rest the clip's brightness replaces the saved one: {moved:?}");
-        let (lit, _, _) = look_drawn([128, 64, 32, 255], flat.clone(), Some(effect("lightAdd", Some(1.0))), 0.0, 0.0, Vec::new());
-        assert!((ratio(lit, capped, 0) - 2.0).abs() < 0.1, "at rest a material keeps the light it saves added: {lit:?}");
+        let (shifted, _, _) = look_drawn([0, 0, 0, 255], themed(theme(1.0 / 3.0, 0.0)), Vec::new());
+        assert!(shifted[1] > 200 && shifted[0] < 40, "a third of a turn of the theme's hue takes red to green: {shifted:?}");
+        let (start, later, _) = look_drawn([0, 0, 0, 255], themed(theme(0.0, 1.0)), Vec::new());
+        assert!(start[0] > 200 && start[1] < 40 && later[1] > 200 && later[0] < 40, "a hue speed of one turns it a third in a third of twenty seconds: {start:?} then {later:?}");
     }
 
     #[test]
@@ -3080,10 +2927,12 @@ mod tests {
         matcap.hue = None;
         matcap.theme = Some(1);
         look.matcaps[0] = Some(matcap);
-        look.themes[1] = Some(crate::vrm::expressions::Theme { hsv: [1.0 / 3.0, 1.0, 1.0], exposure: 1.0, hue: 0.0, saturation: 0.0, value: 0.0, speed: 0.0 });
-        let effect = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "themeHue", "slot": 1}]});
+        let theme = crate::vrm::expressions::Theme { hsv: [1.0 / 3.0, 1.0, 1.0], exposure: 1.0, hue: 0.0, saturation: 0.0, value: 0.0, speed: 0.0 };
+        look.themes[1] = Some(theme.clone());
         let white = vec![crate::vrm::Image { width: 1, height: 1, rgba: vec![255; 4] }];
-        let (before, after, right) = look_drawn([255, 0, 0, 255], look, Some(effect), 0.0, 1.0 / 3.0, white);
+        let (before, _, right) = look_drawn([255, 0, 0, 255], look.clone(), white.clone());
+        look.themes[1] = Some(crate::vrm::expressions::Theme { hue: 1.0 / 3.0, ..theme });
+        let (after, _, _) = look_drawn([255, 0, 0, 255], look, white);
         assert!(before[1] > 2 * before[0] && before[1] > 2 * before[2], "a white matcap in a green theme colour replaces red with green: {before:?}");
         assert!(after[2] > 2 * after[0] && after[2] > 2 * after[1], "a third of a turn of the theme's hue takes it to blue: {after:?}");
         assert!(right, "the matcap stays on its material's texels");
@@ -3093,27 +2942,28 @@ mod tests {
     fn a_matcap_replaces_the_albedo_and_turns_by_its_hue() {
         let mut look = looks_test::look();
         look.matcaps[2] = Some(looks_test::matcap());
-        let effect = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "matcapHueShift", "slot": 2}]});
         let green = vec![crate::vrm::Image { width: 1, height: 1, rgba: vec![0, 255, 0, 255] }];
-        let (before, after, right) = look_drawn([255, 0, 0, 255], look, Some(effect), 0.0, 0.5, green);
+        let (before, _, right) = look_drawn([255, 0, 0, 255], look.clone(), green.clone());
+        look.matcaps[2].as_mut().unwrap().hue.as_mut().unwrap().shift = 0.5;
+        let (after, _, _) = look_drawn([255, 0, 0, 255], look, green);
         assert!(before[1] > before[0], "the matcap replaces red with green: {before:?}");
         assert!(after[0] > after[1], "half a turn of hue takes green toward magenta: {after:?}");
         assert!(right, "the matcap stays on its material's texels");
     }
 
     #[test]
-    fn a_clear_coat_brightens_its_material_where_its_map_masks_it_and_follows_an_animated_offset() {
-        let coated = |strength: f32| {
+    fn a_clear_coat_brightens_its_material_where_its_map_masks_it_and_follows_its_offset() {
+        let coated = |strength: f32, offset: f32| {
             let mut look = looks_test::look();
-            look.clearcoat = Some(crate::vrm::expressions::ClearCoat { strength, smoothness: 0.9, reflection: 1.0, specular: 1.0, fresnel: 1.0, specular_tint: [1.0; 3], reflection_tint: [1.0; 3], st: [1.0, 1.0, 0.0, 0.0], inverts: [false; 4], gsaa: [0.15, 0.1], fresnel_strength: None, exposure_occlusion: 0.0, map: Some(0), fallback: None, lit_fallback: false, force_fallback: () });
+            look.clearcoat = Some(crate::vrm::expressions::ClearCoat { strength, smoothness: 0.9, reflection: 1.0, specular: 1.0, fresnel: 1.0, specular_tint: [1.0; 3], reflection_tint: [1.0; 3], st: [1.0, 1.0, offset, 0.0], inverts: [false; 4], gsaa: [0.15, 0.1], fresnel_strength: None, exposure_occlusion: 0.0, map: Some(0), fallback: None, lit_fallback: false });
             look
         };
         let map = vec![crate::vrm::Image { width: 2, height: 1, rgba: vec![255, 255, 255, 255, 0, 255, 255, 255] }];
-        let offset = serde_json::json!({"look": [{"node": 0, "rect": [0.0, 0.0, 1.0, 1.0], "field": "clearcoatST", "slot": 2}]});
-        let (bare, _, _) = coat_drawn([64, 64, 64, 255], coated(0.0), None, 0.0, 0.0, Vec::new(), map.clone(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z);
-        let (plain, _, _) = look_drawn([64, 64, 64, 255], looks_test::look(), None, 0.0, 0.0, Vec::new());
+        let coat = |strength: f32, offset: f32| coat_drawn([64, 64, 64, 255], coated(strength, offset), Vec::new(), map.clone(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z);
+        let (bare, _, _) = coat(0.0, 0.0);
+        let (plain, _, _) = look_drawn([64, 64, 64, 255], looks_test::look(), Vec::new());
         assert!(bare.iter().zip(plain).all(|(&a, b)| a.abs_diff(b) <= 1), "a coat of no strength draws as no coat: {bare:?} {plain:?}");
-        let (wet, dry, right) = coat_drawn([64, 64, 64, 255], coated(1.0), Some(offset), 0.0, 0.5, Vec::new(), map, Vec::new(), Quat::IDENTITY, |_| Vec3::Z);
+        let ((wet, _, right), (dry, _, _)) = (coat(1.0, 0.0), coat(1.0, 0.5));
         assert!(wet[..3].iter().zip(&bare[..3]).all(|(&a, &b)| a > b + 8), "the coat adds its sheen where the map's mask is full: {wet:?} over {bare:?}");
         assert!(dry.iter().zip(bare).all(|(&a, b)| a.abs_diff(b) <= 1), "half the map over, its mask is empty: {dry:?}");
         assert!(right, "a texel of an uncoated material stays as it was");
@@ -3136,7 +2986,7 @@ mod tests {
         let coated = |strength: f32, smoothness: f32, gsaa: [f32; 2], fresnel_strength: Option<f32>, exposure_occlusion: f32, fallback: Option<usize>, lit_fallback: bool, lighting: crate::vrm::expressions::Lighting| {
             let mut look = looks_test::look();
             look.lighting = lighting;
-            look.clearcoat = Some(crate::vrm::expressions::ClearCoat { strength, smoothness, reflection: 1.0, specular: 0.0, fresnel: 0.0, fresnel_strength, exposure_occlusion, specular_tint: [1.0; 3], reflection_tint: [1.0; 3], st: [1.0, 1.0, 0.0, 0.0], inverts: [false; 4], gsaa, map: None, fallback, lit_fallback, force_fallback: () });
+            look.clearcoat = Some(crate::vrm::expressions::ClearCoat { strength, smoothness, reflection: 1.0, specular: 0.0, fresnel: 0.0, fresnel_strength, exposure_occlusion, specular_tint: [1.0; 3], reflection_tint: [1.0; 3], st: [1.0, 1.0, 0.0, 0.0], inverts: [false; 4], gsaa, map: None, fallback, lit_fallback });
             look
         };
         // Red tells the quarter of longitudes a direction lies in, about +X, +Z, -X and -Z in turn; green the top third
@@ -3219,7 +3069,7 @@ mod tests {
             (1.0, OFF, Some(1.0), 0.0, Some(0), false, lit(), Quat::IDENTITY, glanced, reflected(3, false, 1.0, OFF, glanced, Some(1.0), 0.0), "a glance at full Fresnel strength"),
             (1.0, OFF, Some(1.0), 4.0, Some(0), false, lit(), Quat::IDENTITY, facing, reflected(1, false, 1.0, OFF, facing, Some(1.0), 4.0), "an exposure occlusion above the key light dims the reflection"),
         ] {
-            let drawn = |strength: f32| coat_drawn([64, 64, 64, 255], coated(strength, smoothness, gsaa, fresnel_strength, exposure_occlusion, fallback, lit_fallback, lighting.clone()), None, 0.0, 0.0, Vec::new(), Vec::new(), fallbacks.clone(), turn, normal);
+            let drawn = |strength: f32| coat_drawn([64, 64, 64, 255], coated(strength, smoothness, gsaa, fresnel_strength, exposure_occlusion, fallback, lit_fallback, lighting.clone()), Vec::new(), Vec::new(), fallbacks.clone(), turn, normal);
             let ((bare, _, _), (wet, _, right)) = (drawn(0.0), drawn(1.0));
             let expected: Vec<f32> = (0..3).map(|channel| encode(decode(bare[channel]) + sheen[channel])).collect();
             assert!(wet[..3].iter().zip(&expected).all(|(&a, &b)| (a as f32 - b).abs() <= 2.0), "{why}: {wet:?} over {bare:?}, expected {expected:?}");
@@ -3235,9 +3085,7 @@ mod tests {
     #[test]
     fn a_fallback_of_another_size_is_refused_at_upload() {
         let mut model = Model::parse(&figure(Version::One)).unwrap();
-        let mut menu = crate::vrm::expressions::Expressions::parse(&serde_json::json!({"menu": [], "parameters": [], "layers": [], "clips": [], "targets": []})).unwrap();
-        menu.looks = Some(crate::vrm::expressions::Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: vec![crate::vrm::Image { width: 2, height: 2, rgba: vec![0; 16] }], outline: None, shades: Vec::new(), rim_tint: None });
-        model.menu = Some(menu);
+        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: vec![crate::vrm::Image { width: 2, height: 2, rgba: vec![0; 16] }], shades: Vec::new(), rim_tint: None });
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         assert!(renderer.appearance(&model, &model.skinned().unwrap()).is_err());
     }
@@ -3311,27 +3159,26 @@ mod tests {
             "size": {"min": [1], "max": [1], "scale": [0.3, 0.3]}, "shape": {"type": "point", "matrix": at(x, z)},
             "renderer": {"draw": true, "mode": mode, "mesh": 0, "align": "world", "maxSize": most, "materials": [{"blend": blend, "color": color}]}
         });
-        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({
-            "VRMC_vrm": {"humanoid": {"humanBones": {}}},
-            "UNITY_particles": {
-                "systems": [
-                    system(-0.8, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(0.0, 0.5, "billboard", "add", [1.0, 0.0, 0.0, 1.0], 0.5), system(0.8, 0.5, "mesh", "cutout", [0.0, 1.0, 0.0, 1.0], 0.5), system(0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.02),
-                    system(-0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(-0.4, 0.7, "billboard", "multiply", [1.0, 0.0, 0.0, 0.5], 0.5),
-                    {"node": 0, "renderer": {"draw": true, "materials": []}}
-                ],
-                "meshes": [{"positions": [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], "uvs": [0, 1, 1, 1, 1, 0, 0, 0], "indices": [0, 1, 2, 0, 2, 3]}]
-            }
-        }));
+        let definition = serde_json::json!({
+            "systems": [
+                system(-0.8, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(0.0, 0.5, "billboard", "add", [1.0, 0.0, 0.0, 1.0], 0.5), system(0.8, 0.5, "mesh", "cutout", [0.0, 1.0, 0.0, 1.0], 0.5), system(0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.02),
+                system(-0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(-0.4, 0.7, "billboard", "multiply", [1.0, 0.0, 0.0, 0.5], 0.5),
+                {"node": 0, "renderer": {"draw": true, "materials": []}}
+            ],
+            "meshes": [{"positions": [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], "uvs": [0, 1, 1, 1, 1, 0, 0, 0], "indices": [0, 1, 2, 0, 2, 3]}]
+        });
+        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
         let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "indices": indices, "material": 0 }] }]));
         builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.2, 0.9, 1.0] } }]));
-        let model = Model::parse(&builder.glb()).unwrap();
+        let mut model = Model::parse(&builder.glb()).unwrap();
+        model.particles = crate::vrm::particles::parse(Some(&definition), model.nodes(), 0, |_| Err("no images".to_owned())).unwrap();
         assert_eq!(model.particles.systems.len(), 7, "a system with no material is read, and draws nothing");
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
-        let mut particles = Particles::new(&model.particles, None);
+        let mut particles = Particles::new(&model.particles);
         particles.step(&worlds, Mat4::IDENTITY, 0.02);
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], 1.0).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
@@ -3440,15 +3287,11 @@ mod tests {
             { "attributes": { "POSITION": position, "NORMAL": normal }, "indices": far, "material": 1 }
         ] }]));
         let toon = |zwrite: bool, color: [f32; 4]| serde_json::json!({ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": color }, "extensions": { "VRMC_materials_mtoon": { "transparentWithZWrite": zwrite } } });
-        let plain = |zwrite: bool, color: [f32; 4]| serde_json::json!({ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": color }, "extras": { "depthWrite": zwrite } });
-        for material in [toon, plain] {
-            let mut builder = builder.clone();
-            builder.set("materials", serde_json::json!([material(true, [1.0, 0.0, 0.0, 0.5]), material(false, [0.0, 0.0, 1.0, 0.5])]));
-            let model = Model::parse(&builder.glb()).unwrap();
-            let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
-            let center = pixel(&pixels, 64, 16, 16);
-            assert!(center[0] > 100 && center[2] == 0, "only the near surface shows: {center:?}");
-        }
+        builder.set("materials", serde_json::json!([toon(true, [1.0, 0.0, 0.0, 0.5]), toon(false, [0.0, 0.0, 1.0, 0.5])]));
+        let model = Model::parse(&builder.glb()).unwrap();
+        let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
+        let center = pixel(&pixels, 64, 16, 16);
+        assert!(center[0] > 100 && center[2] == 0, "only the near surface shows: {center:?}");
     }
 
     #[test]
@@ -3516,7 +3359,7 @@ mod tests {
     fn golden_render(model: &Model, motion: &[u8]) -> Vec<u8> {
         let golden = golden();
         let standing = model.standing();
-        let clip = crate::motion::Clip::parse(motion, model.version, model.rest_hips()).unwrap();
+        let clip = crate::motion::Clip::parse(motion, model.rest_hips()).unwrap();
         let mut animator = crate::motion::Animator::new([("idle".to_owned(), clip)].into(), Vec::new(), crate::motion::Random::seeded());
         animator.update(golden.time);
         let mut pose = model.pose(&animator.humanoid(&standing, model.rest_hips()));
@@ -3540,10 +3383,10 @@ mod tests {
         let raised = Quat::from_rotation_z(-1.2).to_array().repeat(2);
         let wave = serde_json::json!({ "name": "test wave", "duration": 2.0, "tracks": [{ "name": "rightUpperArm.quaternion", "times": [0.0, 2.0], "values": raised }] });
         let clips = |gestures: bool| {
-            let idle = crate::motion::Clip::parse(include_bytes!("../golden/idle.json"), model.version, model.rest_hips()).unwrap();
+            let idle = crate::motion::Clip::parse(include_bytes!("../golden/idle.json"), model.rest_hips()).unwrap();
             let mut clips = std::collections::HashMap::from([("idle".to_owned(), idle)]);
             if gestures {
-                clips.insert("wave".to_owned(), crate::motion::Clip::parse(&serde_json::to_vec(&wave).unwrap(), model.version, model.rest_hips()).unwrap());
+                clips.insert("wave".to_owned(), crate::motion::Clip::parse(&serde_json::to_vec(&wave).unwrap(), model.rest_hips()).unwrap());
             }
             clips
         };
@@ -3571,7 +3414,7 @@ mod tests {
                 image::save_buffer(std::path::Path::new(&directory).join(format!("{name}.png")), pixels, golden.size, golden.size, image::ExtendedColorType::Rgba8).unwrap();
             }
         }
-        let held = Quat::from_rotation_z(if model.version == Version::Zero { 1.2 } else { -1.2 });
+        let held = Quat::from_rotation_z(-1.2);
         assert!(arm.unwrap().abs_diff_eq(held, 1e-4), "mid-gesture the arm follows the wave clip: {arm:?}");
         let moved = difference(&waving, &idle);
         assert!(moved.coverage < 0.8, "the waving figure differs from the idle one: overlap {:.4}", moved.coverage);

@@ -18,7 +18,7 @@ const WINDOW: f32 = 0.6;
 const CENTRE: f32 = 0.72;
 const EYE: Vec3 = Vec3::new(0.0, 0.0, 3.0);
 
-/// Renders every appearance of the catalog the server serves now once, in its order, on a device of its own so the frame loop never waits for it, each image sent with its appearance's id.
+/// Renders every appearance of the catalog the server serves now once, from the file the overlay wears it from, in its order, on a device of its own so the frame loop never waits for it, each image sent with its appearance's id.
 pub fn spawn(token: Token, cache: PathBuf) -> mpsc::Receiver<(String, Vec<u8>)> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -35,7 +35,7 @@ fn render_all(mut connect: impl FnMut() -> Result<Relay, String>, sender: &mpsc:
     let avatars = relay.catalog()?.avatars;
     let mut renderer = renderer(Rc::new(Gpu::new(None)?))?;
     for avatar in &avatars {
-        match relay.puppet(avatar).and_then(|bytes| Model::parse(&bytes)).and_then(|model| render(&mut renderer, &model)) {
+        match crate::figure(&mut relay, avatar).and_then(|(bytes, _)| Model::parse(&bytes)).and_then(|model| render(&mut renderer, &model)) {
             Ok(image) => {
                 if sender.send((avatar.id.clone(), image)).is_err() {
                     return Ok(());

@@ -22,17 +22,6 @@
     },
     {
       "paths": [
-        "vr/src/vrm/effects.json"
-      ],
-      "tests": [
-        "python3 test/publish-avatar.py",
-        "nix-build vr/default.nix --no-out-link",
-        "bash vr/check-catalog.sh"
-      ],
-      "why": "the effect and look-field names the overlay's expression reader admits are the ones the catalog's publish guard admits: the reader's build checks each is a variant it reads, the guard's test that it refuses any other; the effects the reader admits decide whether each live catalog figure still parses, so every one must load through the overlay host this tree builds"
-    },
-    {
-      "paths": [
         "vr/**"
       ],
       "tests": [

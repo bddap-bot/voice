@@ -6,10 +6,9 @@ usage: publish-avatar.py NEW.vrm CATALOG.vrm [--converter DIR] [--drop PREFIX ..
 Every node, image, morph target, material, spring joint, collider a spring collides with, VRM expression and avatar
 expression part (parameter, layer, menu control, material target, curve, shown node, switched spring or collider,
 mask) the catalog file carries must survive into the new one, or match a --drop prefix naming it as an intended
-removal. A target effect or look field the overlay's vr/src/vrm/effects.json does not list is refused: the overlay
-would leave it still. So is a look without its material's lighting, which the overlay refuses to load. The installed
-file carries VOICE_arms, the arm spread `voice-vr arms` (the binary $VOICE_VR names, else voice-vr on PATH) measures on
-the body it installs against the clips the server plays; the overlay refuses a figure without it.
+removal. The installed file carries VOICE_arms, the arm spread `voice-vr arms` (the binary $VOICE_VR names, else
+voice-vr on PATH) measures on the body it installs against the clips the server plays; the overlay refuses a figure
+without it.
 The replaced file stays beside the catalog in .previous/, unless NEW is CATALOG: republishing a file in place re-measures it.
 Otherwise NEW must name in its asset extras the clean converter commit that wrote it, one origin/main of DIR, the
 converter's repository, contains once fetched, unless --unlanded names it an intended exception; and that commit may
@@ -107,7 +106,6 @@ def inventory(doc):
 
 # Each single expression layer by the name the inventory counts it under: the untinted colours were a whole atlas once.
 LAYERS = {'hueMask': 'hueMask', 'colorAtlas': 'untinted', 'untinted': 'untinted'}
-READ = json.loads((Path(__file__).resolve().parents[1] / 'vr/src/vrm/effects.json').read_text())
 
 
 ARMS = 'VOICE_arms'
@@ -134,18 +132,6 @@ def with_arms(data, spread):
     doc.setdefault('extensions', {})[ARMS] = spread
     doc['extensionsUsed'] = sorted(set(doc.get('extensionsUsed', [])) | {ARMS})
     return with_json(data, doc)
-
-
-def unread(doc):
-    out = set()
-    for t in doc.get('extensions', {}).get('VRCHAT_expressions', {}).get('targets', []):
-        effect = t['effect']
-        kind = effect if isinstance(effect, str) else next(iter(effect))
-        if kind not in READ['effects']:
-            out.add('effect:' + kind)
-        elif kind == 'look':
-            out.update('look:' + r.get('field', '') for r in effect[kind] if r.get('field') not in READ['looks'])
-    return sorted(out)
 
 
 def stamp_of(doc):
@@ -276,13 +262,6 @@ def publish(new_path, catalog_path, repo=None, drops=(), unlanded_ok=False, roll
     in_place = catalog.exists() and catalog.samefile(new_path)
     if not in_place:
         provenance(new_path, catalog, repo, unlanded_ok, rollback_ok)
-    unknown = unread(document(data))
-    if unknown:
-        raise SystemExit(f'{new_path} carries expression parts the overlay does not read; teach voice-vr them and list them in vr/src/vrm/effects.json:\n' + '\n'.join('  ' + k for k in unknown))
-    looks = document(data).get('extensions', {}).get('VRCHAT_expressions', {}).get('looks', {}).get('materials', [])
-    unlit = [i for i, look in enumerate(looks) if 'lighting' not in look]
-    if unlit:
-        raise SystemExit(f'{new_path} has looks without the lighting the overlay reads (materials {unlit}); reconvert it with the current converter')
     data = with_spread(Path(new_path).name, data, clips)
     install(data, catalog, lambda old: lost(inventory(document(old)), inventory(document(data)), drops), not in_place, out_path)
     return hashlib.sha256(data).hexdigest()

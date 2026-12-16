@@ -88,8 +88,7 @@ struct Node {
     mesh: Option<usize>,
     skin: Option<usize>,
     name: Option<String>,
-    hidden: bool,
-    /// A renderer the file holds disabled: its own mesh is not drawn, its children are.
+    /// A renderer the model holds off at rest: disabled, or under an inactive node.
     undrawn: bool,
     /// The renderer's material per primitive, where an exporter file names them, in place of the mesh's own.
     slots: Vec<usize>,
@@ -1035,13 +1034,10 @@ impl Model {
                     Some(matrix) => Mat4::from_cols_array(&floats(matrix, Mat4::IDENTITY.to_cols_array())).to_scale_rotation_translation(),
                     None => (Vec3::from(floats(&node["scale"], [1.0; 3])), Quat::from_array(floats(&node["rotation"], [0.0, 0.0, 0.0, 1.0])), Vec3::from(floats(&node["translation"], [0.0; 3]))),
                 };
-                Node { parent: None, translation, rotation, scale, mesh: index(&node["mesh"]), skin: index(&node["skin"]), name: node["name"].as_str().map(str::to_owned), hidden: node["extensions"]["KHR_node_visibility"]["visible"] == false, undrawn: false, slots: Vec::new() }
+                Node { parent: None, translation, rotation, scale, mesh: index(&node["mesh"]), skin: index(&node["skin"]), name: node["name"].as_str().map(str::to_owned), undrawn: false, slots: Vec::new() }
             })
             .collect();
         if let Some(avatar) = &exporter {
-            for (node, record) in nodes.iter_mut().zip(&avatar.nodes) {
-                node.hidden |= !record.active;
-            }
             for renderer in &avatar.renderers {
                 let node = nodes.get_mut(renderer.node.0 as usize).ok_or("a renderer's node is out of range")?;
                 node.undrawn = !renderer.enabled;
@@ -1199,6 +1195,13 @@ impl Model {
             }
             if nodes[node].parent.is_some() {
                 return Err("the node hierarchy has a cycle".into());
+            }
+        }
+        if let Some(avatar) = &exporter {
+            let inactive = |node: usize| avatar.nodes.get(node).is_some_and(|record| !record.active);
+            for at in 0..nodes.len() {
+                let under_inactive = std::iter::successors(Some(at), |&node| nodes[node].parent).any(inactive);
+                nodes[at].undrawn |= under_inactive;
             }
         }
         if nodes.iter().any(|node| node.mesh.is_some_and(|mesh| mesh >= meshes.len())) || humanoid.iter().any(|(_, node)| node >= nodes.len()) {
@@ -1466,7 +1469,6 @@ impl Model {
             if !posed.contains(&at) {
                 (node.translation, node.rotation, node.scale) = (pose.translations[at], pose.rotations[at], pose.scales[at]);
             }
-            node.hidden = false;
             node.undrawn = hidden.contains(&at);
         }
         for (at, mesh) in model.meshes.iter_mut().enumerate() {
@@ -1570,16 +1572,9 @@ impl Model {
         names.iter().filter_map(|&name| Some((name, worlds[self.humanoid.get(name)?].w_axis.truncate()))).collect()
     }
 
-    fn hidden_in_file(&self, node: usize) -> bool {
-        std::iter::successors(Some(node), |&node| self.nodes[node].parent).any(|node| self.nodes[node].hidden)
-    }
-
     /// An exporter file's renderers it holds inactive or disabled.
     pub fn hidden_at_rest(&self) -> HashSet<usize> {
-        if !self.exporter {
-            return HashSet::new();
-        }
-        self.nodes.iter().enumerate().filter(|&(at, node)| node.mesh.is_some() && (node.undrawn || self.hidden_in_file(at))).map(|(at, _)| at).collect()
+        self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some() && node.undrawn).map(|(at, _)| at).collect()
     }
 
     pub fn skinned(&self) -> Result<Skinned, String> {
@@ -1607,9 +1602,6 @@ impl Model {
         };
         for (node, entry) in self.nodes.iter().enumerate() {
             let Some(mesh_index) = entry.mesh else { continue };
-            if !switched.contains(&node) && (entry.undrawn || self.hidden_in_file(node)) {
-                continue;
-            }
             let mesh = &self.meshes[mesh_index];
             let start = vertices.len();
             let own = slot(&mut joints, node, Mat4::IDENTITY)?;

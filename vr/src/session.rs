@@ -95,6 +95,14 @@ impl Session {
         self.played.lock().unwrap().silence(on);
     }
 
+    pub fn turn_started(&self) {
+        self.played.lock().unwrap().turn_started();
+    }
+
+    pub fn replay(&self) {
+        self.played.lock().unwrap().replay();
+    }
+
     pub fn listen_for_quiet(&self) {
         self.played.lock().unwrap().listen_for_quiet();
     }

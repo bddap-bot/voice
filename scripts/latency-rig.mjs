@@ -3,10 +3,16 @@ import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { RATE } from '../docs/wake.js';
-import { AUDIBLE, assessLatency, audibleSpans, summary, table } from '../test/latency-measurements.js';
-import { recordedRows } from '../test/live-capture.js';
+import { AUDIBLE, assessLatency, audibleSpans, repliesHeard, summary, table } from '../test/latency-measurements.js';
+import { hubFrames, recordedRows } from '../test/live-capture.js';
 import { rigSpeech, runRig } from './live-rig.mjs';
 import { librispeechUtterances, speechSpans } from './wake.mjs';
+
+// A reply the page holds for the model's turn to end is not handed yet, so a reply waits from its arrival until the page records it spoken or not.
+function unsettledReplies(capture, since) {
+  const settled = new Set(capture.frames.flatMap(({ batch }) => batch?.events ?? []).filter(({ kind, name }) => kind === 'session' && /^hub-reply-(spoken|unspoken|dropped)$/.test(name)).map(({ detail }) => JSON.parse(detail).id));
+  return hubFrames(capture).filter(({ at, id, commentary }) => at >= since && commentary.length && !settled.has(id)).length;
+}
 
 const { positionals: [outDir, speechFile], values: { page, sessions, force } } = parseArgs({ allowPositionals: true, options: { page: { type: 'string' }, sessions: { type: 'string', default: '3' }, force: { type: 'boolean', default: false } } });
 if (!outDir || !(Number(sessions) >= 1)) throw new Error('usage: node scripts/latency-rig.mjs OUTPUT [SPEECH_JSON] [--page URL] [--sessions N>=1] [--force]');
@@ -71,6 +77,11 @@ const { capture } = await runRig({ outDir, speech, page, levelMs: LEVEL_MS, extr
     if (rate < MIN_AUDIO_CLOCK && !force) throw new Error(`the page's audio clock ran at ${(rate * 100).toFixed(0)}% of real time; the host is too busy for the figures to mean anything (--force runs anyway)`);
   }
   const reply = (text) => evaluate(`globalThis.__autoReply = ${JSON.stringify(text)}`);
+  // A listener waits for an answer before speaking again; the page settles each reply it hands the model as spoken or not within 20 s.
+  const repliesSettled = async () => {
+    const dl = now() + 25000;
+    while (now() < dl && unsettledReplies(capture, dl - 50000)) { await drain(); await sleep(100); }
+  };
   await evaluate(`{ let seen = null; setInterval(() => { const request = globalThis.__lastHubRequest; if (request && request !== seen && globalThis.__autoReply) { seen = request; __deliverHubReply(globalThis.__autoReply, 'auto-' + Date.now()); } }, 10); }`);
   async function turn(ch, key, kind, source) {
     load.push({ at: now(), loadavg: os.loadavg() });
@@ -78,6 +89,7 @@ const { capture } = await runRig({ outDir, speech, page, levelMs: LEVEL_MS, extr
     const start = mark(`${key}-start`, { ch });
     await evaluate(`__say(${JSON.stringify(key)})`);
     await settle(ch, start, 3000, 30000);
+    await repliesSettled();
     await quietFor(1500, 30000);
   }
   async function session(ch) {
@@ -99,6 +111,7 @@ const { capture } = await runRig({ outDir, speech, page, levelMs: LEVEL_MS, extr
     mark('stop-start', { ch });
     await evaluate("__say('stop')");
     await settle(ch, now(), 3000, 30000);
+    await repliesSettled();
     await quietFor(1500, 30000);
     await turn(ch, 'thanks', 'alone', 'piper');
   }
@@ -126,13 +139,15 @@ const turns = plan.map((step) => {
   return { ...step, sayAt: at.at, onsetAt: at.at + extent[step.key].onsetMs, offsetAt: at.at + extent[step.key].offsetMs };
 }).map((turn, index, all) => ({ ...turn, untilAt: all[index + 1]?.ch === turn.ch ? all[index + 1].sayAt : windows.find(({ ch }) => ch === turn.ch).end }));
 const audible = audibleSpans(capture.levels, LEVEL_MS).flatMap((span) => windows.filter(({ start, end }) => span.start >= start && span.start < end).map(({ ch }) => ({ ch, ...span })));
-const fixture = { levelMs: LEVEL_MS, threads: os.cpus().length, cpus: (await readFile('/proc/self/status', 'utf8')).match(/Cpus_allowed_list:\s*(\S+)/)[1], load, audioClock, signedOff, turns, audible, rt: recordedRows(capture.rt).filter(({ dir, event }) => dir === 'in' && ['input_transcript.added', 'output_transcript.added'].includes(event.type)), frames: capture.frames.filter(({ verb }) => verb === 'delegate').map(({ at, dir, verb }) => ({ at, dir, verb })) };
+const fixture = { levelMs: LEVEL_MS, threads: os.cpus().length, cpus: (await readFile('/proc/self/status', 'utf8')).match(/Cpus_allowed_list:\s*(\S+)/)[1], load, audioClock, signedOff, turns, audible, rt: recordedRows(capture.rt).filter(({ dir, event }) => dir === 'in' && ['input_transcript.added', 'output_transcript.added'].includes(event.type)), frames: capture.frames.filter(({ verb }) => ['delegate', 'hub'].includes(verb)).map(({ at, dir, verb, text }) => ({ at, dir, verb, ...(verb === 'hub' ? { text } : {}) })), said: capture.said };
 await writeFile(path.join(outDir, 'fixture.json'), JSON.stringify(fixture, null, 2));
+const replies = repliesHeard(fixture);
+const heard = (picked) => `${picked.filter((reply) => reply.heard).length} of ${picked.length}`;
 const rows = assessLatency(fixture);
 const totals = summary(rows);
-await writeFile(path.join(outDir, 'results.json'), JSON.stringify({ rows, summary: totals, signedOff, load, audioClock, threads: fixture.threads, cpus: fixture.cpus }, null, 2));
+await writeFile(path.join(outDir, 'results.json'), JSON.stringify({ rows, summary: totals, replies, signedOff, load, audioClock, threads: fixture.threads, cpus: fixture.cpus }, null, 2));
 const loads = [...load, ...audioClock].map(({ loadavg }) => loadavg[0]);
 const rates = audioClock.map(({ rate }) => rate);
-const markdown = `${table(totals)}\n\nOne-minute load average ${Math.min(...loads).toFixed(0)}–${Math.max(...loads).toFixed(0)} on ${fixture.threads} hardware threads (this process ran on CPUs ${fixture.cpus}); the page's audio clock ran at ${(Math.min(...rates) * 100).toFixed(1)}–${(Math.max(...rates) * 100).toFixed(1)}% of real time.${signedOff.length ? ` The model signed off unasked in ${signedOff.length} of ${SESSIONS} sessions, ending their scripts early.` : ''}\n`;
+const markdown = `${table(totals)}\n\nOne-minute load average ${Math.min(...loads).toFixed(0)}–${Math.max(...loads).toFixed(0)} on ${fixture.threads} hardware threads (this process ran on CPUs ${fixture.cpus}); the page's audio clock ran at ${(Math.min(...rates) * 100).toFixed(1)}–${(Math.max(...rates) * 100).toFixed(1)}% of real time. The model said ${heard(replies)} hub replies before the next utterance began (${heard(replies.filter(({ id }) => id.startsWith('turn_')))} answering a turn the page handed off itself).${signedOff.length ? ` The model signed off unasked in ${signedOff.length} of ${SESSIONS} sessions, ending their scripts early.` : ''}\n`;
 await writeFile(path.join(outDir, 'results.md'), markdown);
 console.log(markdown);

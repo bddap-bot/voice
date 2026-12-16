@@ -72,7 +72,8 @@ let renewal;
 let requestEnd;
 let callQuiet = null;
 let modelTurnOpen = false;
-let nudgeOwner = null;
+// Appended mid-turn, this model takes a reply into the turn it is speaking and never says it.
+let undelegated = null;
 const startSpotter = globalThis.__voiceStartSpotter ?? startWakeSpotter;
 const speaker = globalThis.__voiceSpeaker ?? { learnVoice, prepareSpeaker, startSpeakerGate };
 const turns = globalThis.__voiceTurn ?? { listenForTurns, prepareTurn };
@@ -896,7 +897,7 @@ function stayAwake() {
   renewal = setTimeout(renew, RENEW_QUIET_MS);
 }
 function renewable(current) {
-  return conversation === current && !starting && !callQuiet && !current.sleeping && !current.replyUnspoken && !current.settling && !current.pendingStanding && !hubTurn && !hubReplies.length && !hubWaiting.size && !hold.held;
+  return conversation === current && !starting && !callQuiet && !current.sleeping && !current.replyUnspoken && !undelegated && !current.settling && !current.pendingStanding && !hubTurn && !hubReplies.length && !hubWaiting.size && !hold.held;
 }
 async function renew() {
   const current = conversation;
@@ -1002,14 +1003,16 @@ function onLiveEvent(message, source) {
     return;
   }
   const owner = source === starting?.channel ? starting : conversation?.audioOwner;
-  if (event.type === 'session.started') {
-    modelTurnOpen = false;
-    nudgeOwner = null;
-  }
+  if (event.type === 'session.started') modelTurnOpen = false;
   if (event.turn?.role === 'assistant' && ['turn.created', 'turn.done'].includes(event.type)) {
     modelTurnOpen = event.type === 'turn.created';
+    if (modelTurnOpen) {
+      owner?.playback?.turnStarted();
+      if (callQuiet) callQuiet.turnText = '';
+    }
     if (!modelTurnOpen && callQuiet?.ending) endCallQuiet(callQuiet.ending);
     if (!modelTurnOpen) {
+      if (!hold.held && !conversation?.sleeping && trace.spendClosing()) clearTimeout(requestEnd);
       nudgeReply();
       hubTurn?.turnDone();
     }
@@ -1031,7 +1034,7 @@ function onLiveEvent(message, source) {
     if (!conversation?.sleeping) sendDraft();
     if (/[\p{L}\p{N}]/u.test(delta)) {
       replyWatch.missed('user spoke');
-      nudgeOwner = null;
+      if (undelegated) undelegated.prompted = false;
       hold.heard();
       if (conversation?.sleeping) endCallQuiet('user spoke');
       else relayTurn(owner);
@@ -1078,7 +1081,7 @@ function relayTurn(owner) {
 function quietAfter(owner, kind) {
   if (callQuiet) return Object.assign(callQuiet, { kind: callQuiet.kind === 'call' ? 'call' : kind, ending: null });
   if (!owner?.playback) return;
-  const quiet = callQuiet = { owner, kind, unheard: 0, ending: null };
+  const quiet = callQuiet = { owner, kind, unheard: 0, turnText: '', ending: null };
   quiet.timer = setTimeout(() => { if (callQuiet === quiet && !hold.held && !hubWaiting.size && !trace.endsRequest()) endCallQuiet('no request'); }, UNANSWERED_MS);
   owner.playback.silence(true);
   recordSession('hand-off-quiet', JSON.stringify({ on: true }));
@@ -1092,7 +1095,8 @@ function endCallQuiet(reason) {
   const { owner, unheard, timer } = callQuiet;
   callQuiet = null;
   clearTimeout(timer);
-  owner.playback?.silence(false);
+  if (reason === 'sign-off') owner.playback?.replay();
+  else owner.playback?.silence(false);
   recordSession('hand-off-quiet', JSON.stringify({ on: false, reason, unheard_chars: unheard }));
 }
 function presentTranscript(event) {
@@ -1101,23 +1105,27 @@ function presentTranscript(event) {
     const said = (conversation?.said ?? '') + delta;
     if (conversation) conversation.said = said.slice(-4 * SIGN_OFF.length);
     const signedOff = includesPhrase(said, SIGN_OFF);
-    if (signedOff) endCallQuiet('sign-off');
+    conversation?.transcript?.add('model', delta);
+    const heldWords = signedOff && callQuiet ? callQuiet.turnText : null;
+    if (heldWords !== null) endCallQuiet('sign-off');
     if (callQuiet) {
       callQuiet.unheard += [...delta].length;
-      conversation?.transcript?.add('model', delta);
+      callQuiet.turnText += delta;
       return;
     }
+    const played = heldWords === null ? event : { delta: heldWords + delta, end_ms: event.end_ms };
+    const text = played.delta;
     showCuedDisplay();
-    hubTurn?.spoke({ text: delta, start_ms: event.start_ms, end_ms: event.end_ms });
+    // Speech while a reply waits for the model's turn to end is not speech of that reply.
+    if (undelegated?.id !== hubTurn?.id) hubTurn?.spoke({ text, start_ms: played.start_ms, end_ms: played.end_ms });
     replyWatch.spoke();
     const audioNow = speakerMs();
-    const delay = Math.max(0, (event.start_ms ?? audioNow) - audioNow);
+    const delay = Math.max(0, (played.start_ms ?? audioNow) - audioNow);
     stageTrace?.outputTranscript(delay);
     const playAt = performance.now() + delay;
-    actionDriver.push(delta, playAt);
-    trace.spoke(delta, event.start_ms, event.end_ms);
-    puppetRuntime?.speak(delta, playAt);
-    conversation?.transcript?.add('model', delta);
+    actionDriver.push(text, playAt);
+    trace.spoke(text, played.start_ms, played.end_ms);
+    puppetRuntime?.speak(text, playAt);
     if (conversation) conversation.replyUnspoken = false;
     if (conversation?.pendingStanding && !conversation.settling) {
       const current = conversation;
@@ -1127,8 +1135,13 @@ function presentTranscript(event) {
     if (signedOff) fallAsleep();
 }
 function nudgeReply() {
-  if (nudgeOwner) tell(nudgeOwner, 'commentary', UNDELEGATED_REPLY);
-  nudgeOwner = null;
+  const reply = undelegated;
+  const owner = conversation?.audioOwner;
+  undelegated = null;
+  if (!reply || !owner) return;
+  replyWatch.handed(reply.id);
+  reply.parts.forEach((content) => tell(owner, 'speakable', content));
+  if (reply.prompted) tell(owner, 'developer', [UNDELEGATED_REPLY, ...reply.parts].join('\n'));
 }
 function tell(owner, channel, content, delegationItemId = null) {
   if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content, delegationItemId)));
@@ -1151,9 +1164,9 @@ function handOff(id) {
   hold.clear();
   lastDraft = undefined;
   clearTimeout(requestEnd);
-  if (!trace.pending().sent && hubWaiting.has(lastHandOff)) {
-    joined.set(lastHandOff, id);
-    return recordSession('delegation-joined', JSON.stringify({ id, joined: lastHandOff }));
+  if (!trace.pending().sent && lastHandOff !== undefined) {
+    if ([starting, conversation?.audioOwner].some((owner) => owner?.delegations.has(id))) joined.set(lastHandOff, id);
+    return recordSession('delegation-joined', JSON.stringify({ id, joined: lastHandOff, answered: !hubWaiting.has(lastHandOff) }));
   }
   const turn = trace.delegated(id);
   hubWaiting.add(id);
@@ -1178,7 +1191,7 @@ function fallAsleep() {
   if (!current || current.sleeping) return;
   current.sleeping = true;
   hold.clear();
-  nudgeOwner = null;
+  undelegated = null;
   recordSession('sleep', 'sign-off');
   current.audioOwner.playback.quiet().then(() => { if (conversation === current) stopConversation(); });
 }
@@ -1226,10 +1239,14 @@ function presentHubReply({ result, image }) {
   const voiced = joined.get(result.id) ?? result.id;
   const delegation = owner.delegations.has(voiced) ? voiced : null;
   current.replyUnspoken = true;
-  replyWatch.handed(result.id);
-  result.commentary.forEach((content) => tell(owner, 'speakable', content, delegation));
-  if (delegation === null) nudgeOwner = owner;
-  if (!modelTurnOpen) nudgeReply();
+  if (delegation !== null) {
+    replyWatch.handed(result.id);
+    result.commentary.forEach((content) => tell(owner, 'speakable', content, delegation));
+  }
+  else {
+    undelegated = { id: undelegated?.id ?? result.id, parts: [...(undelegated?.parts ?? []), ...result.commentary], prompted: true };
+    if (!modelTurnOpen) nudgeReply();
+  }
   return owner;
 }
 async function playHubReplies() {
@@ -1242,6 +1259,7 @@ async function playHubReplies() {
       const turn = new Promise((resolve) => {
         const timer = setTimeout(() => { showCuedDisplay(); resolve({ reason: 'no speech' }); }, HUB_TURN_START_MS);
         hubTurn = {
+          id: reply.result.id,
           started: false,
           spoke(part) {
             said.push(part);
@@ -1293,7 +1311,7 @@ function interruptHubReplies(reason, at_ms = speakerMs()) {
   hubTurn?.end({ reason, at_ms, speaking: modelTurnOpen });
 }
 function reportHeard(result, said, ending) {
-  if (result.first || !result.commentary.length) return;
+  if (!result.commentary.length) return;
   sendFrame(`hub-heard\n${JSON.stringify(heardReceipt(result, said, ending))}`).catch(recordPageError);
 }
 const speakerMs = () => $('speaker').currentTime * 1000;
@@ -1301,8 +1319,9 @@ function paintOff() {
   syncSpotter();
   hubWaiting.clear();
   joined.clear();
+  lastHandOff = undefined;
   hold.clear();
-  nudgeOwner = null;
+  undelegated = null;
   clearTimeout(requestEnd);
   interruptHubReplies('conversation ended');
   cuedDisplay = null;

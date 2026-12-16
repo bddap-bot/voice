@@ -56,11 +56,13 @@ pub struct PlaybackBuffer {
     since_push: usize,
     level: f32,
     silenced: bool,
+    /// Silenced audio of the model's current turn, so a sign-off heard while silenced plays from its first word.
+    held: VecDeque<f32>,
 }
 
 impl Default for PlaybackBuffer {
     fn default() -> Self {
-        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false }
+        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, held: VecDeque::new() }
     }
 }
 
@@ -68,9 +70,16 @@ impl PlaybackBuffer {
     pub fn push(&mut self, input: &[f32]) {
         if self.silenced {
             self.silent_run += input.len();
+            self.held.extend(input);
+            let over = self.held.len().saturating_sub(CAPACITY / 2);
+            self.held.drain(..over);
             return;
         }
-        for &sample in input {
+        self.queue(input.iter().copied());
+    }
+
+    fn queue(&mut self, input: impl IntoIterator<Item = f32>) {
+        for sample in input {
             if self.samples.len() == CAPACITY {
                 self.samples.pop_front();
             }
@@ -80,14 +89,31 @@ impl PlaybackBuffer {
         self.since_push = 0;
     }
 
+    /// Audio held from an earlier model turn is not the new one's.
+    pub fn turn_started(&mut self) {
+        self.held.clear();
+    }
+
+    /// Ends a silence by playing what it held of the current turn.
+    pub fn replay(&mut self) {
+        if self.silenced {
+            self.silenced = false;
+            let held = std::mem::take(&mut self.held);
+            self.queue(held);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.samples.clear();
     }
 
-    /// The page's `silence`: while on, incoming audio is dropped with what was queued, and counts as quiet.
+    /// The page's `silence`: while on, incoming audio is held unplayed with what was queued dropped, and counts as quiet.
     pub fn silence(&mut self, on: bool) {
         if on && !self.silenced {
             self.clear();
+        }
+        if on != self.silenced {
+            self.held.clear();
         }
         self.silenced = on;
     }
@@ -370,6 +396,25 @@ mod tests {
         buffer.push(&vec![0.5; DELAY + 512]);
         buffer.pull(&mut output);
         assert!(output.iter().all(|&sample| sample == 0.5));
+    }
+
+    #[test]
+    fn silenced_audio_of_the_current_turn_plays_on_a_replay_and_is_dropped_by_a_plain_release() {
+        let mut buffer = PlaybackBuffer::default();
+        let mut output = vec![0.0; 256];
+        buffer.silence(true);
+        buffer.push(&vec![0.25; 512]);
+        buffer.turn_started();
+        buffer.push(&vec![0.5; DELAY + 512]);
+        buffer.replay();
+        buffer.pull(&mut output);
+        assert!(output.iter().all(|&sample| sample == 0.5), "the turn's held audio plays, the earlier turn's does not");
+        buffer.clear();
+        buffer.silence(true);
+        buffer.push(&vec![0.5; DELAY + 512]);
+        buffer.silence(false);
+        buffer.pull(&mut output);
+        assert!(output.iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

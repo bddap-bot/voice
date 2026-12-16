@@ -214,16 +214,16 @@ impl ReplyWatch {
     }
 }
 
-/// A hub follow-up handed to the model, and its speech so far.
-struct FollowUp {
+/// A hub reply handed to the model in a turn of its own, and its speech so far.
+struct Telling {
     id: String,
     stamp: String,
     said: String,
 }
 
-impl FollowUp {
-    fn of(reply: &Reply) -> Option<FollowUp> {
-        (!reply.first && !reply.commentary.is_empty()).then(|| FollowUp { id: reply.id.clone(), stamp: reply.stamp.clone(), said: String::new() })
+impl Telling {
+    fn of(reply: &Reply) -> Option<Telling> {
+        (!reply.commentary.is_empty()).then(|| Telling { id: reply.id.clone(), stamp: reply.stamp.clone(), said: String::new() })
     }
 
     /// The page's `heardReceipt`: spoken whole when its turn ended in quiet, otherwise cut after what was said, or dropped when nothing was. Without the page's audio clock, a cut keeps every word the model sent.
@@ -267,7 +267,7 @@ pub struct Hub {
     replies: VecDeque<Reply>,
     turn: Option<Turn>,
     /// The follow-up `turn` speaks.
-    follow_up: Option<FollowUp>,
+    telling: Option<Telling>,
     request_end: Option<Instant>,
     pending_standing: Standing,
     standing: Vec<String>,
@@ -284,8 +284,8 @@ pub struct Hub {
     watch: ReplyWatch,
     call_quiet: Option<CallQuiet>,
     model_turn_open: bool,
-    /// A reply to a request the model never delegated awaits the end of the model's turn to be nudged out: the page's `nudgeOwner`.
-    nudge: bool,
+    /// A reply to a request the model never delegated waits for the model's turn to end, since appended mid-turn it goes unsaid, then goes with a nudge to speak it.
+    undelegated: Option<Undelegated>,
     draft: String,
     log: Log,
 }
@@ -303,8 +303,17 @@ struct CallQuiet {
     /// When it ends unless a hand-off is held or awaits the hub, checked once.
     check_at: Option<Instant>,
     unheard: usize,
+    /// The unplayed words of the model's current turn.
+    turn_text: String,
     /// Why it ends once the model's turn in progress ends.
     ending: Option<&'static str>,
+}
+
+struct Undelegated {
+    id: String,
+    parts: Vec<String>,
+    /// No user speech since the reply came, so the model is told to speak it.
+    prompted: bool,
 }
 
 /// A hand-off waiting for the speech to finish its thought.
@@ -381,8 +390,8 @@ impl Hub {
         self.draft.clear();
         self.request_end = None;
         let delegation = trace.delegated(now);
-        if let Some(sent) = self.sent.clone().filter(|sent| delegation.text.is_empty() && self.waiting.contains(sent)) {
-            tracing::info!("{id} joins {sent}: no speech since it went");
+        if let Some(sent) = self.sent.clone().filter(|_| delegation.text.is_empty()) {
+            tracing::info!("{id} joins {sent}, answered or not: no speech since it went");
             if self.owned.contains(id) {
                 self.joined.insert(sent, id.to_owned());
             }
@@ -421,7 +430,9 @@ impl Hub {
         }
         if has_word(delta) {
             self.watch.missed("user spoke", now, &mut self.log);
-            self.nudge = false;
+            if let Some(undelegated) = &mut self.undelegated {
+                undelegated.prompted = false;
+            }
             self.heard_at = Some(now);
         }
         self.request_end = (trace.ends_request() && !self.sleeping).then_some(if self.held.is_some() { now } else { now + UNANSWERED });
@@ -478,7 +489,7 @@ impl Hub {
             quiet.ending = None;
             return;
         }
-        self.call_quiet = Some(CallQuiet { kind, check_at: Some(now + UNANSWERED), unheard: 0, ending: None });
+        self.call_quiet = Some(CallQuiet { kind, check_at: Some(now + UNANSWERED), unheard: 0, turn_text: String::new(), ending: None });
         self.log.record("hand-off-quiet", json!({ "on": true }));
     }
 
@@ -490,17 +501,31 @@ impl Hub {
     pub fn unheard(&mut self, delta: &str) -> bool {
         let Some(quiet) = &mut self.call_quiet else { return false };
         quiet.unheard += delta.chars().count();
+        quiet.turn_text.push_str(delta);
         true
     }
 
-    /// A model turn started or ended.
-    pub fn model_turn(&mut self, open: bool) {
+    /// The sign-off was said: a quiet ends, and the words its turn said unplayed are returned to play with its held audio.
+    pub fn release_sign_off(&mut self) -> Option<String> {
+        let held = std::mem::take(&mut self.call_quiet.as_mut()?.turn_text);
+        self.end_call_quiet("sign-off");
+        Some(held)
+    }
+
+    /// A model turn started or ended; a closing the model answered without signing off is spent.
+    pub fn model_turn(&mut self, open: bool, trace: &mut Trace, now: Instant) {
         self.model_turn_open = open;
+        if let Some(quiet) = self.call_quiet.as_mut().filter(|_| open) {
+            quiet.turn_text.clear();
+        }
         if let Some(reason) = self.call_quiet.as_ref().and_then(|quiet| quiet.ending).filter(|_| !open) {
             self.end_call_quiet(reason);
         }
         if !open {
-            self.nudge_reply();
+            if self.held.is_none() && !self.sleeping && trace.spend_closing() {
+                self.request_end = None;
+            }
+            self.nudge_reply(now);
         }
     }
 
@@ -518,14 +543,17 @@ impl Hub {
     }
 
     pub fn spoke(&mut self, delta: &str, now: Instant) {
-        if let Some(follow_up) = &mut self.follow_up {
-            follow_up.said.push_str(delta);
-        }
-        self.watch.spoke(now, &mut self.log);
         self.show_cued();
-        if matches!(self.turn, Some(Turn::Awaiting(_))) {
-            self.turn = Some(Turn::Speaking);
-            self.listen = true;
+        self.watch.spoke(now, &mut self.log);
+        // Speech while a reply waits for the model's turn to end is not speech of that reply.
+        if self.undelegated.as_ref().map(|held| &held.id) != self.telling.as_ref().map(|telling| &telling.id) {
+            if let Some(telling) = &mut self.telling {
+                telling.said.push_str(delta);
+            }
+            if matches!(self.turn, Some(Turn::Awaiting(_))) {
+                self.turn = Some(Turn::Speaking);
+                self.listen = true;
+            }
         }
         self.reply_unspoken = false;
         if let Standing::Waiting(instructions) = &mut self.pending_standing {
@@ -539,7 +567,7 @@ impl Hub {
     pub fn sleep(&mut self) {
         self.sleeping = true;
         self.held = None;
-        self.nudge = false;
+        self.undelegated = None;
     }
 
     /// The session is over: words heard since the last delegation go to the hub as one `ended` frame, which no voice answers.
@@ -610,28 +638,35 @@ impl Hub {
         self.release_call_quiet("hub reply");
         trace.hub_replied();
         if !spoken {
-            self.out.extend(FollowUp::of(&reply).map(|follow_up| follow_up.heard(Some("not played"))));
             return false;
         }
         let voice = self.voice(&reply.id).map(str::to_owned);
-        if let Some(follow_up) = FollowUp::of(&reply) {
-            self.follow_up = Some(follow_up);
-        }
         self.reply_unspoken = true;
-        self.watch.handed(&reply.id, now, &mut self.log);
-        for content in &reply.commentary {
-            self.out.push(speak(voice.as_deref(), content));
+        if voice.is_some() {
+            self.watch.handed(&reply.id, now, &mut self.log);
+            for content in &reply.commentary {
+                self.out.push(speak(voice.as_deref(), content));
+            }
+            return true;
         }
-        self.nudge |= voice.is_none();
+        let (id, mut parts) = self.undelegated.take().map_or_else(|| (reply.id.clone(), Vec::new()), |earlier| (earlier.id, earlier.parts));
+        parts.extend(reply.commentary.iter().cloned());
+        self.undelegated = Some(Undelegated { id, parts, prompted: true });
         if !self.model_turn_open {
-            self.nudge_reply();
+            self.nudge_reply(now);
         }
         true
     }
 
-    fn nudge_reply(&mut self) {
-        if std::mem::take(&mut self.nudge) {
-            self.out.push(Command::Tell(Tell::Session(Channel::Commentary, identity().undelegated_reply.clone())));
+    fn nudge_reply(&mut self, now: Instant) {
+        let Some(undelegated) = self.undelegated.take() else { return };
+        self.watch.handed(&undelegated.id, now, &mut self.log);
+        for content in &undelegated.parts {
+            self.out.push(speak(None, content));
+        }
+        if undelegated.prompted {
+            let nudge = [&identity().undelegated_reply, &undelegated.parts.join("\n")].map(String::as_str).join("\n");
+            self.out.push(Command::Tell(Tell::Session(Channel::Developer, nudge)));
         }
     }
 
@@ -642,9 +677,12 @@ impl Hub {
         }
         while let Some(reply) = self.replies.pop_front() {
             self.turn = Some(Turn::Awaiting(now + TURN_START));
+            let telling = Telling::of(&reply);
             if self.present(reply, trace, now) {
+                self.telling = telling;
                 return;
             }
+            self.out.extend(telling.map(|telling| telling.heard(Some("not played"))));
         }
         self.turn = None;
         self.apply_standing();
@@ -683,13 +721,12 @@ impl Hub {
     pub fn opened(&mut self) {
         self.renewing = false;
         self.model_turn_open = false;
-        self.nudge = false;
         self.owned.clear();
         self.joined.clear();
     }
 
     pub fn renewable(&self) -> bool {
-        !self.renewing && !self.sleeping && !self.reply_unspoken && self.call_quiet.is_none()
+        !self.renewing && !self.sleeping && !self.reply_unspoken && self.undelegated.is_none() && self.call_quiet.is_none()
             && matches!(self.pending_standing, Standing::None)
             && self.turn.is_none() && self.replies.is_empty()
             && self.waiting.is_empty() && self.held.is_none()
@@ -698,10 +735,10 @@ impl Hub {
     fn interrupt(&mut self, reason: &str) {
         for reply in std::mem::take(&mut self.replies) {
             tracing::warn!("hub reply {} ({}) dropped: {reason}", reply.id, reply.stamp);
-            self.out.extend(FollowUp::of(&reply).map(|follow_up| follow_up.heard(Some(reason))));
+            self.out.extend(Telling::of(&reply).map(|telling| telling.heard(Some(reason))));
         }
-        if let Some(follow_up) = self.follow_up.take() {
-            self.out.push(follow_up.heard(Some(reason)));
+        if let Some(telling) = self.telling.take() {
+            self.out.push(telling.heard(Some(reason)));
         }
         self.turn = None;
         self.apply_standing();
@@ -728,8 +765,8 @@ impl Hub {
             } {
                 self.show_cued();
                 self.turn = None;
-                if let Some(follow_up) = self.follow_up.take() {
-                    self.out.push(follow_up.heard(None));
+                if let Some(telling) = self.telling.take() {
+                    self.out.push(telling.heard(None));
                 }
             }
         }
@@ -819,10 +856,10 @@ mod tests {
         /// (channel, delegation item id, text) of every append.
         /// (channel, delegation item id, text) of every append but the nudge after an undelegated reply, which `nudges` counts.
         fn told(&self) -> Vec<(String, Value, String)> {
-            self.appended().into_iter().filter(|told| *told != nudge()).collect()
+            self.appended().into_iter().filter(|told| !is_nudge(told)).collect()
         }
         fn nudges(&self) -> usize {
-            self.appended().into_iter().filter(|told| *told == nudge()).count()
+            self.appended().into_iter().filter(is_nudge).count()
         }
         fn appended(&self) -> Vec<(String, Value, String)> {
             self.out.iter().filter_map(|out| match out {
@@ -850,6 +887,47 @@ mod tests {
     }
 
     #[test]
+    fn a_goodbye_the_model_answers_without_signing_off_is_spent_so_a_two_word_request_after_it_goes_to_the_hub() {
+        let mut f = Fixture::new();
+        f.hear("Okay, goodbye.");
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.speak("Bye for now!");
+        f.hub.model_turn(false, &mut f.trace, f.now);
+        f.hear("Check printer.");
+        f.wait(quiet(), false);
+        let sent: Vec<Value> = f.frames("delegate").into_iter().map(|delegate| delegate["text"].clone()).collect();
+        assert_eq!(sent, [json!("Check printer.")]);
+    }
+
+    #[test]
+    fn a_sign_off_while_quiet_ends_it_and_returns_the_unplayed_words_of_its_own_turn() {
+        let mut f = Fixture::new();
+        f.hear("I'm heading to bed now.");
+        assert!(f.hub.silenced());
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.speak("Sleep well, I will pass that on.");
+        f.hub.model_turn(false, &mut f.trace, f.now);
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.speak("My labor");
+        assert_eq!(f.hub.release_sign_off().as_deref(), Some("My labor"));
+        assert!(!f.hub.silenced());
+        assert_eq!(f.hub.release_sign_off(), None, "a sign-off while playing holds nothing back");
+    }
+
+    #[test]
+    fn a_delegation_after_the_pages_own_hand_off_was_answered_joins_it_and_tells_no_failure() {
+        let mut f = Fixture::new();
+        f.hear("Is the printer busy?");
+        f.wait(quiet(), false);
+        let id = f.frames("delegate")[0]["id"].as_str().unwrap().to_owned();
+        f.reply(reply(&id, "printer", &["The printer is idle."]));
+        f.speak("The printer is idle.");
+        f.delegate("item_late");
+        assert_eq!(f.frames("delegate").len(), 1);
+        assert_eq!(f.told(), [speakable(Value::Null, "The printer is idle.")]);
+    }
+
+    #[test]
     fn the_words_of_a_request_go_out_as_drafts_while_spoken_and_the_hand_off_still_makes_the_request() {
         let mut f = Fixture::new();
         f.hear("Where did");
@@ -862,26 +940,27 @@ mod tests {
         assert_eq!(f.frames("delegate")[0]["text"], "Where did job five end up?");
     }
 
-    fn nudge() -> (String, Value, String) {
-        ("commentary".into(), Value::Null, identity().undelegated_reply.clone())
+    fn is_nudge((channel, delegation, text): &(String, Value, String)) -> bool {
+        channel == "developer" && delegation.is_null() && text.starts_with(&identity().undelegated_reply)
     }
 
     #[test]
-    fn a_reply_to_a_request_the_model_never_delegated_is_nudged_out_once_the_models_turn_ends() {
+    fn a_reply_to_a_request_the_model_never_delegated_is_told_and_nudged_out_on_the_developer_channel_once_the_models_turn_ends() {
         let mut f = Fixture::new();
-        f.hub.model_turn(true);
+        f.hub.model_turn(true, &mut f.trace, f.now);
         f.hear("I'm curious about the compression experiments.");
         f.wait(quiet(), false);
         let id = f.frames("delegate")[0]["id"].as_str().unwrap().to_owned();
         f.speak("Which ones do you mean?");
         f.reply(reply(&id, "compression", &["Seventeen runs finished."]));
-        assert_eq!(f.told(), [speakable(Value::Null, "Seventeen runs finished.")]);
-        assert_eq!(f.nudges(), 0, "not while the model is speaking");
-        f.hub.model_turn(false);
+        assert_eq!((f.told().len(), f.nudges()), (0, 0), "not while the model is speaking");
+        f.hub.model_turn(false, &mut f.trace, f.now);
         f.collect();
+        assert_eq!(f.told(), [speakable(Value::Null, "Seventeen runs finished.")]);
         assert_eq!(f.nudges(), 1);
-        f.hub.model_turn(true);
-        f.hub.model_turn(false);
+        assert!(f.appended().iter().any(|told| is_nudge(told) && told.2.ends_with("\nSeventeen runs finished.")), "the nudge carries the reply");
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.hub.model_turn(false, &mut f.trace, f.now);
         f.collect();
         assert_eq!(f.nudges(), 1, "once");
         f.hear("Check the printer.");
@@ -890,7 +969,7 @@ mod tests {
         assert_eq!(f.nudges(), 1, "a reply under the model's own delegation needs none");
         for end in ["user spoke", "sign-off", "new call"] {
             let mut f = Fixture::new();
-            f.hub.model_turn(true);
+            f.hub.model_turn(true, &mut f.trace, f.now);
             f.hear("I'm curious about the compression experiments.");
             f.wait(quiet(), false);
             let id = f.frames("delegate")[0]["id"].as_str().unwrap().to_owned();
@@ -900,9 +979,10 @@ mod tests {
                 "sign-off" => f.hub.sleep(),
                 _ => f.hub.opened(),
             }
-            f.hub.model_turn(false);
+            f.hub.model_turn(false, &mut f.trace, f.now);
             f.collect();
-            assert_eq!(f.nudges(), 0, "{end} drops the nudge");
+            assert_eq!(f.told(), vec![speakable(Value::Null, "Seventeen runs finished."); usize::from(end != "sign-off")], "{end}");
+            assert_eq!(f.nudges(), usize::from(end == "new call"), "{end}: a reply held through a renewal reaches the new call with its nudge, and user speech drops the nudge");
         }
     }
 
@@ -1050,18 +1130,22 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_request_is_told_once_and_a_delegation_with_no_words_fails() {
+    fn a_failed_request_is_told_once_a_delegation_with_no_new_words_joins_it_and_one_with_no_words_at_all_fails() {
         let mut f = Fixture::new();
         f.hear("Is the printer busy?");
         f.delegate("lost");
         f.hub.failed("lost", "delegation queue is full", &mut f.trace);
         f.hub.failed("lost", "again", &mut f.trace);
+        f.delegate("again");
+        f.collect();
+        assert_eq!(f.told(), [speakable(json!("lost"), FAILED)]);
+        assert_eq!(f.frames("delegate").len(), 1);
+        let mut f = Fixture::new();
         f.delegate("empty");
         f.collect();
-        assert_eq!(f.told(), [speakable(json!("lost"), FAILED), speakable(json!("empty"), FAILED)]);
-        assert_eq!(f.frames("delegate").len(), 1);
+        assert_eq!(f.told(), [speakable(json!("empty"), FAILED)]);
         let calls: Vec<_> = f.trace.calls.iter().map(|call| (call.request.clone(), call.state)).collect();
-        assert_eq!(calls, [(String::new(), State::Failed), ("Is the printer busy?".into(), State::Failed)]);
+        assert_eq!(calls, [(String::new(), State::Failed)]);
     }
 
     #[test]
@@ -1094,7 +1178,7 @@ mod tests {
     }
 
     #[test]
-    fn each_follow_up_handed_to_the_model_reports_whether_it_was_spoken_whole_cut_after_the_words_sent_or_dropped_unspoken() {
+    fn each_reply_handed_to_the_model_in_a_turn_of_its_own_reports_whether_it_was_spoken_whole_cut_after_the_words_sent_or_dropped_unspoken() {
         let mut f = Fixture::new();
         f.hear("Check the test beacon.");
         f.delegate("first");
@@ -1106,17 +1190,18 @@ mod tests {
         f.wait(TURN_QUIET, true);
         f.speak("The beacon is amber.");
         f.wait(TURN_QUIET, true);
-        f.hub.model_turn(true);
+        f.hub.model_turn(true, &mut f.trace, f.now);
         f.speak("The beacon was violet");
         f.speak(" until noon,");
         f.hear("Wait.");
-        f.hub.model_turn(false);
+        f.hub.model_turn(false, &mut f.trace, f.now);
         f.reply(reply("first", "silent", &["Nobody says this."]));
         f.wait(TURN_START, false);
         f.reply(reply("first", "ending", &["Goodbye."]));
         f.hub.ended(&f.trace, f.now);
         f.collect();
         assert_eq!(f.frames("hub-heard"), [
+            json!({ "id": "first", "stamp": "f", "heard": "spoken", "said": "Checking." }),
             json!({ "id": "first", "stamp": "whole", "heard": "spoken", "said": "The beacon is amber." }),
             json!({ "id": "first", "stamp": "dropped", "heard": "dropped", "reason": "barge-in" }),
             json!({ "id": "first", "stamp": "cut", "heard": "cut", "said": "The beacon was violet until noon,", "reason": "barge-in" }),
@@ -1130,12 +1215,12 @@ mod tests {
         let mut f = Fixture::new();
         f.reply(reply("a", "long", &["Violet at six, silver at seven."]));
         f.reply(reply("a", "next", &["The battery is at forty percent."]));
-        f.hub.model_turn(true);
+        f.hub.model_turn(true, &mut f.trace, f.now);
         f.speak("Violet at six,");
         f.wait(TURN_QUIET, true);
         assert_eq!(f.told().len(), 1, "a pause inside the model's turn does not hand it the next follow-up");
         f.speak(" silver at seven.");
-        f.hub.model_turn(false);
+        f.hub.model_turn(false, &mut f.trace, f.now);
         f.wait(TURN_QUIET, true);
         assert_eq!(f.told().len(), 2);
         assert_eq!(f.frames("hub-heard"), [json!({ "id": "a", "stamp": "long", "heard": "spoken", "said": "Violet at six, silver at seven." })]);
@@ -1181,12 +1266,12 @@ mod tests {
         assert!(!f.hub.silenced(), "a greeting calls the name with no hand-off");
         f.hear("Quiet, Corvus.");
         assert!(f.hub.silenced());
-        f.hub.model_turn(true);
+        f.hub.model_turn(true, &mut f.trace, f.now);
         f.speak("Understood, staying quiet.");
         f.reply(reply("item_printer", "printer", &["The printer is idle."]));
         f.speak(" I will hold it.");
         assert!(f.hub.silenced(), "the turn in progress when the reply arrived stays unplayed");
-        f.hub.model_turn(false);
+        f.hub.model_turn(false, &mut f.trace, f.now);
         assert!(!f.hub.silenced());
         f.speak("The printer is idle.");
         f.hear("Thanks, Corvus.");

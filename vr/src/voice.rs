@@ -268,7 +268,12 @@ impl Voice {
                     awake.hub.heard(&delta, &self.trace, Instant::now());
                     awake.activity = Instant::now();
                 }
-                session::Event::ModelTurn(open) => awake.hub.model_turn(open),
+                session::Event::ModelTurn(open) => {
+                    if open {
+                        awake.session.turn_started();
+                    }
+                    awake.hub.model_turn(open, &mut self.trace, Instant::now());
+                }
                 session::Event::Spoke(delta) => {
                     awake.activity = Instant::now();
                     awake.said.push_str(&delta);
@@ -277,8 +282,10 @@ impl Voice {
                         awake.said.drain(..cut);
                     }
                     let signed_off = includes_phrase(&awake.said, sign_off);
-                    if signed_off {
-                        awake.hub.end_call_quiet("sign-off");
+                    let mut delta = delta;
+                    if let Some(held) = signed_off.then(|| awake.hub.release_sign_off()).flatten() {
+                        awake.session.replay();
+                        delta = held + &delta;
                     }
                     if awake.hub.unheard(&delta) {
                         tracing::info!("unplayed {} characters", delta.chars().count());

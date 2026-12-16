@@ -1,4 +1,4 @@
-import { eventText } from './live-capture.js';
+import { eventText, hubFrames } from './live-capture.js';
 
 export const AUDIBLE = 0.01;
 export const SPAN_GAP_MS = 600;
@@ -89,4 +89,17 @@ export function table(totals) {
     `| WER, recorded read speech (LibriSpeech test-clean) | ${rate(totals.werRecorded)} |`,
     `| WER, synthesized scripted lines | ${rate(totals.werSynthesized)} |`,
   ].join('\n');
+}
+
+const REPLY_WINDOW_MS = 25000;
+
+// A hub reply is heard when the model, after the reply reaches the page and before the microphone plays the next utterance, says one of the reply's words of five letters or more.
+export function repliesHeard(capture) {
+  const output = capture.rt.filter(({ dir, event }) => dir === 'in' && event.type === 'output_transcript.added');
+  return hubFrames(capture).filter(({ commentary }) => commentary.length).map((hub) => {
+    const marks = words(hub.commentary.join(' ')).filter((word) => word.length >= 5);
+    const until = Math.min(capture.said.find(({ at }) => at > hub.at)?.at ?? Infinity, hub.at + REPLY_WINDOW_MS);
+    const spoken = output.filter(({ at }) => at > hub.at && at < until).map(({ event }) => eventText(event)).join('');
+    return { id: hub.id, reply: hub.commentary[0], heard: words(spoken).some((word) => marks.includes(word)), spoken };
+  });
 }

@@ -489,6 +489,16 @@ export class ConversationTrace {
     const sent = heardText(this.pendingTurns);
     return withoutTrailingPhrase(sent, HAND_OFF_PHRASE) !== sent;
   }
+  spendClosing() {
+    const spent = this.entries.at(-1)?.kind === 'spoken' && closes(heardText(this.pendingTurns));
+    if (spent) this.clearPending();
+    return spent;
+  }
+  clearPending() {
+    this.pendingTurns = [];
+    this.pendingEntries.clear();
+    this.heardAt = 0;
+  }
   newestTurn() {
     return this.pendingTurns.at(-1) ?? '';
   }
@@ -502,9 +512,7 @@ export class ConversationTrace {
   delegated(id, now = Date.now()) {
     const entry = { kind: 'delegation', id, ...this.pending(now), reply: '', timing: null };
     this.entries.push(entry);
-    this.pendingTurns = [];
-    this.pendingEntries.clear();
-    this.heardAt = 0;
+    this.clearPending();
     this.onChange(this.entries);
     return entry;
   }
@@ -541,9 +549,7 @@ export class ConversationTrace {
         entry.failed = true;
       }
     }
-    this.pendingTurns = [];
-    this.pendingEntries.clear();
-    this.heardAt = 0;
+    this.clearPending();
     this.activeSpeechSource = null;
     this.nextSpeechSource = 'model alone';
     this.onChange(this.entries);

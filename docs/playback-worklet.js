@@ -9,6 +9,8 @@ class LivePlaybackProcessor extends AudioWorkletProcessor {
     this.port.onmessage = ({ data }) => {
       if (data.type === 'clear') this.buffer.clear();
       if (data.type === 'silence') this.buffer.silence(data.on);
+      if (data.type === 'replay') this.buffer.replay();
+      if (data.type === 'turn-started') this.buffer.turnStarted();
       if (data.type === 'quiet') {
         this.quiet = Math.round(sampleRate * data.ms / 1000);
         this.buffer.silentRun = 0;

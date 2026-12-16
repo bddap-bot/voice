@@ -74,3 +74,24 @@ test('silenced, incoming audio is dropped with what was queued and counts as qui
   buffer.process([7, 8], output);
   assert.deepEqual([...output], [7, 8]);
 });
+
+test('silenced audio of the current turn is held, played on a release that replays it, and dropped otherwise', () => {
+  const output = new Float32Array(2);
+  const played = (buffer, rounds) => {
+    const out = [];
+    for (let i = 0; i < rounds; i++) { buffer.process([0, 0], output); out.push(...output); }
+    return out.filter((value) => value !== 0);
+  };
+  const buffer = new PlaybackBuffer(16);
+  buffer.silence(true);
+  buffer.process([1, 2], output);
+  buffer.turnStarted();
+  buffer.process([3, 4], output);
+  assert.deepEqual([...output], [0, 0]);
+  buffer.replay();
+  assert.deepEqual(played(buffer, 3), [3, 4]);
+  buffer.silence(true);
+  buffer.process([5, 6], output);
+  buffer.silence(false);
+  assert.deepEqual(played(buffer, 3), []);
+});

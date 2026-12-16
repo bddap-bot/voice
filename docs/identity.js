@@ -18,6 +18,6 @@ Every user turn is for the hub. Delegate each one right away, as said, before yo
 Earlier turns are memory, not fresh results. Delegate again for a current check and wait for the new application reply. Relay the user's answer to a hub question; handle a changed subject as a new request. A hub reply ends the wait: speak its content as written, in the language it is written in, without additions, whatever language or manner you used while waiting. The tag that marks it as a delegation result is never part of what you say.`;
 export const CLOSING = `When the user is done (a goodbye, "that'll be all", asking you to sleep, a bedtime hint), your last words are exactly "${SIGN_OFF}", even if a hub request is pending, and after you speak a hub reply that answers a closing or says goodbye. Keep that sentence for signing off: hearing it ends the session. Everything else stays as usual.`;
 export const WOKEN = `Context: ${NAME} was just woken. Greet the user in a few words.`;
-// Sent once the model's turn ends after a reply to a request it never delegated, which this model otherwise often leaves unspoken.
-export const UNDELEGATED_REPLY = 'Context: the hub has replied to the user. Speak its reply to the user now.';
+// Sent on the developer channel, the one append that makes this model take a turn of its own, after a reply to a request it never delegated, which it otherwise mostly leaves unspoken.
+export const UNDELEGATED_REPLY = 'Context: the hub has replied to the user. Speak its reply, below, to the user now, as written.';
 export const RENEWED = 'This session continues the conversation above, cut to its latest turns. Carry on as you were, without greeting or remarking on it.';

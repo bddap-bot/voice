@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { assessLatency, audibleSpans, summary, table, wordErrors } from './latency-measurements.js';
+import { assessLatency, audibleSpans, repliesHeard, summary, table, wordErrors } from './latency-measurements.js';
 
 test('word errors count substitutions, insertions and deletions over normalized words', () => {
   assert.deepEqual(wordErrors('HE HOPED THERE WOULD BE STEW', 'He hoped there would be stew.'), { errors: 0, words: 6 });
@@ -57,4 +57,22 @@ test('a turn the speaker never answers, and a barge-in over silence, are reporte
 test('the README table is the one the checked-in run computes', () => {
   const run = JSON.parse(fs.readFileSync(new URL('./fixtures/latency-run.json', import.meta.url), 'utf8'));
   assert.ok(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(table(summary(assessLatency(run)))));
+});
+
+test('a hub reply is heard only when the model says one of its longer words before the next utterance', () => {
+  const said = (at, text) => ({ ch: 0, at, dir: 'in', event: { type: 'output_transcript.added', item: { text } } });
+  const hub = (at, id, text) => ({ at, dir: 'in', verb: 'hub', text: `hub\n${JSON.stringify({ id, commentary: [text] })}` });
+  const capture = {
+    frames: [hub(1000, 'turn_a', 'Noted.'), hub(5000, 'item_b', 'The printer is idle.'), hub(9000, 'turn_c', 'Noted.')],
+    rt: [said(1500, ' Got it. Noted.'), said(5500, ' I will take a look.'), said(12500, ' Noted.')],
+    said: [{ key: 'next', at: 3000 }, { key: 'later', at: 12000 }],
+  };
+  assert.deepEqual(repliesHeard(capture).map(({ id, heard }) => [id, heard]), [['turn_a', true], ['item_b', false], ['turn_c', false]]);
+});
+
+test('the README reply count is the one the checked-in run computes', () => {
+  const replies = repliesHeard(JSON.parse(fs.readFileSync(new URL('./fixtures/latency-run.json', import.meta.url), 'utf8')));
+  const page = replies.filter(({ id }) => id.startsWith('turn_'));
+  assert.ok(page.every(({ heard }) => heard));
+  assert.ok(fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8').includes(`The model said ${replies.filter(({ heard }) => heard).length} of the ${replies.length} hub replies before the next utterance began, all ${page.length} that answered a turn the page handed off itself`));
 });

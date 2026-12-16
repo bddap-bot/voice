@@ -52,6 +52,12 @@ export class LivePlayback {
   silence(on) {
     this.node?.port.postMessage({ type: 'silence', on });
   }
+  replay() {
+    this.node?.port.postMessage({ type: 'replay' });
+  }
+  turnStarted() {
+    this.node?.port.postMessage({ type: 'turn-started' });
+  }
   quiet(ms = 2000) {
     if (!this.node || this.closed) return Promise.resolve();
     return new Promise((resolve) => {

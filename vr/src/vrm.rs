@@ -69,6 +69,8 @@ pub struct Material {
     pub outline: Option<Outline>,
     /// The look it draws from its record, in place of the one the atlas index names.
     pub own: Option<OwnLook>,
+    /// Its own lilToon shade layers, drawn in place of the looks' shades.
+    pub shades: Option<material_records::Shades>,
 }
 
 /// A material's own look: its entry in the model's looks and, over the material's UV, its emission map (white where
@@ -851,6 +853,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
             layered: false,
         }),
         own: None,
+        shades: None,
     }
 }
 
@@ -1294,6 +1297,7 @@ impl Model {
                     if let Some(outline) = layers.outline {
                         material.outline = Some(Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
                     }
+                    material.shades = layers.shades;
                     material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add) });
                 }
                 let mut kept: Vec<Option<usize>> = vec![None; images.len()];
@@ -2567,6 +2571,83 @@ pub mod tests {
         assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
     }
 
+    #[test]
+    fn a_liltoon_multi_record_draws_only_what_its_keywords_compile_and_a_shadow_without_a_texture_shades_its_colour() {
+        let model_of = |shader: &str, keywords: &[&str]| {
+            let bytes = exporter_edited(|avatar| {
+                let lil = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "liltoon").unwrap();
+                let record = &mut avatar["materials"][lil];
+                record["shaderName"] = serde_json::json!(shader);
+                record["keywords"] = serde_json::json!(keywords);
+                for (name, value) in [("_UseShadow", 1.0), ("_UseEmission", 1.0), ("_UseRim", 1.0)] {
+                    record["properties"][name] = serde_json::json!({"float": value});
+                }
+                record["properties"]["_Color"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 1.0]});
+                record["properties"]["_Shadow2ndColor"] = serde_json::json!({"color": [0.0, 0.0, 0.0, 0.0]});
+            });
+            let avatar = avatar_core::read(&bytes).unwrap().model;
+            let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Liltoon).unwrap();
+            (Model::parse(&bytes).unwrap(), at)
+        };
+        let (model, at) = model_of("_lil/lilToonMulti", &[]);
+        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
+        assert!(matches!(look.lighting, expressions::Lighting::Flat { shadow: None, .. }) && look.emission.is_none() && look.rim.is_none() && model.materials[at].shades.is_none(), "Multi compiles none of them without their keywords");
+        let (model, at) = model_of("_lil/lilToonMulti", &["_REQUIRE_UV2", "_EMISSION", "_METALLICGLOSSMAP"]);
+        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
+        assert!(look.emission.is_some() && look.rim.is_some());
+        let shades = model.materials[at].shades.as_ref().expect("a shadow without a main texture shades its colour");
+        assert!(shades.second.is_none(), "a transparent second shadow colour draws no second band");
+        let base = &model.images[model.materials[at].base_image.unwrap()];
+        assert_eq!((base.width, base.height, &base.rgba[..]), (1, 1, &[128, 128, 128, 255][..]), "the albedo is its colour");
+        let expected = srgb_to_linear(0.5) * srgb_to_linear(0.82);
+        assert!((srgb_to_linear(shades.first.rgba[0] as f32 / 255.0) - expected).abs() < 0.01, "the shade is that colour under the default shadow colour");
+    }
+    #[test]
+    fn a_liltoon_record_draws_its_light_shadow_rim_emission_and_outline_over_its_laid_layers() {
+        use expressions::{Lighting, SecondShadow, Shadow};
+        let bytes = exporter_edited(|avatar| {
+            let records = avatar["materials"].as_array().unwrap();
+            let main = records.iter().find_map(|record| record["properties"].get("_MainTex").cloned()).unwrap();
+            let lil = records.iter().position(|record| record["shader"] == "liltoon").unwrap();
+            let properties = &mut avatar["materials"][lil]["properties"];
+            properties["_MainTex"] = main.clone();
+            properties["_Main2ndTex"] = main;
+            for (name, value) in [("_UseShadow", 1.0), ("_ShadowBorder", 0.6), ("_ShadowBlur", 0.2), ("_ShadowStrength", 0.5), ("_LightMaxLimit", 0.8), ("_UseMain2ndTex", 1.0), ("_Main2ndTexBlendMode", 3.0), ("_UseEmission", 1.0), ("_EmissionBlend", 0.5), ("_UseRim", 1.0), ("_RimBorder", 0.3)] {
+                properties[name] = serde_json::json!({"float": value});
+            }
+            properties["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.25, 1.0, 1.0]});
+            properties["_EmissionColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 0.5]});
+            properties["_OutlineWidth"] = serde_json::json!({"float": 0.2});
+            avatar["materials"][lil]["shaderName"] = serde_json::json!("Hidden/lilToonOutline");
+        });
+        let avatar = avatar_core::read(&bytes).unwrap().model;
+        let model = Model::parse(&bytes).unwrap();
+        let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Liltoon).unwrap();
+        let own = model.materials[at].own.unwrap();
+        let look = &model.looks.as_ref().unwrap().materials[own.look];
+        let second = SecondShadow { border: 0.15, blur: 0.1, weight: 1.0 };
+        assert_eq!(look.lighting, Lighting::Flat { cap: Some(0.8), shadow: Some(Shadow { border: 0.6, blur: 0.2, strength: 0.5, second: Some(second), edge: Some(expressions::ShadowEdge { color: [1.0, srgb_to_linear(0.1), 0.0], range: 0.08 }) }) }, "lilToon lights flat under its light limit, shaded by its toon shadow");
+        let outline = model.materials[at].outline.as_ref().unwrap();
+        assert_eq!((outline.factor, outline.layered), (0.002, true), "an outline shader's hull as wide as its width in centimetres");
+        let rim = look.rim.as_ref().unwrap();
+        assert_eq!((rim.border, rim.color, rim.backface), (0.3, [srgb_to_linear(0.66), srgb_to_linear(0.5), srgb_to_linear(0.48)], false), "its rim light at lilToon's defaults but where set");
+        assert!(look.rim_shade.is_none(), "no rim shade where it is off");
+        let emission = look.emission.as_ref().unwrap();
+        assert_eq!((emission.color, emission.strength), ([0.5, srgb_to_linear(0.5) * 0.5, 0.0], 0.5), "its emission colour in linear light under its alpha, by its blend");
+        let base = &model.images[model.materials[at].base_image.unwrap()];
+        let shades = model.materials[at].shades.as_ref().unwrap();
+        assert!(shades.second.is_some(), "the default second shade colour is opaque, so a second band is drawn");
+        let first = &shades.first;
+        assert_eq!((first.width, first.height), (base.width, base.height), "each shade lies over the laid albedo");
+        let texel = |image: &Image, at: usize, k: usize| srgb_to_linear(image.rgba[at * 4 + k] as f32 / 255.0);
+        let lit = (0..base.rgba.len() / 4).max_by_key(|&at| (0..3).map(|k| base.rgba[at * 4 + k] as u32).sum::<u32>()).unwrap();
+        assert!((0..3).any(|k| texel(base, lit, k) > 0.05), "a lit texel to compare");
+        for (k, tint) in [0.5, 0.25, 1.0].into_iter().enumerate() {
+            let shaded = texel(base, lit, k) * srgb_to_linear(tint);
+            assert!((texel(first, lit, k) - shaded).abs() < 0.02, "channel {k}: the shade is the albedo times the shadow colour");
+        }
+        assert_eq!(first.rgba[lit * 4 + 3], 255, "no strength mask, so the shadow's strength is whole");
+    }
     #[test]
     fn an_exporter_files_audio_link_terms_reach_the_looks_that_draw_them() {
         let looks_of = |edit: &dyn Fn(&mut Value)| {

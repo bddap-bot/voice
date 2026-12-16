@@ -1238,6 +1238,14 @@ impl Renderer {
         decal_textures.resize(*DECAL_PAGES, no_decal);
         let matcaps = array(&looks.into_iter().flat_map(|looks| &looks.matcaps).collect::<Vec<_>>(), [255; 4])?;
         let toon_layers = array(&looks.into_iter().flat_map(|looks| looks.shades.iter().chain(&looks.rim_tint)).collect::<Vec<_>>(), [255; 4])?;
+        let own_toon_layers: Vec<Option<usize>> = model
+            .materials
+            .iter()
+            .map(|material| match &material.shades {
+                Some(shades) => array(&std::iter::once(&shades.first).chain(&shades.second).collect::<Vec<_>>(), [255; 4]).map(Some),
+                None => Ok(None),
+            })
+            .collect::<Result<_, String>>()?;
         let coat_maps = {
             let maps = looks.map(|looks| &looks.clearcoat_maps[..]).unwrap_or_default();
             let (width, height) = maps.iter().fold((1, 1), |(width, height), map| (map.width.max(width), map.height.max(height)));
@@ -1279,7 +1287,7 @@ impl Renderer {
         appearance.textures.push(texture(gpu, 1, 1, &[0, 0, 0, 255], vk::Format::R8G8B8A8_UNORM)?);
         let layouts = vec![self.set_layout.layout; model.materials.len()];
         let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
-        for (material, &set) in model.materials.iter().zip(&sets) {
+        for ((material, &set), own_toon) in model.materials.iter().zip(&sets).zip(&own_toon_layers) {
             let image = |index: Option<usize>| [vk::DescriptorImageInfo::default().image_view(appearance.textures[index.unwrap_or(white)].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let (base, shade, width) = (image(material.base_image), image(material.shade_image), image(material.outline.as_ref().and_then(|outline| outline.width_image)));
             let (mask, untinted) = (image(None), image(None));
@@ -1288,7 +1296,7 @@ impl Renderer {
                 Some(own) => (image(own.matcap_mask), image(own.emission)),
                 None => (image(matcap_masks), image(Some(emission.unwrap_or(black)))),
             };
-            let (index, matcap, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(Some(coat_maps)), image(Some(toon_layers)));
+            let (index, matcap, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(Some(coat_maps)), image(Some(own_toon.unwrap_or(toon_layers))));
             let fallbacks = image(Some(coat_fallbacks));
             let surfaces = [vk::DescriptorBufferInfo::default().buffer(appearance.surfaces.0).range(vk::WHOLE_SIZE)];
             let looks = [vk::DescriptorBufferInfo::default().buffer(appearance.looks.0).range(vk::WHOLE_SIZE)];

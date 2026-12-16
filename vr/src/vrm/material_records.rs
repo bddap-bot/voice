@@ -2,7 +2,7 @@
 //! emission, theme colours), its colour adjustment and outline, read from its shader family's own properties, in
 //! place of the atlas regions a converter laid them in.
 
-use super::expressions::{AudioLink, Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Theme};
+use super::expressions::{AudioLink, Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
@@ -29,6 +29,16 @@ pub struct Layers {
     /// hue shift, a colour adjustment) laid in: its base colour is then white.
     pub base: Option<Image>,
     pub outline: Option<Outline>,
+    /// lilToon's shade colours where its lighting has a toon shadow.
+    pub shades: Option<Shades>,
+}
+
+/// lilToon's first shade colour over the material's UV, sRGB, its alpha the shadow's strength mask, and its second
+/// where the shadow has a second band; both at the laid albedo's size.
+#[derive(Clone, Debug)]
+pub struct Shades {
+    pub first: Image,
+    pub second: Option<Image>,
 }
 
 /// A toon outline `width` wide in the model's units: its layer's RGB the hull's colour, its alpha the width's share
@@ -101,6 +111,9 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                 let m = Properties { record, texture, decoded: &decoded };
                 let mut layers = Layers { base: m.albedo(), outline: m.outline(), ..Layers::default() };
                 let lighting = m.lighting();
+                if let (Lighting::Flat { shadow: Some(shadow), .. }, Some(base)) = (&lighting, &layers.base) {
+                    layers.shades = Some(Shades { first: m.liltoon_shade(base, false), second: shadow.second.as_ref().map(|_| m.liltoon_shade(base, true)) });
+                }
                 let decals = [0, 1, 2, 3].map(|slot| m.decal(slot, &mut looks.decals));
                 let matcap = [0, 1, 2, 3].map(|slot| m.matcap(slot));
                 let audio_link = m.audio_link();
@@ -152,7 +165,7 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                         heard
                     })
                     .filter(|heard| heard.terms.emission.is_some() || heard.terms.matcaps.iter().any(Option::is_some));
-                looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: None, rim_shade: None, themes, clearcoat: None, audio_link });
+                looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: m.rim(), rim_shade: m.rim_shade(), themes, clearcoat: None, audio_link });
                 layers.look = Some(looks.materials.len() - 1);
                 layers
             })();
@@ -260,6 +273,199 @@ impl<'a> Properties<'a> {
         self.record.shader == ShaderFamily::Poiyomi
     }
 
+    fn liltoon(&self) -> bool {
+        self.record.shader == ShaderFamily::Liltoon
+    }
+
+    /// Whether the shader compiles the feature `keyword` gates: lilToon Multi under its keyword, every other always.
+    fn compiled(&self, keyword: &str) -> bool {
+        !self.record.shader_name.contains("Multi") || self.record.keywords.iter().any(|known| known == keyword)
+    }
+
+    fn rim(&self) -> Option<Rim> {
+        if self.liltoon() { self.liltoon_rim() } else { None }
+    }
+
+    fn rim_shade(&self) -> Option<RimShade> {
+        if self.liltoon() { self.liltoon_rim_shade() } else { None }
+    }
+
+    /// lilToon's rim light where it is on, adds and is untextured, shaped by the view alone.
+    fn liltoon_rim(&self) -> Option<Rim> {
+        if self.float("_UseRim", 0.0) == 0.0 || !self.compiled("_METALLICGLOSSMAP") || self.compiled("GEOM_TYPE_LEAF") && self.float("_RimDirStrength", 0.0) != 0.0 {
+            return None;
+        }
+        if self.float("_RimBlendMode", 1.0) != 1.0 || self.slot("_RimColorTex").is_some() {
+            return None;
+        }
+        let [r, g, b, a] = self.linear("_RimColor", [0.66, 0.5, 0.48, 1.0]);
+        Some(Rim {
+            color: [r, g, b],
+            strength: a,
+            main: self.float("_RimMainStrength", 0.0),
+            border: self.float("_RimBorder", 0.5),
+            blur: self.float("_RimBlur", 0.65),
+            power: self.float("_RimFresnelPower", 3.5),
+            lit: self.float("_RimEnableLighting", 1.0),
+            shadow_mask: self.float("_RimShadowMask", 0.5),
+            backface: self.float("_RimBackfaceMask", 1.0) <= 0.0,
+        })
+    }
+
+    /// lilToon's rim shade where it is on and unmasked.
+    fn liltoon_rim_shade(&self) -> Option<RimShade> {
+        if self.float("_UseRimShade", 0.0) == 0.0 || !self.compiled("AUTO_KEY_VALUE") || self.slot("_RimShadeMask").is_some() {
+            return None;
+        }
+        if self.record.shader_name.contains("Gem") || self.record.shader_name.contains("Multi") && self.float("_TransparentMode", 0.0) == 6.0 {
+            return None;
+        }
+        let [r, g, b, a] = self.linear("_RimShadeColor", [0.5, 0.5, 0.5, 1.0]);
+        Some(RimShade { color: [r, g, b], strength: a, border: self.float("_RimShadeBorder", 0.5), blur: self.float("_RimShadeBlur", 1.0), power: self.float("_RimShadeFresnelPower", 1.0) })
+    }
+
+    /// lilToon's outline pass: its colour times its texture, as wide as its width mask's red says.
+    fn liltoon_outline(&self) -> Option<Outline> {
+        let width = self.float("_OutlineWidth", 0.08) / 100.0;
+        if !self.record.shader_name.contains("Outline") || width <= 0.0 {
+            return None;
+        }
+        let colour = self.linear("_OutlineColor", [0.6, 0.56, 0.73, 1.0]);
+        let size = self.layer_size(&["_MainTex", "_OutlineTex", "_OutlineWidthMask"]);
+        let texture = over(size, self.slot("_OutlineTex").as_ref());
+        let mask = over(size, self.slot("_OutlineWidthMask").as_ref());
+        let rgba = texture.iter().zip(&mask).flat_map(|(texel, mask)| [0, 1, 2].map(|k| (linear_to_srgb((colour[k] * srgb_to_linear(texel[k])).clamp(0.0, 1.0)) * 255.0).round() as u8).into_iter().chain([(mask[0] * 255.0).round() as u8])).collect();
+        Some(Outline { width, layer: Image { width: size.0, height: size.1, rgba } })
+    }
+
+    /// lilToon's first emission, added after light as its colour times its map and blend mask by its blend, where it
+    /// is on and glows still over UV0.
+    fn liltoon_emission(&self) -> Option<(Emission, Option<Image>, bool)> {
+        if self.float("_UseEmission", 0.0) == 0.0 || !self.compiled("_EMISSION") {
+            return None;
+        }
+        let spin = self.colour("_EmissionMap_ScrollRotate", [0.0; 4]);
+        let blink = self.colour("_EmissionBlink", [0.0, 0.0, std::f32::consts::PI, 0.0]);
+        let still = ["_EmissionMap_UVMode", "_EmissionUseGrad", "_EmissionParallaxDepth", "_EmissionFluorescence"].iter().all(|name| self.float(name, 0.0) == 0.0);
+        if !still || spin != [0.0; 4] || blink[0] != 0.0 || self.float("_EmissionBlendMode", 1.0) != 1.0 {
+            return None;
+        }
+        let [r, g, b, a] = self.linear("_EmissionColor", [1.0; 4]);
+        let strength = self.float("_EmissionBlend", 1.0);
+        if (r.max(g).max(b) * a == 0.0) || strength == 0.0 {
+            return None;
+        }
+        let (map, mask) = (self.slot("_EmissionMap"), self.slot("_EmissionBlendMask"));
+        let image = (map.is_some() || mask.is_some()).then(|| {
+            let size = self.layer_size(&["_EmissionMap", "_EmissionBlendMask"]);
+            let cover = over(size, mask.as_ref());
+            let rgba = over(size, map.as_ref()).iter().zip(&cover).flat_map(|(texel, cover)| [0, 1, 2].map(|k| (linear_to_srgb(srgb_to_linear(texel[k]) * texel[3] * cover[0]) * 255.0).round() as u8).into_iter().chain([255])).collect();
+            Image { width: size.0, height: size.1, rgba }
+        });
+        Some((Emission { color: [r * a, g * a, b * a], strength, hue: 0.0, shifts_hue: false, theme: None }, image, false))
+    }
+
+    /// lilToon's toon shadow where it is on and shaded by the light's angle against a border; None where it is off or
+    /// masked, coloured or bordered in a way the shader does not draw.
+    fn liltoon_shadow(&self) -> Option<Shadow> {
+        if self.float("_UseShadow", 0.0) == 0.0 || !self.compiled("_REQUIRE_UV2") {
+            return None;
+        }
+        let shift = self.colour("_ShadowAOShift", [1.0, 0.0, 1.0, 0.0]);
+        if self.float("_ShadowMaskType", 0.0) != 0.0 || self.float("_ShadowColorType", 0.0) == 1.0 || shift[0] + shift[1] < 1.0 || self.slot("_ShadowBorderMask").is_some() || self.slot("_ShadowBlurMask").is_some() {
+            return None;
+        }
+        let second = self.linear("_Shadow2ndColor", [0.68, 0.66, 0.79, 1.0]);
+        let edge = self.linear("_ShadowBorderColor", [1.0, 0.1, 0.0, 1.0]);
+        Some(Shadow {
+            border: self.float("_ShadowBorder", 0.5),
+            blur: self.float("_ShadowBlur", 0.1),
+            strength: self.float("_ShadowStrength", 1.0),
+            second: (second[3] != 0.0).then(|| SecondShadow { border: self.float("_Shadow2ndBorder", 0.15), blur: self.float("_Shadow2ndBlur", 0.1), weight: second[3] }),
+            edge: (edge[0] + edge[1] + edge[2] != 0.0).then(|| ShadowEdge { color: [edge[0], edge[1], edge[2]], range: self.float("_ShadowBorderRange", 0.08) }),
+        })
+    }
+
+    /// lilToon's first (or `second`) shade colour over `albedo`, the material's laid albedo: the albedo under the
+    /// shadow colour texture by its alpha, tinted by the shadow colour and by the albedo as far as _ShadowMainStrength
+    /// says, with _ShadowStrengthMask's red in the first's alpha.
+    fn liltoon_shade(&self, albedo: &Image, second: bool) -> Image {
+        let n = if second { "2nd" } else { "" };
+        let size = (albedo.width, albedo.height);
+        let laid = self.slot(&format!("_Shadow{n}ColorTex")).map(|slot| over(size, Some(&slot)));
+        let strength = (!second).then(|| self.slot("_ShadowStrengthMask")).flatten().map(|slot| over(size, Some(&slot)));
+        let colour = self.linear(&format!("_Shadow{n}Color"), if second { [0.68, 0.66, 0.79, 1.0] } else { [0.82, 0.76, 0.85, 1.0] });
+        let main = self.float("_ShadowMainStrength", 0.0);
+        let rgba = albedo
+            .rgba
+            .chunks_exact(4)
+            .enumerate()
+            .flat_map(|(at, texel)| {
+                let rgb = [0, 1, 2].map(|k| {
+                    let a = srgb_to_linear(texel[k] as f32 / 255.0);
+                    let under = laid.as_ref().map_or(a, |laid| a + (srgb_to_linear(laid[at][k]) - a) * laid[at][3]);
+                    let x = under * colour[k];
+                    (linear_to_srgb((x + (x * a - x) * main).clamp(0.0, 1.0)) * 255.0).round() as u8
+                });
+                rgb.into_iter().chain([strength.as_ref().map_or(255, |strength| (strength[at][0] * 255.0).round() as u8)])
+            })
+            .collect();
+        Image { width: albedo.width, height: albedo.height, rgba }
+    }
+
+    /// lilToon's 2nd or 3rd main texture where it lies over UV0 as a plain layer: its colour in linear light and blend
+    /// mode (normal, add, screen, multiply), or None where it is off or placed in a way not laid here.
+    fn liltoon_layer(&self, n: &str) -> Option<LayerTexture> {
+        let p = format!("_Main{n}Tex");
+        let keyword = if n == "2nd" { "_COLORADDSUBDIFF_ON" } else { "_COLORCOLOR_ON" };
+        if self.float(&format!("_UseMain{n}Tex"), 0.0) == 0.0 || !self.compiled(keyword) {
+            return None;
+        }
+        let plain = [format!("{p}_UVMode"), format!("{p}Angle"), format!("{p}ShouldCopy"), format!("{p}ShouldFlipCopy"), format!("{p}IsLeftOnly"), format!("{p}IsRightOnly"), format!("{p}ShouldFlipMirror"), format!("{p}IsMSDF"), format!("{p}_Cull")]
+            .iter()
+            .all(|name| self.float(name, 0.0) == 0.0);
+        let mode = self.float(&format!("{p}BlendMode"), 0.0) as usize;
+        let blend = [LayerBlend::Normal, LayerBlend::Add, LayerBlend::Screen, LayerBlend::Multiply].get(mode).copied().filter(|_| plain)?;
+        Some(LayerTexture { colour: self.linear(&format!("_Color{n}"), [1.0; 4]), blend, decal: self.float(&format!("{p}IsDecal"), 0.0) != 0.0 })
+    }
+
+    /// lilToon's 2nd and 3rd main textures blended over the tinted albedo `c` at `size` in linear light, as lilToon lays
+    /// them before light.
+    fn liltoon_layers(&self, size: (u32, u32), c: &mut [[f32; 3]]) -> bool {
+        let mut laid = false;
+        for n in ["2nd", "3rd"] {
+            let Some(LayerTexture { colour, blend, decal }) = self.liltoon_layer(n) else { continue };
+            let slot = self.slot(&format!("_Main{n}Tex"));
+            let layer = over(size, slot.as_ref());
+            let mask = over(size, self.slot(&format!("_Main{n}BlendMask")).as_ref());
+            let (tiling, offset) = slot.as_ref().map_or(([1.0; 2], [0.0; 2]), |slot| (slot.tiling, slot.offset));
+            for (at, texel) in c.iter_mut().enumerate() {
+                let (x, y) = (at as u32 % size.0, at as u32 / size.0);
+                let (u, v) = ((x as f32 + 0.5) / size.0 as f32, 1.0 - (y as f32 + 0.5) / size.1 as f32);
+                let (lu, lv) = (u * tiling[0] + offset[0], v * tiling[1] + offset[1]);
+                if decal && !((0.0..=1.0).contains(&lu) && (0.0..=1.0).contains(&lv)) {
+                    continue;
+                }
+                let alpha = layer[at][3] * colour[3] * mask[at][0];
+                if alpha <= 0.0 {
+                    continue;
+                }
+                *texel = [0, 1, 2].map(|k| {
+                    let (d, s) = (texel[k], srgb_to_linear(layer[at][k]) * colour[k]);
+                    let blended = match blend {
+                        LayerBlend::Normal => s,
+                        LayerBlend::Add => d + s,
+                        LayerBlend::Screen => (d + s - d * s).max(d),
+                        LayerBlend::Multiply => d * s,
+                    };
+                    d + (blended - d) * alpha
+                });
+                laid = true;
+            }
+        }
+        laid
+    }
+
     fn toon_standard(&self) -> bool {
         self.record.shader_name == "VRChat/Mobile/Toon Standard"
     }
@@ -277,6 +483,9 @@ impl<'a> Properties<'a> {
         }
         if self.record.shader_name == "VRChat/Mobile/Toon Lit" {
             return Lighting::Flat { cap: None, shadow: None };
+        }
+        if self.liltoon() {
+            return Lighting::Flat { cap: Some(self.float("_LightMaxLimit", 1.0)), shadow: self.liltoon_shadow() };
         }
         if self.toon_standard() {
             return Lighting::Lit { ramp: Some(self.ramp()), shadow_tint: self.saved("_ShadowAlbedo", 0.5), cap: (self.saved("_LimitBrightness", 1.0) != 0.0).then_some(1.0) };
@@ -395,7 +604,7 @@ impl<'a> Properties<'a> {
         Ok(Some(Mask { property, channel: (self.float(channel, 0.0) as usize).min(3), invert, global, blend, slot }))
     }
 
-    /// Poiyomi matcap `slot` at rest and its mask, or lilToon's; None where it is off or maps by a view not drawn here.
+    /// Poiyomi matcap `slot` at rest and its mask; None where it is off or maps by a view not drawn here.
     fn matcap(&self, slot: usize) -> Option<(Matcap, Option<Mask>, Option<Slot>)> {
         let p = ["_Matcap", "_Matcap2", "_Matcap3", "_Matcap4"][slot];
         if !self.poiyomi() || self.float(&format!("{p}Enable"), 0.0) == 0.0 {
@@ -507,6 +716,9 @@ impl<'a> Properties<'a> {
             let shifts_hue = self.record.keywords.iter().any(|keyword| keyword == "USE_HUE_SHIFT");
             return Some((Emission { color: [r, g, b], strength: self.saved("_EmissionStrength", 1.0), hue: self.saved("_EmissionHueShift", 0.0), shifts_hue, theme: None }, map, false));
         }
+        if self.liltoon() {
+            return self.liltoon_emission();
+        }
         if !self.poiyomi() {
             return None;
         }
@@ -585,7 +797,11 @@ impl<'a> Properties<'a> {
     /// Standard's detail map and hue shift, or Poiyomi's Color Adjust, in linear light under its mask's channels: hue
     /// (red), gamma (alpha), saturation (blue), then brightness (green).
     fn albedo(&self) -> Option<Image> {
-        let main = self.slot("_MainTex")?;
+        let Some(main) = self.slot("_MainTex") else {
+            // A shade is made from the albedo, so a shadowed lilToon material without a texture lays its colour.
+            let [r, g, b, _] = self.colour("_Color", [1.0; 4]);
+            return (self.liltoon() && self.liltoon_shadow().is_some()).then(|| Image { width: 1, height: 1, rgba: [r, g, b].map(|channel| (channel.clamp(0.0, 1.0) * 255.0).round() as u8).into_iter().chain([255]).collect() });
+        };
         let size = (main.image.width, main.image.height);
         let tint = self.linear("_Color", [1.0; 4]);
         let tinted = || main.image.rgba.chunks_exact(4).map(|texel| [0, 1, 2].map(|at| srgb_to_linear(texel[at] as f32 / 255.0) * tint[at])).collect::<Vec<_>>();
@@ -629,6 +845,11 @@ impl<'a> Properties<'a> {
             }
             return Some(encode(c));
         }
+        if self.liltoon() {
+            let mut c = tinted();
+            let laid = self.liltoon_layers(size, &mut c);
+            return (laid || self.liltoon_shadow().is_some()).then(|| encode(c));
+        }
         if !self.poiyomi() || self.float("_MainColorAdjustToggle", 0.0) == 0.0 {
             return None;
         }
@@ -665,6 +886,9 @@ impl<'a> Properties<'a> {
     /// Poiyomi's outline pass: its colour times its texture, tinted toward the albedo, and its mask's share of its
     /// width.
     fn outline(&self) -> Option<Outline> {
+        if self.liltoon() {
+            return self.liltoon_outline();
+        }
         if !self.poiyomi() || !self.record.shader_name.contains("Outline") {
             return None;
         }
@@ -698,6 +922,22 @@ impl<'a> Properties<'a> {
             .collect();
         Some(Outline { width, layer: Image { width: size.0, height: size.1, rgba } })
     }
+}
+
+/// A lilToon main texture layer: its colour in linear light, how it blends over the albedo, and whether it is a decal,
+/// drawn only inside its texture's bounds.
+struct LayerTexture {
+    colour: [f32; 4],
+    blend: LayerBlend,
+    decal: bool,
+}
+
+#[derive(Clone, Copy)]
+enum LayerBlend {
+    Normal,
+    Add,
+    Screen,
+    Multiply,
 }
 
 struct Glow {

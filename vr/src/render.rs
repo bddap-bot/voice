@@ -609,7 +609,11 @@ struct MaterialData {
     outline_screen: f32,
     outline_layered: f32,
     look: u32,
+    alpha_add: f32,
+    _pad: [f32; 3],
 }
+
+const _: () = assert!(std::mem::size_of::<MaterialData>() == 96 && std::mem::offset_of!(MaterialData, alpha_add) == 80, "the shader's Material layout");
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
@@ -1839,6 +1843,8 @@ fn material_data(material: &crate::vrm::Material) -> MaterialData {
         outline_screen: outline.is_some_and(|outline| outline.width == OutlineWidth::Screen) as u8 as f32,
         outline_layered: outline.is_some_and(|outline| outline.layered) as u8 as f32,
         look: material.own.map_or(0, |own| own.look as u32 + 1),
+        alpha_add: material.alpha_add,
+        _pad: [0.0; 3],
     }
 }
 
@@ -2891,6 +2897,30 @@ mod tests {
         look.decals[1].as_mut().unwrap().hue = Some(crate::vrm::expressions::HueShift { shift: 1.0 / 3.0, ..hue });
         let (saved, _, _) = look_drawn([0, 0, 0, 255], look, Vec::new());
         assert!(saved[2] > 2 * saved[1], "a third of a turn in HSV takes green to blue: {saved:?}");
+    }
+
+    #[test]
+    fn a_material_draws_its_alpha_with_its_alpha_added() {
+        let drawn = |alpha: Alpha, alpha_add: f32| {
+            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
+            let position = builder.accessor("VEC3", &[-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0]);
+            let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(4));
+            let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
+            builder.set("nodes", serde_json::json!([{"mesh": 0}]));
+            builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": {"POSITION": position, "NORMAL": normal}, "indices": indices, "material": 0}]}]));
+            builder.set("materials", serde_json::json!([{"pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 0.75]}}]));
+            let mut model = Model::parse(&builder.glb()).unwrap();
+            model.materials[0].alpha = alpha;
+            model.materials[0].alpha_add = alpha_add;
+            let pixels = draw(&model, &model.rest(), [64, 64], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
+            pixel(&pixels, 128, 32, 32)[3]
+        };
+        assert_eq!(drawn(Alpha::Blend, 0.0), 191, "a blended surface covers by its colour's alpha");
+        assert_eq!(drawn(Alpha::Blend, -0.5), 64, "lowered by what is added");
+        assert_eq!(drawn(Alpha::Blend, 0.5), 255, "and no further than whole");
+        assert_eq!(drawn(Alpha::Cutout(0.5), 0.0), 255);
+        assert_eq!(drawn(Alpha::Cutout(0.5), -0.5), 0, "a cutout tests its cutoff against the alpha with the addition");
+        assert_eq!(drawn(Alpha::Cutout(0.0), -1.0), 255, "clamped before the cutoff reads it");
     }
 
     /// A square quad textured black over the whole atlas, whose 8x8 look index gives material 1 the top-right quarter,

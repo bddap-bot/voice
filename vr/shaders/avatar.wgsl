@@ -33,6 +33,7 @@ struct Material {
     outline_layered: f32,
     // One plus the material's own look in `looks`; zero reads the atlas index.
     look: u32,
+    alpha_add: f32,
 }
 
 var<push_constant> draw: Draw;
@@ -852,7 +853,12 @@ fn coated(input: CoatedVarying, front: bool) -> vec4<f32> {
 }
 
 fn covered(input: Varying) -> f32 {
-    return textureSample(base_texture, texture_sampler, input.uv).a * materials[draw.material].base.a;
+    let material = materials[draw.material];
+    return coverage(textureSample(base_texture, texture_sampler, input.uv).a * material.base.a, material.alpha_add);
+}
+
+fn coverage(alpha: f32, add: f32) -> f32 {
+    return saturate(alpha + add);
 }
 
 struct Facing {
@@ -905,7 +911,7 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let gradient = mat2x2<f32>(dpdx(input.uv), dpdy(input.uv));
     let material = materials[draw.material];
     if outline_unlit {
-        return outlined(input, gradient, material, vec3<f32>(1.0), textureSample(base_texture, texture_sampler, input.uv).a * material.base.a);
+        return outlined(input, gradient, material, vec3<f32>(1.0), covered(input));
     }
     let surface = surfaces[input.surface];
     let look = at.look;
@@ -960,7 +966,7 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     }
     let levels = levels(look);
     let glow = matcaps(&albedo, &shade, material.shade, input.surface, look, input.uv, gradient, normal, view, light_mask, levels);
-    let base = vec4<f32>(albedo, sampled.a);
+    let base = vec4<f32>(albedo, coverage(sampled.a, material.alpha_add));
     let lift = value(input.surface, LIGHT_ADD, 0u, looks[look].light_add);
     let flat_light = flat_light(look, lift);
     var light = lighting(material, look, normal, lit, base.rgb, shade, lift);

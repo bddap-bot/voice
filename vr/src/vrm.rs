@@ -60,6 +60,8 @@ pub struct Material {
     pub shade: [f32; 3],
     pub shade_image: Option<usize>,
     pub alpha: Alpha,
+    /// Poiyomi's alpha modifier, which it adds before its cutoff and blend read the alpha.
+    pub alpha_add: f32,
     pub depth_write: bool,
     pub cull: Cull,
     pub shading_shift: f32,
@@ -847,6 +849,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
         shade: if lit { [base[0] * unlit, base[1] * unlit, base[2] * unlit] } else { floats(&toon["shadeColorFactor"], [0.0; 3]) },
         shade_image: if lit { base_image } else { document.texture_image(&toon["shadeMultiplyTexture"]["index"]) },
         alpha,
+        alpha_add: 0.0,
         depth_write,
         cull: if material["doubleSided"].as_bool() == Some(true) { Cull::None } else { Cull::Back },
         shading_shift: number(&toon["shadingShiftFactor"], shift),
@@ -908,12 +911,16 @@ fn material_record(document: &Document, material: &Value, record: &avatar_core::
     } else {
         Alpha::Opaque
     };
+    let alpha_add = match record.resolve("_AlphaMod") {
+        Some((_, MaterialProperty::Float(add))) if matches!(record.shader, avatar_core::model::ShaderFamily::Poiyomi) => *add,
+        _ => 0.0,
+    };
     let cull = match record.cull {
         avatar_core::model::Cull::Off => Cull::None,
         avatar_core::model::Cull::Back => Cull::Back,
         avatar_core::model::Cull::Front => Cull::Front,
     };
-    let drawn = Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback };
+    let drawn = Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, alpha_add, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback };
     match record.shader {
         avatar_core::model::ShaderFamily::Mtoon => mtoon(document, record, drawn),
         _ => drawn,
@@ -2517,6 +2524,25 @@ pub mod tests {
             let name = bone_one(&(unity[..1].to_lowercase() + &unity[1..]));
             assert_eq!(model.humanoid.get(&name), Some(human.node.0 as usize), "{unity}");
         }
+    }
+
+    #[test]
+    fn a_poiyomi_record_adds_its_alpha_modifier_to_its_alpha() {
+        let added = |shader: &str| {
+            let bytes = exporter_edited(|avatar| {
+                for record in avatar["materials"].as_array_mut().unwrap() {
+                    record["shader"] = serde_json::json!(shader);
+                    record["properties"]["_AlphaMod"] = serde_json::json!({"float": if shader == "poiyomi" { 0.5 } else { -0.25 }});
+                    record["declared"].as_object_mut().unwrap().remove("_AlphaMod");
+                    record["declared"]["_AlphaMod_Locked"] = serde_json::json!({"float": -0.25});
+                }
+            });
+            let records = avatar_core::read(&bytes).unwrap().model.materials.len();
+            Model::parse(&bytes).unwrap().materials[..records].iter().map(|material| material.alpha_add).collect::<Vec<_>>()
+        };
+        let poiyomi = added("poiyomi");
+        assert!(!poiyomi.is_empty() && poiyomi.iter().all(|&add| add == -0.25), "a locked shader reads it under the name it keeps it animatable by: {poiyomi:?}");
+        assert!(added("standard").iter().all(|&add| add == 0.0), "another shader's property of that name is not Poiyomi's");
     }
 
     #[test]

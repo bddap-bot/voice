@@ -2582,7 +2582,7 @@ pub mod tests {
 
     #[test]
     fn a_poiyomi_record_draws_its_reflections_specular_and_cube_map_from_its_properties() {
-        use expressions::{Brdf, CubeBlend, CubeDirection, CubeMap};
+        use expressions::{Brdf, BrdfForm, CubeBlend, CubeDirection, CubeMap};
         let model_of = |edit: &dyn Fn(&mut Value)| {
             let bytes = exporter_edited(|avatar| {
                 let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
@@ -2608,7 +2608,7 @@ pub mod tests {
         let (model, at) = model_of(&|_| ());
         let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
         let half = srgb_to_linear(0.5);
-        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true }), "its levels, inversions and tints in linear light, reflecting Unity's grey cube");
+        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true, form: BrdfForm::Grazing }), "its levels, inversions and tints in linear light, reflecting Unity's grey cube");
         assert_eq!(look.cube_map, Some(CubeMap { color: [0.5, 0.5 * half, 0.0], cube: None, lod: 2.0, direction: CubeDirection::View, blend: CubeBlend::Multiply, amount: 0.25, emission: 2.0, light_mask: 1.0 }), "its colour by its brightness, at the level its smoothness takes");
         let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
         assert!(features.brdf && features.cube_map, "its draw compiles both");
@@ -2617,6 +2617,21 @@ pub mod tests {
         assert_eq!(occluded, vec![[255, 128]], "the red map's green, at half strength, occludes its reflections by half; its red occludes none, and no cube mask covers red");
         let (unoccluding, at) = model_of(&|record| record["properties"]["_LightDataAOStrengthG"] = serde_json::json!({"float": 0.0}));
         assert_eq!(masks(&unoccluding, at), vec![[255, 255]], "an occlusion of no strength leaves its reflections whole");
+        let form = |declared: &[(&str, f32)], saved: &[(&str, f32)]| {
+            let (model, at) = model_of(&|record| {
+                for &(name, value) in declared {
+                    record["declared"][name] = serde_json::json!({"float": value});
+                }
+                for &(name, value) in saved {
+                    record["properties"][name] = serde_json::json!({"float": value});
+                }
+            });
+            model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look].brdf.as_ref().unwrap().form
+        };
+        assert_eq!(form(&[("_SFExposureOcclusion", 0.0), ("_RefSpecFresnel", 1.0)], &[("_SFExposureOcclusion", 0.25)]), BrdfForm::Exposed { exposure_occlusion: 0.25 }, "a shader declaring exposure occlusion draws as 9.2 with it does, at the material's value");
+        assert_eq!(form(&[("_RefSpecFresnel", 1.0), ("_RefSpecFresnelBack", 1.0)], &[("_RefSpecFresnel", 0.5), ("_RefSpecFresnelBack", 0.75)]), BrdfForm::Fresnel { front: 0.5, back: 0.75 }, "one declaring the Fresnel strengths draws as 9.1 does");
+        assert_eq!(form(&[("_RefSpecFresnel_Locked", 1.0), ("_RefSpecFresnelBack", 1.0)], &[]), BrdfForm::Fresnel { front: 1.0, back: 1.0 }, "a locked shader keeping a strength animatable declares it under its suffixed name");
+        assert_eq!(form(&[], &[("_SFExposureOcclusion", 0.25), ("_RefSpecFresnel", 0.5)]), BrdfForm::Grazing, "a value the material kept from another shader does not change its form");
         let (turned, at) = model_of(&|record| record["properties"]["_CubeMapRotation"] = serde_json::json!({"vector": [0.0, 90.0, 0.0, 0.0]}));
         let look = &turned.looks.as_ref().unwrap().materials[turned.materials[at].own.unwrap().look];
         assert!(look.cube_map.is_none() && look.brdf.is_some(), "a turned cube map is not drawn");

@@ -2,7 +2,7 @@
 //! emission, theme colours), its colour adjustment and outline, read from its shader family's own properties, in
 //! place of the atlas regions a converter laid them in.
 
-use super::expressions::{AudioLink, Brdf, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
+use super::expressions::{AudioLink, Brdf, BrdfForm, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
@@ -270,6 +270,12 @@ impl<'a> Properties<'a> {
     fn saved(&self, name: &str, otherwise: f32) -> f32 {
         let prefix = format!("{name}_");
         self.record.declared.keys().filter(|declared| declared.starts_with(&prefix)).find_map(|declared| number(self.property(declared))).unwrap_or_else(|| self.float(name, otherwise))
+    }
+
+    /// Whether the material's shader declares `name`, under its own name or the one a locked shader keeps it
+    /// animatable by; a material keeps properties its shader no longer declares.
+    fn declares(&self, name: &str) -> bool {
+        self.record.declared.contains_key(name) || self.animated(name)
     }
 
     /// Whether a locked shader keeps `name` animatable, so a clip moves it.
@@ -667,6 +673,13 @@ impl<'a> Properties<'a> {
             cube: None,
             lit_cube: self.float("_MochieLitFallback", 1.0) != 0.0,
             reflects_scene: self.float("_MochieForceFallback", 0.0) == 0.0,
+            form: if self.declares("_SFExposureOcclusion") {
+                BrdfForm::Exposed { exposure_occlusion: self.saved("_SFExposureOcclusion", 0.0) }
+            } else if self.declares("_RefSpecFresnel") {
+                BrdfForm::Fresnel { front: self.saved("_RefSpecFresnel", 1.0), back: self.saved("_RefSpecFresnelBack", 1.0) }
+            } else {
+                BrdfForm::Grazing
+            },
         };
         Some((brdf, map, self.cubemap("_MochieReflCube")))
     }

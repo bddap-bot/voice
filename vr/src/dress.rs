@@ -605,7 +605,7 @@ mod tests {
     #[test]
     fn only_a_poiyomi_reflection_not_forced_to_its_own_cube_reflects_a_scene_cube_of_two_texels_or_more() {
         use crate::vrm::expressions::Brdf;
-        let brdf = |reflection: f32, reflects_scene: bool| Brdf { levels: [0.0, 0.5, reflection, 1.0], inverts: [false; 4], specular_tint: [1.0; 3], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene };
+        let brdf = |reflection: f32, reflects_scene: bool| Brdf { levels: [0.0, 0.5, reflection, 1.0], inverts: [false; 4], specular_tint: [1.0; 3], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene, form: crate::vrm::expressions::BrdfForm::Grazing };
         fn looks(second: Option<&Brdf>) -> [Option<&Brdf>; 2] {
             [None, second]
         }

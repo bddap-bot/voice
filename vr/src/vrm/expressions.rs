@@ -184,6 +184,20 @@ pub struct Brdf {
     /// Whether it reflects the scene's cube where the scene's holds two texels or more, as it does unless forced to
     /// its own.
     pub reflects_scene: bool,
+    pub form: BrdfForm,
+}
+
+/// Which of Poiyomi's Reflections & Specular a shader draws, told apart by the properties it declares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BrdfForm {
+    /// Up to 9.1: the reflection's Fresnel rises toward the smoothness at a glance, taken `front` of the way on a
+    /// face turned toward the view and `back` on one turned away.
+    Fresnel { front: f32, back: f32 },
+    /// 9.2 without exposure occlusion: the Fresnel rises halfway to white at a glance.
+    Grazing,
+    /// 9.2 with exposure occlusion, and later: as `Grazing`, with a highlight π dimmer, the reflection blurred by the
+    /// roughness its antialiasing widens, and dimmed at a glance below `exposure_occlusion`'s light (0 never dims it).
+    Exposed { exposure_occlusion: f32 },
 }
 
 /// Where Poiyomi's cube map is looked up, in the model's axes as the reflections are: along the view, its reflection

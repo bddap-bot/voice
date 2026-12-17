@@ -4,7 +4,7 @@ use glam::{Mat3, Mat4, Quat, Vec3};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::vrm::expressions::{FALLBACK_LEVEL_HEIGHT, FALLBACK_LEVELS, FALLBACK_RANGE, FALLBACK_WIDTH};
+use crate::vrm::expressions::{BrdfForm, FALLBACK_LEVEL_HEIGHT, FALLBACK_LEVELS, FALLBACK_RANGE, FALLBACK_WIDTH};
 use crate::vrm::particles::{Blend, Instance, Mode, Particles};
 use crate::vrm::{Alpha, Cull, Features, Model, OutlineWidth, Skinned, Vertex};
 use crate::vulkan::{vk_error, Gpu};
@@ -238,6 +238,18 @@ struct BrdfData {
     gsaa: [f32; 2],
     on: u32,
     gsaa_on: u32,
+    fresnel: [f32; 2],
+    form: u32,
+    exposure_occlusion: f32,
+}
+
+// avatar.wgsl's BRDF_FRESNEL, BRDF_GRAZING and BRDF_EXPOSED.
+fn brdf_form(form: BrdfForm) -> (u32, [f32; 2], f32) {
+    match form {
+        BrdfForm::Fresnel { front, back } => (0, [front, back], 0.0),
+        BrdfForm::Grazing => (1, [0.0; 2], 0.0),
+        BrdfForm::Exposed { exposure_occlusion } => (2, [0.0; 2], exposure_occlusion),
+    }
 }
 
 #[repr(C)]
@@ -386,7 +398,7 @@ fn heard_data(heard: &crate::vrm::expressions::AudioLink) -> HeardData {
 const _: () = assert!(avatar_core::audio_link::WIDTH == 128 && avatar_core::audio_link::TEXELS == 4096, "avatar.wgsl's AudioLinkTexture");
 const _: () = assert!(crate::audio::RATE == avatar_core::audio_link::RATE, "AudioLink's bins and time constants assume its rate");
 const _: () = assert!(std::mem::size_of::<HeardData>() % 16 == 0 && std::mem::offset_of!(LookData, heard) % 16 == 0 && std::mem::offset_of!(HeardData, overrides) == 32 && std::mem::offset_of!(HeardData, matcap_alpha) == 104);
-const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0 && std::mem::offset_of!(LookData, brdf) % 16 == 0 && std::mem::offset_of!(LookData, cube_map) % 16 == 0 && std::mem::size_of::<BrdfData>() == 80 && std::mem::size_of::<CubeMapData>() == 48);
+const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0 && std::mem::offset_of!(LookData, brdf) % 16 == 0 && std::mem::offset_of!(LookData, cube_map) % 16 == 0 && std::mem::size_of::<BrdfData>() == 96 && std::mem::size_of::<CubeMapData>() == 48);
 
 /// The points a ramp-lit look's ramp is held at, as many as the avatar shader reads.
 const RAMP: usize = 16;
@@ -520,16 +532,22 @@ fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_la
             exposure_occlusion: coat.exposure_occlusion,
             has_fresnel_strength: coat.fresnel_strength.is_some() as u32,
         }),
-        brdf: look.brdf.as_ref().map_or_else(BrdfData::default, |brdf| BrdfData {
-            levels: brdf.levels,
-            inverts: brdf.inverts.map(|invert| invert as u32 as f32),
-            specular_tint: brdf.specular_tint,
-            lit_cube: brdf.lit_cube as u32,
-            reflection_tint: brdf.reflection_tint,
-            cube: brdf.cube.map_or(-1, |cube| cube as i32),
-            gsaa: brdf.gsaa.unwrap_or_default(),
-            on: 1,
-            gsaa_on: brdf.gsaa.is_some() as u32,
+        brdf: look.brdf.as_ref().map_or_else(BrdfData::default, |brdf| {
+            let (form, fresnel, exposure_occlusion) = brdf_form(brdf.form);
+            BrdfData {
+                levels: brdf.levels,
+                inverts: brdf.inverts.map(|invert| invert as u32 as f32),
+                specular_tint: brdf.specular_tint,
+                lit_cube: brdf.lit_cube as u32,
+                reflection_tint: brdf.reflection_tint,
+                cube: brdf.cube.map_or(-1, |cube| cube as i32),
+                gsaa: brdf.gsaa.unwrap_or_default(),
+                on: 1,
+                gsaa_on: brdf.gsaa.is_some() as u32,
+                fresnel,
+                form,
+                exposure_occlusion,
+            }
         }),
         cube_map: look.cube_map.as_ref().map_or_else(CubeMapData::default, |cube| CubeMapData {
             color: cube.color,
@@ -3042,7 +3060,7 @@ mod tests {
         use crate::vrm::expressions::Brdf;
         let decode = |byte: u8| { let value = byte as f32 / 255.0; if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) } };
         let encode = |value: f32| 255.0 * crate::vrm::linear_to_srgb(value.clamp(0.0, 1.0));
-        let brdf = |levels: [f32; 4], specular_tint: [f32; 3]| Brdf { levels, inverts: [false; 4], specular_tint, reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true };
+        let brdf = |levels: [f32; 4], specular_tint: [f32; 3]| Brdf { levels, inverts: [false; 4], specular_tint, reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true, form: BrdfForm::Grazing };
         let drawn = |brdf: Option<Brdf>| {
             let mut look = looks_test::look();
             look.brdf = brdf;
@@ -3059,6 +3077,19 @@ mod tests {
         close(drawn(Some(brdf([0.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(decode(plain[0]) * 0.96 + reflected), encode(reflected), encode(reflected)], "a dielectric keeps 96% of its light and reflects 4% of the cube");
         let lit = drawn(Some(brdf([0.0, 0.3, 0.0, 4.0], [0.0, 1.0, 0.0])));
         assert!(lit[1] > plain[1] + 8 && lit[0].abs_diff(plain[0]) <= 1 && lit[2].abs_diff(plain[2]) <= 1, "a green-tinted highlight of the key light adds green alone: {lit:?} over {plain:?}");
+        let formed = |levels: [f32; 4], form: BrdfForm| drawn(Some(Brdf { form, ..brdf(levels, [0.0, 1.0, 0.0]) }));
+        let exposed = formed([0.0, 0.3, 0.0, 4.0], BrdfForm::Exposed { exposure_occlusion: 0.0 });
+        let added = decode(lit[1]) - decode(plain[1]);
+        assert!((exposed[1] as f32 - encode(decode(plain[1]) + added / std::f32::consts::PI)).abs() <= 2.0, "a shader with exposure occlusion lights its highlight a π dimmer: {exposed:?} against {lit:?}");
+        // The test's key light, as in a_clear_coat_reflects_its_fallback_along_the_reflection_in_model_space_at_its_roughness.
+        let seen = ((1.0 + Vec3::new(0.987, 0.685, 0.514).length() / 4.0).powf((-16.0f32 * 0.002 - 1.0).exp2()) - 1.0 + Vec3::new(0.987, 0.685, 0.514).length() / 4.0).clamp(0.0, 1.0);
+        assert!(seen < 0.9, "the case below dims: {seen}");
+        let glanced = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Exposed { exposure_occlusion: 4.0 });
+        close(glanced, [encode(decode(plain[0]) * 0.96 + reflected * seen), encode(reflected * seen), encode(reflected * seen)], "and dims its reflection under a key light below its exposure occlusion");
+        let unfresnelled = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Fresnel { front: 0.0, back: 1.0 });
+        close(unfresnelled, [encode(decode(plain[0]) * 0.96 + 0.2140), encode(0.2140), encode(0.2140)], "a shader up to 9.1 whose Fresnel takes a front face none of the way reflects the whole cube there");
+        let fresnelled = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Fresnel { front: 1.0, back: 0.0 });
+        close(fresnelled, [encode(decode(plain[0]) * 0.96 + reflected), encode(reflected), encode(reflected)], "and all of the way reflects the dielectric's 4% square on");
     }
 
     #[test]

@@ -110,6 +110,9 @@ struct Brdf {
     gsaa: vec2<f32>,
     on: u32,
     gsaa_on: u32,
+    fresnel: vec2<f32>,
+    form: u32,
+    exposure_occlusion: f32,
 }
 struct CubeMap {
     color: vec3<f32>,
@@ -701,6 +704,19 @@ fn albedo_light(material: Material, look: u32, normal: vec3<f32>, at: u32) -> ve
     return lighting(material, look, normal, toon(material, normal, KEY_DIRECTION), vec3<f32>(1.0), material.shade, value(at, LIGHT_ADD, 0u, looks[look].light_add));
 }
 
+// Poiyomi's exposure occlusion: a reflection at `rough` seen at a glance dims where the key light is below
+// `exposure_occlusion`; 0 never dims it.
+fn glance(nv: f32, rough: f32, exposure_occlusion: f32) -> f32 {
+    if exposure_occlusion <= 0.0 { return 1.0; }
+    let visibility = saturate(length(KEY_COLOR) / exposure_occlusion);
+    return saturate(pow(nv + visibility, exp2(-16.0 * rough - 1.0)) - 1.0 + visibility);
+}
+
+// The forms of Poiyomi's Reflections & Specular, render::brdf_form's.
+const BRDF_FRESNEL = 0u;
+const BRDF_GRAZING = 1u;
+const BRDF_EXPOSED = 2u;
+
 // Unity's linear dielectric reflectance at normal incidence, and the share of the albedo a dielectric keeps.
 const DIELECTRIC_LINEAR = 0.04;
 const DIELECTRIC_KEPT = 0.96;
@@ -709,7 +725,7 @@ const CUBE_MAP_GREY = vec4<f32>(vec3<f32>(0.21763764082), 0.5);
 
 // Poiyomi's Reflections & Specular over `albedo`: the key light's highlight and the cube's reflection, added to the
 // light, and the share of the albedo's light a reflecting surface keeps.
-fn brdf(at: u32, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>) -> vec4<f32> {
+fn brdf(at: u32, front: bool, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>) -> vec4<f32> {
     let layer = looks[look].brdf;
     var levels = layer.levels * textureSampleGrad(brdf_map, texture_sampler, uv, gradient[0], gradient[1]);
     levels = mix(levels, 1.0 - levels, layer.inverts);
@@ -717,13 +733,22 @@ fn brdf(at: u32, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<
     let perceptual = 1.0 - levels.y;
     let widened = select(perceptual, widened(perceptual, layer.gsaa, curvature), layer.gsaa_on != 0u);
     let rough = max(widened * widened, 0.002);
+    let exposed = layer.form == BRDF_EXPOSED;
     let occlusion = textureSampleGrad(module_masks, texture_sampler, uv, gradient[0], gradient[1]).g;
-    let highlight = key_highlight(normal, view, rough, specular) * levels.w * layer.specular_tint * occlusion;
-    var environment = fallback(layer.cube, in_model(reflect(-view, normal)), perceptual * (1.7 - 0.7 * perceptual));
+    let highlight = key_highlight(normal, view, rough, specular) * select(1.0, 1.0 / PI, exposed) * levels.w * layer.specular_tint * occlusion;
+    var environment = fallback(layer.cube, in_model(reflect(-view, normal)), select(perceptual * (1.7 - 0.7 * perceptual), widened, exposed));
     if layer.lit_cube != 0u {
         environment *= albedo_light(material, look, normal, at);
     }
-    let grazing = mix(specular, specular + mix(specular, vec3<f32>(1.0), 0.5) * 0.5, pow5(1.0 - saturate(dot(normal, view))));
+    let nv = saturate(dot(normal, view));
+    var grazing = mix(specular, specular + mix(specular, vec3<f32>(1.0), 0.5) * 0.5, pow5(1.0 - nv));
+    if layer.form == BRDF_FRESNEL {
+        let edge = saturate(levels.y + 1.0 - DIELECTRIC_KEPT * (1.0 - levels.x));
+        grazing = mix(vec3<f32>(1.0), mix(specular, vec3<f32>(edge), pow5(1.0 - nv)), select(layer.fresnel.y, layer.fresnel.x, front));
+    }
+    if exposed {
+        grazing *= glance(nv, rough, layer.exposure_occlusion);
+    }
     let reflection = environment / (rough * rough + 1.0) * grazing * layer.reflection_tint * levels.z * occlusion;
     return vec4<f32>(highlight + reflection, mix(1.0, DIELECTRIC_KEPT * (1.0 - levels.x), levels.z));
 }
@@ -772,10 +797,7 @@ fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f
     if layer.has_fresnel_strength != 0u {
         roughness = widened;
         mirror = mix(DIELECTRIC, DIELECTRIC + mix(DIELECTRIC, 1.0, layer.fresnel_strength) * 0.5, pow5(1.0 - nv));
-        if layer.exposure_occlusion > 0.0 {
-            let visibility = saturate(length(KEY_COLOR) / layer.exposure_occlusion);
-            mirror *= saturate(pow(nv + visibility, exp2(-16.0 * rough - 1.0)) - 1.0 + visibility);
-        }
+        mirror *= glance(nv, rough, layer.exposure_occlusion);
     }
     var environment = fallback(layer.fallback, reflected, roughness);
     if layer.lit_fallback != 0u {
@@ -944,7 +966,7 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     var light = lighting(material, look, normal, lit, base.rgb, shade, lift);
     var environment = vec3<f32>(0.0);
     if brdf_reached && looks[look].brdf.on != 0u {
-        let added = brdf(input.surface, look, material, input.uv, gradient, normal, curvature, view, base.rgb);
+        let added = brdf(input.surface, at.front, look, material, input.uv, gradient, normal, curvature, view, base.rgb);
         light *= added.a;
         environment = added.rgb;
     }

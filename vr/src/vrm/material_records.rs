@@ -666,6 +666,7 @@ impl<'a> Properties<'a> {
             gsaa: (self.float("_MochieGSAAEnabled", 1.0) != 0.0).then(|| [self.float("_PoiGSAAVariance", 0.15), self.float("_PoiGSAAThreshold", 0.1)]),
             cube: None,
             lit_cube: self.float("_MochieLitFallback", 1.0) != 0.0,
+            reflects_scene: self.float("_MochieForceFallback", 0.0) == 0.0,
         };
         Some((brdf, map, self.cubemap("_MochieReflCube")))
     }

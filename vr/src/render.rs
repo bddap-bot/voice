@@ -3042,7 +3042,7 @@ mod tests {
         use crate::vrm::expressions::Brdf;
         let decode = |byte: u8| { let value = byte as f32 / 255.0; if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) } };
         let encode = |value: f32| 255.0 * crate::vrm::linear_to_srgb(value.clamp(0.0, 1.0));
-        let brdf = |levels: [f32; 4], specular_tint: [f32; 3]| Brdf { levels, inverts: [false; 4], specular_tint, reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false };
+        let brdf = |levels: [f32; 4], specular_tint: [f32; 3]| Brdf { levels, inverts: [false; 4], specular_tint, reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true };
         let drawn = |brdf: Option<Brdf>| {
             let mut look = looks_test::look();
             look.brdf = brdf;

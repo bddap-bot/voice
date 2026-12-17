@@ -176,10 +176,14 @@ pub struct Brdf {
     pub reflection_tint: [f32; 3],
     /// Filament's geometric specular antialiasing's variance and threshold, where it is on.
     pub gsaa: Option<[f32; 2]>,
-    /// Its place in `Looks::cubes`, the cubemap it reflects; none reflects Unity's default grey cube.
+    /// Its place in `Looks::cubes`, the cubemap it reflects where the scene's own is under two texels or
+    /// `reflects_scene` is off; none reflects Unity's default grey cube.
     pub cube: Option<usize>,
     /// Whether the reflection is lit as the material's albedo is.
     pub lit_cube: bool,
+    /// Whether it reflects the scene's cube where the scene's holds two texels or more, as it does unless forced to
+    /// its own.
+    pub reflects_scene: bool,
 }
 
 /// Where Poiyomi's cube map is looked up, in the model's axes as the reflections are: along the view, its reflection

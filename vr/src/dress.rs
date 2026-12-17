@@ -414,7 +414,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         renders.entry(frame_of(frame)?).or_default().push(name.clone());
     }
     let camera: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(recording.join("camera.json")).map_err(|error| format!("camera.json: {error}"))?).map_err(|error| format!("camera.json: {error}"))?;
-    let Camera { view, lights, width, height, background } = reference_camera(&camera)?;
+    let Camera { view, lights, width, height, background, scene_cube } = reference_camera(&camera)?;
     let bytes = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
     let mut core = Core::new(&bytes, recording)?;
     let side = height.max(width);
@@ -422,6 +422,10 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
     let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     drop(bytes);
+    let brdfs = puppet.model.looks.iter().flat_map(|looks| &looks.materials).map(|look| look.brdf.as_ref());
+    if let Some(look) = reflects_scene_cube(brdfs, scene_cube) {
+        return Err(format!("the scene's reflection cube is {}x{} texels, which Poiyomi reflects on material {look} in place of its own, and the overlay draws only its own", scene_cube[0], scene_cube[1]));
+    }
     let mut tips = Vec::new();
     for row in table("chains.tsv")?.iter().skip(1) {
         let id = row[0].clone();
@@ -523,6 +527,8 @@ struct Camera {
     width: u32,
     height: u32,
     background: [f32; 3],
+    /// The texels across and down each face of the reflection cube the scene hands the figure's materials.
+    scene_cube: [u64; 2],
 }
 
 fn camera_floats<const N: usize>(camera: &serde_json::Value, pointer: &str) -> Result<[f32; N], String> {
@@ -545,8 +551,19 @@ fn reference_camera(camera: &serde_json::Value) -> Result<Camera, String> {
     let view = eye_projection(Vec3::Z, half, half).unwrap() * glam::Mat4::from_translation(Vec3::Z) * glam::Mat4::look_to_rh(eye, ahead, up);
     let constant = |name: &str| camera_floats::<4>(camera, &format!("/lighting/ambient_sh/{name}")).map(|[.., constant]| constant);
     let ambient = Vec3::new(constant("unity_SHAr")?, constant("unity_SHAg")?, constant("unity_SHAb")?);
+    let size = camera.pointer("/lighting/reflection/size").and_then(serde_json::Value::as_array).ok_or("camera.json: no /lighting/reflection/size")?;
+    let scene_cube: [u64; 2] = size.iter().map(serde_json::Value::as_u64).collect::<Option<Vec<_>>>().and_then(|size| size.try_into().ok()).ok_or("camera.json: /lighting/reflection/size is not 2 whole numbers")?;
     let lights = Lights { key_direction: -from_unity(Vec3::ZERO, turn("/light_euler")?).transform_vector3(Vec3::Z), key_color: Vec3::from(camera_floats(camera, "/lighting/light_color")?), rim_direction: Vec3::Y, rim_color: Vec3::ZERO, sky: ambient, ground: ambient };
-    Ok(Camera { view, lights, width, height, background })
+    Ok(Camera { view, lights, width, height, background, scene_cube })
+}
+
+/// The first look whose Poiyomi reflection would reflect a scene cube of `size` texels in place of the material's own:
+/// Poiyomi takes the scene's where it holds two texels or more and the material is not forced to its own.
+fn reflects_scene_cube<'a>(brdfs: impl IntoIterator<Item = Option<&'a crate::vrm::expressions::Brdf>>, size: [u64; 2]) -> Option<usize> {
+    if size[0] * size[1] < 2 {
+        return None;
+    }
+    brdfs.into_iter().position(|brdf| brdf.is_some_and(|brdf| brdf.reflects_scene && brdf.levels[2] != 0.0))
 }
 
 /// A transform in Unity's left-handed axes, as the same transform in the overlay's right-handed ones.
@@ -570,7 +587,35 @@ mod tests {
 
     fn lighting() -> serde_json::Value {
         let flat = |constant: f32| serde_json::json!([0.0, 0.0, 0.0, constant]);
-        serde_json::json!({ "light_color": [1, 1, 1], "ambient_sh": { "unity_SHAr": flat(0.1), "unity_SHAg": flat(0.1), "unity_SHAb": flat(0.1), "unity_SHBr": flat(0.0), "unity_SHBg": flat(0.0), "unity_SHBb": flat(0.0), "unity_SHC": [0, 0, 0, 1] }, "environment": "environment.exr" })
+        serde_json::json!({ "light_color": [1, 1, 1], "ambient_sh": { "unity_SHAr": flat(0.1), "unity_SHAg": flat(0.1), "unity_SHAb": flat(0.1), "unity_SHBr": flat(0.0), "unity_SHBg": flat(0.0), "unity_SHBb": flat(0.0), "unity_SHC": [0, 0, 0, 1] }, "environment": "environment.exr", "reflection": { "size": [1, 1], "levels": ["environment.exr"] } })
+    }
+
+    #[test]
+    fn a_camera_records_the_scene_reflection_cube_size_in_whole_texels() {
+        let mut camera = serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() });
+        assert_eq!(reference_camera(&camera).unwrap().scene_cube, [1, 1]);
+        for size in [serde_json::json!([0.5, 3]), serde_json::json!([-1, 4]), serde_json::json!([2])] {
+            camera["lighting"]["reflection"]["size"] = size.clone();
+            assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: /lighting/reflection/size is not 2 whole numbers"), "{size}");
+        }
+        camera["lighting"].as_object_mut().unwrap().remove("reflection");
+        assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: no /lighting/reflection/size"));
+    }
+
+    #[test]
+    fn only_a_poiyomi_reflection_not_forced_to_its_own_cube_reflects_a_scene_cube_of_two_texels_or_more() {
+        use crate::vrm::expressions::Brdf;
+        let brdf = |reflection: f32, reflects_scene: bool| Brdf { levels: [0.0, 0.5, reflection, 1.0], inverts: [false; 4], specular_tint: [1.0; 3], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene };
+        fn looks(second: Option<&Brdf>) -> [Option<&Brdf>; 2] {
+            [None, second]
+        }
+        assert_eq!(reflects_scene_cube(looks(None), [128, 128]), None, "no material reflects");
+        assert_eq!(reflects_scene_cube(looks(Some(&brdf(1.0, false))), [128, 128]), None, "forced to its own cube");
+        assert_eq!(reflects_scene_cube(looks(Some(&brdf(0.0, true))), [128, 128]), None, "reflecting nothing");
+        let reflecting = brdf(1.0, true);
+        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [1, 1]), None, "a one-texel cube leaves it reflecting its own");
+        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [2, 1]), Some(1));
+        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [128, 128]), Some(1));
     }
 
     #[test]

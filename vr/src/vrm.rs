@@ -2608,7 +2608,7 @@ pub mod tests {
         let (model, at) = model_of(&|_| ());
         let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
         let half = srgb_to_linear(0.5);
-        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false }), "its levels, inversions and tints in linear light, reflecting Unity's grey cube");
+        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true }), "its levels, inversions and tints in linear light, reflecting Unity's grey cube");
         assert_eq!(look.cube_map, Some(CubeMap { color: [0.5, 0.5 * half, 0.0], cube: None, lod: 2.0, direction: CubeDirection::View, blend: CubeBlend::Multiply, amount: 0.25, emission: 2.0, light_mask: 1.0 }), "its colour by its brightness, at the level its smoothness takes");
         let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
         assert!(features.brdf && features.cube_map, "its draw compiles both");

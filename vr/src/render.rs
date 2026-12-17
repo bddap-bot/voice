@@ -86,6 +86,8 @@ impl Shading {
             ("flat_reached", features.flat as u8 as f64),
             ("ramp_reached", features.ramp as u8 as f64),
             ("untinted_reached", untinted as u8 as f64),
+            ("brdf_reached", features.brdf as u8 as f64),
+            ("cube_map_reached", features.cube_map as u8 as f64),
             ("outline_unlit", outline_unlit as u8 as f64),
         ].into_iter().map(|(name, value)| (name.to_owned(), value)).collect()
     }
@@ -226,6 +228,35 @@ struct CoatData {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
+struct BrdfData {
+    levels: [f32; 4],
+    inverts: [f32; 4],
+    specular_tint: [f32; 3],
+    lit_cube: u32,
+    reflection_tint: [f32; 3],
+    cube: i32,
+    gsaa: [f32; 2],
+    on: u32,
+    gsaa_on: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CubeMapData {
+    color: [f32; 3],
+    lod: f32,
+    direction: u32,
+    blend: u32,
+    amount: f32,
+    emission: f32,
+    light_mask: f32,
+    cube: i32,
+    on: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
 struct LookData {
     decal: [f32; 4],
     intensity: [f32; 4],
@@ -278,6 +309,8 @@ struct LookData {
     light_add: f32,
     brightness: f32,
     coat: CoatData,
+    brdf: BrdfData,
+    cube_map: CubeMapData,
     heard: HeardData,
 }
 
@@ -353,7 +386,7 @@ fn heard_data(heard: &crate::vrm::expressions::AudioLink) -> HeardData {
 const _: () = assert!(avatar_core::audio_link::WIDTH == 128 && avatar_core::audio_link::TEXELS == 4096, "avatar.wgsl's AudioLinkTexture");
 const _: () = assert!(crate::audio::RATE == avatar_core::audio_link::RATE, "AudioLink's bins and time constants assume its rate");
 const _: () = assert!(std::mem::size_of::<HeardData>() % 16 == 0 && std::mem::offset_of!(LookData, heard) % 16 == 0 && std::mem::offset_of!(HeardData, overrides) == 32 && std::mem::offset_of!(HeardData, matcap_alpha) == 104);
-const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0);
+const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0 && std::mem::offset_of!(LookData, brdf) % 16 == 0 && std::mem::offset_of!(LookData, cube_map) % 16 == 0 && std::mem::size_of::<BrdfData>() == 80 && std::mem::size_of::<CubeMapData>() == 48);
 
 /// The points a ramp-lit look's ramp is held at, as many as the avatar shader reads.
 const RAMP: usize = 16;
@@ -486,6 +519,29 @@ fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_la
             fresnel_strength: coat.fresnel_strength.unwrap_or_default(),
             exposure_occlusion: coat.exposure_occlusion,
             has_fresnel_strength: coat.fresnel_strength.is_some() as u32,
+        }),
+        brdf: look.brdf.as_ref().map_or_else(BrdfData::default, |brdf| BrdfData {
+            levels: brdf.levels,
+            inverts: brdf.inverts.map(|invert| invert as u32 as f32),
+            specular_tint: brdf.specular_tint,
+            lit_cube: brdf.lit_cube as u32,
+            reflection_tint: brdf.reflection_tint,
+            cube: brdf.cube.map_or(-1, |cube| cube as i32),
+            gsaa: brdf.gsaa.unwrap_or_default(),
+            on: 1,
+            gsaa_on: brdf.gsaa.is_some() as u32,
+        }),
+        cube_map: look.cube_map.as_ref().map_or_else(CubeMapData::default, |cube| CubeMapData {
+            color: cube.color,
+            lod: cube.lod,
+            direction: cube.direction as u32,
+            blend: cube.blend as u32,
+            amount: cube.amount,
+            emission: cube.emission,
+            light_mask: cube.light_mask,
+            cube: cube.cube.map_or(-1, |cube| cube as i32),
+            on: 1,
+            pad: 0,
         }),
         heard: look.audio_link.as_ref().map_or_else(HeardData::default, heard_data),
     }
@@ -1018,6 +1074,8 @@ impl Renderer {
             vk::DescriptorSetLayoutBinding::default().binding(18).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(20).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default().binding(21).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default().binding(22).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
         let set_layout = SetLayout::new(device, &bindings)?;
         let frame_layout = SetLayout::new(device, &[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(both)])?;
@@ -1219,7 +1277,7 @@ impl Renderer {
             drawing: Default::default(),
             particles: None,
         };
-        let masks: HashSet<usize> = model.materials.iter().filter_map(|material| material.own?.matcap_mask).collect();
+        let masks: HashSet<usize> = model.materials.iter().filter_map(|material| material.own).flat_map(|own| [own.matcap_mask, own.brdf_map, own.module_masks]).flatten().collect();
         for (at, image) in model.images.iter().enumerate() {
             appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, if masks.contains(&at) { vk::Format::R8G8B8A8_UNORM } else { FORMAT })?);
         }
@@ -1256,20 +1314,20 @@ impl Renderer {
             appearance.textures.push(layered(gpu, width, height, maps.len().max(1) as u32, if maps.is_empty() { &[255; 4] } else { &rgba }, vk::Format::R8G8B8A8_UNORM, vk::ImageViewType::TYPE_2D_ARRAY, true)?);
             appearance.textures.len() - 1
         };
-        let coat_fallbacks = {
-            let fallbacks = looks.map(|looks| &looks.clearcoat_fallbacks[..]).unwrap_or_default();
+        let cubes_texture = {
+            let cubes = looks.map(|looks| &looks.cubes[..]).unwrap_or_default();
             let (width, height) = (FALLBACK_WIDTH, FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT);
-            if fallbacks.iter().any(|fallback| (fallback.width, fallback.height) != (width, height) || fallback.rgba.len() != (4 * width * height) as usize) {
-                return Err(format!("a clear coat fallback is not {width}x{height}"));
+            if cubes.iter().any(|cube| (cube.width, cube.height) != (width, height) || cube.rgba.len() != (4 * width * height) as usize) {
+                return Err(format!("a cube is not {width}x{height}"));
             }
             // RGBM's multiplier differs between neighbouring texels, so it is decoded before the sampler filters it.
-            let halves: Vec<[u16; 4]> = fallbacks.iter().flat_map(|fallback| fallback.rgba.chunks_exact(4)).map(|texel| {
+            let halves: Vec<[u16; 4]> = cubes.iter().flat_map(|cube| cube.rgba.chunks_exact(4)).map(|texel| {
                 let range = texel[3] as f32 / 255.0 * FALLBACK_RANGE;
                 [half(texel[0] as f32 / 255.0 * range), half(texel[1] as f32 / 255.0 * range), half(texel[2] as f32 / 255.0 * range), half(1.0)]
             }).collect();
-            appearance.textures.push(match fallbacks {
+            appearance.textures.push(match cubes {
                 [] => layered(gpu, 1, 1, 1, &[0; 8], vk::Format::R16G16B16A16_SFLOAT, vk::ImageViewType::TYPE_2D_ARRAY, false)?,
-                fallbacks => layered(gpu, width, height, fallbacks.len() as u32, bytes_of(&halves), vk::Format::R16G16B16A16_SFLOAT, vk::ImageViewType::TYPE_2D_ARRAY, false)?,
+                cubes => layered(gpu, width, height, cubes.len() as u32, bytes_of(&halves), vk::Format::R16G16B16A16_SFLOAT, vk::ImageViewType::TYPE_2D_ARRAY, false)?,
             });
             appearance.textures.len() - 1
         };
@@ -1292,12 +1350,12 @@ impl Renderer {
             let (base, shade, width) = (image(material.base_image), image(material.shade_image), image(material.outline.as_ref().and_then(|outline| outline.width_image)));
             let (mask, untinted) = (image(None), image(None));
             let decal: Vec<_> = decal_textures.iter().map(|&texture| vk::DescriptorImageInfo::default().image_view(appearance.textures[texture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
-            let (masks, glow) = match material.own {
-                Some(own) => (image(own.matcap_mask), image(own.emission)),
-                None => (image(matcap_masks), image(Some(emission.unwrap_or(black)))),
+            let (masks, glow, brdf_map, module_masks) = match material.own {
+                Some(own) => (image(own.matcap_mask), image(own.emission), image(own.brdf_map), image(own.module_masks)),
+                None => (image(matcap_masks), image(Some(emission.unwrap_or(black))), image(None), image(None)),
             };
             let (index, matcap, coat, toon) = (image(Some(look_index.unwrap_or(black))), image(Some(matcaps)), image(Some(coat_maps)), image(Some(own_toon.unwrap_or(toon_layers))));
-            let fallbacks = image(Some(coat_fallbacks));
+            let fallbacks = image(Some(cubes_texture));
             let surfaces = [vk::DescriptorBufferInfo::default().buffer(appearance.surfaces.0).range(vk::WHOLE_SIZE)];
             let looks = [vk::DescriptorBufferInfo::default().buffer(appearance.looks.0).range(vk::WHOLE_SIZE)];
             let cells = [vk::DescriptorBufferInfo::default().buffer(appearance.untinted_cells.0).range(vk::WHOLE_SIZE)];
@@ -1328,6 +1386,8 @@ impl Renderer {
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(18).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&toon),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(19).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&fallbacks),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(20).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(21).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&brdf_map),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(22).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&module_masks),
             ];
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
@@ -2303,7 +2363,7 @@ mod tests {
         use crate::vrm::expressions::{Lighting, Look, Mapping, Matcap, HueShift};
 
         pub fn look() -> Look {
-            Look { rect: [0.0, 0.0, 1.0, 1.0], decals: [None, None, None, None], matcaps: [None, None, None, None], emission: None, lighting: Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }, rim: None, rim_shade: None, themes: Default::default(), clearcoat: None, audio_link: None }
+            Look { rect: [0.0, 0.0, 1.0, 1.0], decals: [None, None, None, None], matcaps: [None, None, None, None], emission: None, lighting: Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }, rim: None, rim_shade: None, themes: Default::default(), clearcoat: None, brdf: None, cube_map: None, audio_link: None }
         }
 
         pub fn matcap() -> Matcap {
@@ -2338,9 +2398,9 @@ mod tests {
             model.images.push(image);
             model.images.len() - 1
         });
-        let own = crate::vrm::OwnLook { look: 0, emission: add(emission), matcap_mask: add(matcap_mask) };
+        let own = crate::vrm::OwnLook { look: 0, emission: add(emission), matcap_mask: add(matcap_mask), brdf_map: None, module_masks: None };
         model.materials[0].own = Some(own);
-        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None });
+        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: vec![look], decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), cubes: Vec::new(), shades: Vec::new(), rim_tint: None });
         let skinned = model.skinned().unwrap();
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
@@ -2555,11 +2615,11 @@ mod tests {
         coat_drawn(rgba, look, matcaps, Vec::new(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z)
     }
 
-    /// `look_drawn` with `clearcoat_maps`, read through a second UV equal to the first, and `clearcoat_fallbacks`. The
+    /// `look_drawn` with `clearcoat_maps`, read through a second UV equal to the first, and `cubes`. The
     /// figure's model space is `turn`ed in the space it is placed in, where it stands and faces as it does unturned, so
     /// it draws the same but for what its model space reaches. `normal` is a corner's normal there by its x.
     #[allow(clippy::too_many_arguments)]
-    fn coat_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, clearcoat_fallbacks: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
+    fn coat_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, cubes: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| (turn.inverse() * Vec3::new(x, y, 0.0)).to_array()).collect::<Vec<_>>());
@@ -2583,7 +2643,7 @@ mod tests {
             clearcoat_maps,
             shades: Vec::new(),
             rim_tint: None,
-            clearcoat_fallbacks,
+            cubes,
         });
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
@@ -2639,7 +2699,7 @@ mod tests {
         let mut model = Model::parse(&builder.glb()).unwrap();
         model.images.push(crate::vrm::Image { width: 1, height: 1, rgba: rgba.to_vec() });
         model.materials[0].base_image = Some(0);
-        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![1, 0, 0, 255] }), materials: vec![look], decals: faces.decals, matcaps: faces.matcaps, matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: faces.shades, rim_tint: faces.rim_tint });
+        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 1, height: 1, rgba: vec![1, 0, 0, 255] }), materials: vec![look], decals: faces.decals, matcaps: faces.matcaps, matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), cubes: Vec::new(), shades: faces.shades, rim_tint: faces.rim_tint });
         let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
         [8, 24].map(|x| pixel(&pixels, 64, x, 16))
     }
@@ -2835,7 +2895,7 @@ mod tests {
         look.decals[0] = Some(crate::vrm::expressions::Decal { alpha: 1.0, intensity: 1.0, color_blend: DecalBlend::Replace, image: 1, hue: None });
         let index = (0..64).flat_map(|at| [(at % 8 >= 4 && at / 8 < 4) as u8, 0, 0, 255]).collect();
         let unused = crate::vrm::Image { width: 3, height: 5, rgba: vec![255; 60] };
-        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 8, height: 8, rgba: index }), materials: vec![look], decals: vec![unused, decal], matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None });
+        model.looks = Some(crate::vrm::expressions::Looks { index: Some(crate::vrm::Image { width: 8, height: 8, rgba: index }), materials: vec![look], decals: vec![unused, decal], matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), cubes: Vec::new(), shades: Vec::new(), rim_tint: None });
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
         let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
@@ -2978,8 +3038,78 @@ mod tests {
     }
 
     #[test]
+    fn a_reflecting_metal_reflects_its_cube_through_its_albedo_and_a_dielectric_keeps_most_of_its_light() {
+        use crate::vrm::expressions::Brdf;
+        let decode = |byte: u8| { let value = byte as f32 / 255.0; if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) } };
+        let encode = |value: f32| 255.0 * crate::vrm::linear_to_srgb(value.clamp(0.0, 1.0));
+        let brdf = |levels: [f32; 4], specular_tint: [f32; 3]| Brdf { levels, inverts: [false; 4], specular_tint, reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false };
+        let drawn = |brdf: Option<Brdf>| {
+            let mut look = looks_test::look();
+            look.brdf = brdf;
+            let (pixel, _, right) = coat_drawn([255, 0, 0, 255], look, Vec::new(), Vec::new(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z);
+            assert!(right, "a texel of a material without the look stays as it was");
+            pixel
+        };
+        let close = |drawn: [u8; 4], expected: [f32; 3], why: &str| assert!(drawn[..3].iter().zip(expected).all(|(&a, b)| (a as f32 - b).abs() <= 2.0), "{why}: {drawn:?}, expected {expected:?}");
+        let plain = drawn(None);
+        close(drawn(Some(brdf([0.0, 1.0, 0.0, 0.0], [1.0; 3]))), plain.map(f32::from)[..3].try_into().unwrap(), "a surface neither reflecting nor highlighted draws as one without");
+        // Unity's grey cube, met square on: a metal's reflectance is its albedo and it keeps none of its light.
+        close(drawn(Some(brdf([1.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(0.2140), 0.0, 0.0], "a smooth red metal reflects the grey cube in red alone");
+        let reflected = 0.04 * 0.2140;
+        close(drawn(Some(brdf([0.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(decode(plain[0]) * 0.96 + reflected), encode(reflected), encode(reflected)], "a dielectric keeps 96% of its light and reflects 4% of the cube");
+        let lit = drawn(Some(brdf([0.0, 0.3, 0.0, 4.0], [0.0, 1.0, 0.0])));
+        assert!(lit[1] > plain[1] + 8 && lit[0].abs_diff(plain[0]) <= 1 && lit[2].abs_diff(plain[2]) <= 1, "a green-tinted highlight of the key light adds green alone: {lit:?} over {plain:?}");
+    }
+
+    #[test]
+    fn a_cube_map_lays_its_cube_over_the_albedo_by_its_blend_and_glows_along_its_direction() {
+        use crate::vrm::expressions::{CubeBlend, CubeDirection, CubeMap};
+        use std::f32::consts::PI;
+        let decode = |byte: u8| { let value = byte as f32 / 255.0; if value <= 0.04045 { value / 12.92 } else { ((value + 0.055) / 1.055).powf(2.4) } };
+        // Red tells the quarter of longitudes a direction lies in, about +X, +Z, -X and -Z in turn, at every level.
+        const QUARTERS: [u8; 4] = [26, 51, 77, 102];
+        const ALPHA: u8 = 2;
+        let cubes = vec![crate::vrm::Image {
+            width: FALLBACK_WIDTH,
+            height: FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT,
+            rgba: (0..FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT).flat_map(|_| (0..FALLBACK_WIDTH).flat_map(move |x| [QUARTERS[((x + FALLBACK_WIDTH / 8) % FALLBACK_WIDTH / (FALLBACK_WIDTH / 4)) as usize], 0, 0, ALPHA])).collect(),
+        }];
+        let light = |byte: u8| byte as f32 / 255.0 * ALPHA as f32 / 255.0 * FALLBACK_RANGE;
+        let cube_map = |cube: Option<usize>, direction: CubeDirection, blend: CubeBlend, amount: f32, emission: f32| CubeMap { color: [1.0; 3], cube, lod: 0.0, direction, blend, amount, emission, light_mask: 0.0 };
+        let drawn = |rgba: [u8; 4], cube_map: Option<CubeMap>, turn: Quat| {
+            let mut look = looks_test::look();
+            look.cube_map = cube_map;
+            coat_drawn(rgba, look, Vec::new(), Vec::new(), cubes.clone(), turn, |_| Vec3::Z).0
+        };
+        let grey = [64, 64, 64, 255];
+        let plain = drawn(grey, None, Quat::IDENTITY);
+        assert!(drawn(grey, Some(cube_map(None, CubeDirection::Reflection, CubeBlend::Replace, 0.0, 0.0)), Quat::IDENTITY).iter().zip(plain).all(|(&a, b)| a.abs_diff(b) <= 1), "a cube map laid at no amount and glowing by none draws as none");
+        for (direction, turn, quarter, why) in [
+            (CubeDirection::Reflection, Quat::IDENTITY, 1, "a surface facing the eye along model +Z reflects +Z"),
+            (CubeDirection::Normal, Quat::IDENTITY, 1, "its normal is +Z"),
+            (CubeDirection::View, Quat::IDENTITY, 3, "and the view runs on to -Z"),
+            (CubeDirection::Reflection, Quat::from_rotation_y(PI / 2.0), 2, "a quarter turn left reflects model -X"),
+        ] {
+            let glowing = drawn(grey, Some(cube_map(Some(0), direction, CubeBlend::Replace, 0.0, 1.0)), turn);
+            let added = decode(glowing[0]) - decode(plain[0]);
+            assert!((added - light(QUARTERS[quarter])).abs() < 0.01, "{why}: added {added}, expected {}", light(QUARTERS[quarter]));
+            assert!(glowing[1].abs_diff(plain[1]) <= 1, "{why}: the cube's green is none");
+        }
+        let black = [0, 0, 0, 255];
+        let dark = drawn(black, None, Quat::IDENTITY);
+        let over_black = |blend: CubeBlend| drawn(black, Some(cube_map(None, CubeDirection::Reflection, blend, 1.0, 0.0)), Quat::IDENTITY);
+        let (replaced, multiplied) = (over_black(CubeBlend::Replace), over_black(CubeBlend::Multiply));
+        assert!(replaced[..3].iter().zip(&dark[..3]).all(|(&a, &b)| a > b + 8), "replacing black by half Poiyomi's grey lights it: {replaced:?} over {dark:?}");
+        assert!(multiplied.iter().zip(dark).all(|(&a, b)| a.abs_diff(b) <= 1), "multiplying black leaves it black: {multiplied:?}");
+        let white = drawn([255; 4], None, Quat::IDENTITY);
+        assert!(drawn([255; 4], Some(cube_map(None, CubeDirection::Reflection, CubeBlend::Multiply, 1.0, 0.0)), Quat::IDENTITY)[0] < white[0], "and dims white");
+        let added = drawn(grey, Some(cube_map(None, CubeDirection::Reflection, CubeBlend::Add, 1.0, 0.0)), Quat::IDENTITY);
+        assert!(added[0] > plain[0] + 4, "adding the grey brightens: {added:?} over {plain:?}");
+    }
+
+    #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
-        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, coat: true };
+        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, coat: true, brdf: true, cube_map: true };
         for shading in [Shading::default(), Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false }, Shading { outline_unlit: true, ..Shading::default() }] {
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Vertex, "coated_vertex"), (naga::ShaderStage::Fragment, "depth"), (naga::ShaderStage::Fragment, "fragment"), (naga::ShaderStage::Fragment, "cutout"), (naga::ShaderStage::Fragment, "coated_fragment"), (naga::ShaderStage::Fragment, "coated_cutout")] {
                 AVATAR_SHADER.spirv(stage, entry, &shading.constants()).unwrap();
@@ -3091,9 +3221,9 @@ mod tests {
     }
 
     #[test]
-    fn a_fallback_of_another_size_is_refused_at_upload() {
+    fn a_cube_of_another_size_is_refused_at_upload() {
         let mut model = Model::parse(&figure(Version::One)).unwrap();
-        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: vec![crate::vrm::Image { width: 2, height: 2, rgba: vec![0; 16] }], shades: Vec::new(), rim_tint: None });
+        model.looks = Some(crate::vrm::expressions::Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), cubes: vec![crate::vrm::Image { width: 2, height: 2, rgba: vec![0; 16] }], shades: Vec::new(), rim_tint: None });
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         assert!(renderer.appearance(&model, &model.skinned().unwrap()).is_err());
     }

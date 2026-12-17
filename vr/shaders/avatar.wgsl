@@ -100,6 +100,28 @@ struct ClearCoat {
     exposure_occlusion: f32,
     has_fresnel_strength: u32,
 }
+struct Brdf {
+    levels: vec4<f32>,
+    inverts: vec4<f32>,
+    specular_tint: vec3<f32>,
+    lit_cube: u32,
+    reflection_tint: vec3<f32>,
+    cube: i32,
+    gsaa: vec2<f32>,
+    on: u32,
+    gsaa_on: u32,
+}
+struct CubeMap {
+    color: vec3<f32>,
+    lod: f32,
+    direction: u32,
+    blend: u32,
+    amount: f32,
+    emission: f32,
+    light_mask: f32,
+    cube: i32,
+    on: u32,
+}
 struct Look {
     decal: vec4<f32>,
     intensity: vec4<f32>,
@@ -147,6 +169,8 @@ struct Look {
     light_add: f32,
     brightness: f32,
     coat: ClearCoat,
+    brdf: Brdf,
+    cube_map: CubeMap,
     heard: Heard,
 }
 struct Term {
@@ -188,7 +212,9 @@ const AUDIO_LINK_WIDTH = 128u;
 @group(0) @binding(15) var edge_sampler: sampler;
 @group(0) @binding(17) var clearcoat_maps: texture_2d_array<f32>;
 @group(0) @binding(18) var toon_layers: texture_2d_array<f32>;
-@group(0) @binding(19) var clearcoat_fallbacks: texture_2d_array<f32>;
+@group(0) @binding(19) var cubes: texture_2d_array<f32>;
+@group(0) @binding(21) var brdf_map: texture_2d<f32>;
+@group(0) @binding(22) var module_masks: texture_2d<f32>;
 
 // Rows of Surface.look.
 const DECAL = 0u;
@@ -405,6 +431,8 @@ override audio_link_reached: bool;
 override flat_reached: bool;
 override ramp_reached: bool;
 override untinted_reached: bool;
+override brdf_reached: bool;
+override cube_map_reached: bool;
 // An outline hull whose colour takes nothing from the surface's shading.
 override outline_unlit: bool;
 
@@ -623,7 +651,7 @@ const PI = 3.14159265359;
 // Rows are clamped half a texel inside the level so filtering never reads its neighbour.
 fn fallback_level(layer: i32, u: f32, v: f32, level: f32) -> vec3<f32> {
     let row = level * FALLBACK_LEVEL_HEIGHT + clamp(v * FALLBACK_LEVEL_HEIGHT, 0.5, FALLBACK_LEVEL_HEIGHT - 0.5);
-    return textureSampleLevel(clearcoat_fallbacks, texture_sampler, vec2<f32>(u, row / (FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT)), layer, 0.0).rgb;
+    return textureSampleLevel(cubes, texture_sampler, vec2<f32>(u, row / (FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT)), layer, 0.0).rgb;
 }
 
 fn fallback(layer: i32, direction: vec3<f32>, roughness: f32) -> vec3<f32> {
@@ -635,6 +663,90 @@ fn fallback(layer: i32, direction: vec3<f32>, roughness: f32) -> vec3<f32> {
     let low = floor(lod);
     let high = min(low + 1.0, FALLBACK_LEVELS - 1.0);
     return mix(fallback_level(layer, u, v, low), fallback_level(layer, u, v, high), lod - low);
+}
+
+// Filament's geometric specular antialiasing: a perceptual roughness widened by the normal's change across the pixel.
+fn widened(perceptual: f32, gsaa: vec2<f32>, curvature: f32) -> f32 {
+    let kernel = min(2.0 * gsaa.x * curvature, gsaa.y);
+    return sqrt(sqrt(saturate(perceptual * perceptual * perceptual * perceptual + kernel)));
+}
+
+// The key light's highlight at `rough` with reflectance `f0` at normal incidence: Poiyomi's GGX term, lit by the light's
+// angle to the surface.
+fn key_highlight(normal: vec3<f32>, view: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
+    let half_way = normalize(KEY_DIRECTION + view);
+    let nl = saturate(dot(normal, KEY_DIRECTION));
+    let nv = saturate(dot(normal, view));
+    let nh = saturate(dot(normal, half_way));
+    let lh = saturate(dot(KEY_DIRECTION, half_way));
+    var ggx = 0.0;
+    if nl > 0.0 {
+        let r2 = rough * rough;
+        let visible = 0.5 / (nl * (nv * (1.0 - rough) + rough) + nv * (nl * (1.0 - rough) + rough) + 1e-5);
+        let d = (nh * r2 - nh) * nh + 1.0;
+        ggx = visible * r2 / (d * d + 1e-7);
+    }
+    let fresnel = f0 + (1.0 - f0) * pow5(1.0 - lh);
+    return KEY_COLOR * max(0.0, ggx * max(1e-5, nl)) * fresnel * nl;
+}
+
+// A world direction in the model's axes, where a figure standing as Unity's reference stands looks its cubes up.
+fn in_model(direction: vec3<f32>) -> vec3<f32> {
+    return direction + 2.0 * cross(frame.model.xyz, cross(frame.model.xyz, direction) + frame.model.w * direction);
+}
+
+// The light Poiyomi lights a reflection by where it is lit as the albedo: that of a white albedo shaded by the material's
+// shade colour.
+fn albedo_light(material: Material, look: u32, normal: vec3<f32>, at: u32) -> vec3<f32> {
+    return lighting(material, look, normal, toon(material, normal, KEY_DIRECTION), vec3<f32>(1.0), material.shade, value(at, LIGHT_ADD, 0u, looks[look].light_add));
+}
+
+// Unity's linear dielectric reflectance at normal incidence, and the share of the albedo a dielectric keeps.
+const DIELECTRIC_LINEAR = 0.04;
+const DIELECTRIC_KEPT = 0.96;
+// The cube Poiyomi's cube map reads where it names no cubemap.
+const CUBE_MAP_GREY = vec4<f32>(vec3<f32>(0.21763764082), 0.5);
+
+// Poiyomi's Reflections & Specular over `albedo`: the key light's highlight and the cube's reflection, added to the
+// light, and the share of the albedo's light a reflecting surface keeps.
+fn brdf(at: u32, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>) -> vec4<f32> {
+    let layer = looks[look].brdf;
+    var levels = layer.levels * textureSampleGrad(brdf_map, texture_sampler, uv, gradient[0], gradient[1]);
+    levels = mix(levels, 1.0 - levels, layer.inverts);
+    let specular = mix(vec3<f32>(DIELECTRIC_LINEAR), albedo, levels.x);
+    let perceptual = 1.0 - levels.y;
+    let widened = select(perceptual, widened(perceptual, layer.gsaa, curvature), layer.gsaa_on != 0u);
+    let rough = max(widened * widened, 0.002);
+    let occlusion = textureSampleGrad(module_masks, texture_sampler, uv, gradient[0], gradient[1]).g;
+    let highlight = key_highlight(normal, view, rough, specular) * levels.w * layer.specular_tint * occlusion;
+    var environment = fallback(layer.cube, in_model(reflect(-view, normal)), perceptual * (1.7 - 0.7 * perceptual));
+    if layer.lit_cube != 0u {
+        environment *= albedo_light(material, look, normal, at);
+    }
+    let grazing = mix(specular, specular + mix(specular, vec3<f32>(1.0), 0.5) * 0.5, pow5(1.0 - saturate(dot(normal, view))));
+    let reflection = environment / (rough * rough + 1.0) * grazing * layer.reflection_tint * levels.z * occlusion;
+    return vec4<f32>(highlight + reflection, mix(1.0, DIELECTRIC_KEPT * (1.0 - levels.x), levels.z));
+}
+
+// Poiyomi's cube map: the colour it lays over the albedo and its share there, which `lit` dims by its light mask.
+fn cube_map(look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec4<f32> {
+    let layer = looks[look].cube_map;
+    let direction = select(select(normal, reflect(-view, normal), layer.direction == 1u), -view, layer.direction == 0u);
+    var sampled = CUBE_MAP_GREY;
+    if layer.cube >= 0 {
+        sampled = vec4<f32>(fallback(layer.cube, in_model(direction), layer.lod / (FALLBACK_LEVELS - 1.0)), 1.0);
+    }
+    let mask = min(textureSampleGrad(module_masks, texture_sampler, uv, gradient[0], gradient[1]).r, mix(1.0, lit, layer.light_mask));
+    return vec4<f32>(sampled.rgb * layer.color, mask * sampled.a);
+}
+
+fn cube_blend(base: vec3<f32>, layer: CubeMap, cube: vec4<f32>) -> vec3<f32> {
+    let alpha = cube.a * layer.amount;
+    switch layer.blend {
+        case 0u: { return mix(base, cube.rgb, alpha); }
+        case 1u: { return base * mix(vec3<f32>(1.0), cube.rgb, alpha); }
+        default: { return base + cube.rgb * alpha; }
+    }
 }
 
 // Poiyomi's clear coat in a scene without a reflection probe, which the overlay's always is.
@@ -649,26 +761,11 @@ fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f
     }
     levels = mix(levels, 1.0 - levels, layer.inverts);
     let perceptual = 1.0 - levels.y;
-    // Filament's geometric specular antialiasing: roughness widened by the normal's change across the pixel.
-    let kernel = min(2.0 * layer.gsaa.x * curvature, layer.gsaa.y);
-    let widened = sqrt(sqrt(saturate(perceptual * perceptual * perceptual * perceptual + kernel)));
+    let widened = widened(perceptual, layer.gsaa, curvature);
     let rough = max(widened * widened, 0.002);
-    let half_way = normalize(KEY_DIRECTION + view);
-    let nl = saturate(dot(normal, KEY_DIRECTION));
     let nv = saturate(dot(normal, view));
-    let nh = saturate(dot(normal, half_way));
-    let lh = saturate(dot(KEY_DIRECTION, half_way));
-    var ggx = 0.0;
-    if nl > 0.0 {
-        let r2 = rough * rough;
-        let visible = 0.5 / (nl * (nv * (1.0 - rough) + rough) + nv * (nl * (1.0 - rough) + rough) + 1e-5);
-        let d = (nh * r2 - nh) * nh + 1.0;
-        ggx = visible * r2 / (d * d + 1e-7);
-    }
-    let fresnel = DIELECTRIC + (1.0 - DIELECTRIC) * pow5(1.0 - lh);
-    let highlight = KEY_COLOR * max(0.0, ggx * max(1e-5, nl)) * fresnel * levels.w * layer.specular_tint * nl;
-    let placed = reflect(-view, normal);
-    let reflected = placed + 2.0 * cross(frame.model.xyz, cross(frame.model.xyz, placed) + frame.model.w * placed);
+    let highlight = key_highlight(normal, view, rough, vec3<f32>(DIELECTRIC)) * levels.w * layer.specular_tint;
+    let reflected = in_model(reflect(-view, normal));
     var roughness = perceptual * (1.7 - 0.7 * perceptual);
     var mirror = mix(1.0, mix(DIELECTRIC, saturate(levels.y + 0.04), pow5(1.0 - nv)), layer.fresnel);
     // Poiyomi 9.2, whose reflection blurs by the widened roughness and so softens over a curved surface.
@@ -682,9 +779,7 @@ fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f
     }
     var environment = fallback(layer.fallback, reflected, roughness);
     if layer.lit_fallback != 0u {
-        // Poiyomi's finalLighting: the light the albedo is multiplied by, here that of a white albedo shaded by the material's shade colour.
-        let material = materials[draw.material];
-        environment *= lighting(material, look, normal, toon(material, normal, KEY_DIRECTION), vec3<f32>(1.0), material.shade, value(at, LIGHT_ADD, 0u, looks[look].light_add));
+        environment *= albedo_light(materials[draw.material], look, normal, at);
     }
     let reflection = environment / (rough * rough + 1.0) * mirror * layer.reflection_tint * levels.z;
     return saturate((highlight + reflection) * levels.x);
@@ -795,6 +890,9 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let normal = at.normal;
     let view = at.view;
     let lit = toon(material, normal, KEY_DIRECTION);
+    let du = dpdx(normal);
+    let dv = dpdy(normal);
+    let curvature = dot(du, du) + dot(dv, dv);
     let toward = saturate(dot(KEY_DIRECTION, normal) * 0.5 + 0.5);
     let toward_width = fwidth(toward);
     let turned = max(1.0 - abs(dot(normal, view)), 1e-4);
@@ -809,6 +907,14 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let recoloured = mix(sampled.rgb, raw * material.base.rgb, surface.color.a);
     var albedo = decals(adjust(recoloured, surface, mask), vec3<f32>(1.0), input.surface, look, laid);
     var shade = decals(adjust(mix(textureSample(shade_texture, texture_sampler, input.uv).rgb, raw, surface.color.a) * material.shade, surface, mask), material.shade, input.surface, look, laid);
+    var cube_glow = vec3<f32>(0.0);
+    if cube_map_reached && looks[look].cube_map.on != 0u {
+        let layer = looks[look].cube_map;
+        let cube = cube_map(look, input.uv, gradient, normal, view, lit);
+        albedo = cube_blend(albedo, layer, cube);
+        shade = cube_blend(shade, layer, cube);
+        cube_glow = cube.rgb * layer.emission * cube.a;
+    }
     let unshadowed = albedo;
     var shadowmix = 1.0;
     var light_mask = lit;
@@ -835,7 +941,13 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let base = vec4<f32>(albedo, sampled.a);
     let lift = value(input.surface, LIGHT_ADD, 0u, looks[look].light_add);
     let flat_light = flat_light(look, lift);
-    let light = lighting(material, look, normal, lit, base.rgb, shade, lift);
+    var light = lighting(material, look, normal, lit, base.rgb, shade, lift);
+    var environment = vec3<f32>(0.0);
+    if brdf_reached && looks[look].brdf.on != 0u {
+        let added = brdf(input.surface, look, material, input.uv, gradient, normal, curvature, view, base.rgb);
+        light *= added.a;
+        environment = added.rgb;
+    }
     var rim_light = vec3<f32>(0.0);
     if rim_reached {
         let rim = fresnel_band(turned, turned_width, looks[look].rim_power, looks[look].rim_border, looks[look].rim_blur) * mix(1.0, shadowmix, looks[look].rim_shadow_mask) * looks[look].rim_strength * f32(at.front || looks[look].rim_backface != 0u);
@@ -845,7 +957,7 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
         }
         rim_light = rim_color * mix(vec3<f32>(1.0), unshadowed, looks[look].rim_main) * mix(vec3<f32>(1.0), flat_light, looks[look].rim_lit) * rim;
     }
-    var color = (light + glow + rim_light + emission(input.surface, look, input.uv, gradient, mask.r, abs(dot(normal, view)), levels) + sheen) * max(value(input.surface, BRIGHTNESS, 0u, looks[look].brightness), 0.0);
+    var color = (light + glow + rim_light + emission(input.surface, look, input.uv, gradient, mask.r, abs(dot(normal, view)), levels) + sheen + environment + cube_glow) * max(value(input.surface, BRIGHTNESS, 0u, looks[look].brightness), 0.0);
     if draw.outline != 0u {
         return outlined(input, gradient, material, color, base.a);
     }

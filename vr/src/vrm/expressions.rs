@@ -157,11 +157,61 @@ pub struct ClearCoat {
     pub gsaa: [f32; 2],
     /// Its place in `Looks::clearcoat_maps`, read through the mesh's second UV; a place past the maps reads as none.
     pub map: Option<usize>,
-    /// Its place in `Looks::clearcoat_fallbacks`, the cubemap it reflects where the scene has no reflection probe; none, or
+    /// Its place in `Looks::cubes`, the cubemap it reflects where the scene has no reflection probe; none, or
     /// a place past them, reflects Unity's default grey cube.
     pub fallback: Option<usize>,
     /// Whether the fallback's reflection is lit as the material's albedo is.
     pub lit_fallback: bool,
+}
+
+/// Poiyomi's Reflections & Specular: the main light's highlight and the surroundings' reflection of a surface
+/// `levels` metallic, smooth, reflecting and highlighted, each scaled by its map's channel where the material has one
+/// (`OwnLook::brdf_map`) and then inverted where `inverts` says, added to its light under its ambient occlusion
+/// (`OwnLook::module_masks`' green).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brdf {
+    pub levels: [f32; 4],
+    pub inverts: [bool; 4],
+    pub specular_tint: [f32; 3],
+    pub reflection_tint: [f32; 3],
+    /// Filament's geometric specular antialiasing's variance and threshold, where it is on.
+    pub gsaa: Option<[f32; 2]>,
+    /// Its place in `Looks::cubes`, the cubemap it reflects; none reflects Unity's default grey cube.
+    pub cube: Option<usize>,
+    /// Whether the reflection is lit as the material's albedo is.
+    pub lit_cube: bool,
+}
+
+/// Where Poiyomi's cube map is looked up, in the model's axes as the reflections are: along the view, its reflection
+/// or the surface's normal.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CubeDirection {
+    View = 0,
+    Reflection = 1,
+    Normal = 2,
+}
+
+/// How Poiyomi's cube map lays its colour over the albedo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CubeBlend {
+    Replace = 0,
+    Multiply = 1,
+    Add = 2,
+}
+
+/// Poiyomi's cube map: `color` times the cubemap at `lod` along `direction`, laid over the albedo by `blend` at
+/// `amount` and glowing by `emission`, under its mask (`OwnLook::module_masks`' red) and, by `light_mask`, the light.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CubeMap {
+    pub color: [f32; 3],
+    /// Its place in `Looks::cubes`; none is the grey Poiyomi draws for a cube map without a texture, at half alpha.
+    pub cube: Option<usize>,
+    pub lod: f32,
+    pub direction: CubeDirection,
+    pub blend: CubeBlend,
+    pub amount: f32,
+    pub emission: f32,
+    pub light_mask: f32,
 }
 
 /// How a material takes the light: by the angle it meets each light at, through its `ramp` of brightnesses over the
@@ -244,6 +294,8 @@ pub struct Look {
     /// The global theme colours its emission and matcaps are drawn in, by slot.
     pub themes: [Option<Theme>; 4],
     pub clearcoat: Option<ClearCoat>,
+    pub brdf: Option<Brdf>,
+    pub cube_map: Option<CubeMap>,
     pub audio_link: Option<AudioLink>,
 }
 
@@ -257,10 +309,9 @@ pub struct AudioLink {
 
 /// What each atlas texel's material lays over the albedo: `index`'s red channel names a texel's entry in `materials`,
 /// one-based, zero or no index for none. Every layer is at its own size;
-/// a clear coat map holds linear mask, smoothness, reflection and specular levels in its four channels, and a clear coat
-/// fallback is a cubemap's `FALLBACK_LEVELS` blur levels, each a latitude-longitude `FALLBACK_WIDTH` x
-/// `FALLBACK_LEVEL_HEIGHT` image of RGBM texels, linear light as colour times alpha times `FALLBACK_RANGE`, stacked top
-/// to bottom. `shades` are
+/// a clear coat map holds linear mask, smoothness, reflection and specular levels in its four channels, and a cube is a
+/// cubemap's `FALLBACK_LEVELS` blur levels, each a latitude-longitude `FALLBACK_WIDTH` x `FALLBACK_LEVEL_HEIGHT` image
+/// of RGBM texels, linear light as colour times alpha times `FALLBACK_RANGE`, stacked top to bottom. `shades` are
 /// the first shade colours a shadowed look turns each texel to and, where some look has a second shade, the second's,
 /// each spanning the atlas at its shape but carried at most as wide as the converter carries a glow map; `rim_tint`,
 /// where a rim has a colour texture, the factor each texel's rim takes (white where none tints it), at the shades' size.
@@ -273,7 +324,7 @@ pub struct Looks {
     pub matcap_masks: Option<Image>,
     pub emission: Option<Image>,
     pub clearcoat_maps: Vec<Image>,
-    pub clearcoat_fallbacks: Vec<Image>,
+    pub cubes: Vec<Image>,
     pub shades: Vec<Image>,
     pub rim_tint: Option<Image>,
 }

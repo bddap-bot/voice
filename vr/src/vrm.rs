@@ -73,13 +73,16 @@ pub struct Material {
     pub shades: Option<material_records::Shades>,
 }
 
-/// A material's own look: its entry in the model's looks and, over the material's UV, its emission map (white where
-/// none) and its matcap masks (white where none), each an image of the model.
+/// A material's own look: its entry in the model's looks and, over the material's UV, its emission map, its matcap
+/// masks, its Reflections & Specular map and its cube map mask and ambient occlusion (each white where none), each an
+/// image of the model.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnLook {
     pub look: usize,
     pub emission: Option<usize>,
     pub matcap_mask: Option<usize>,
+    pub brdf_map: Option<usize>,
+    pub module_masks: Option<usize>,
 }
 
 struct Node {
@@ -326,6 +329,8 @@ pub struct Features {
     pub flat: bool,
     pub ramp: bool,
     pub coat: bool,
+    pub brdf: bool,
+    pub cube_map: bool,
 }
 
 impl Features {
@@ -347,6 +352,8 @@ impl Features {
             flat: matches!(look.lighting, expressions::Lighting::Flat { .. }),
             ramp: matches!(&look.lighting, expressions::Lighting::Lit { ramp: Some(ramp), .. } if ramp.len() >= 2),
             coat: look.clearcoat.is_some(),
+            brdf: look.brdf.is_some(),
+            cube_map: look.cube_map.is_some(),
         }
     }
 
@@ -368,6 +375,8 @@ impl std::ops::BitOr for Features {
             flat: self.flat || other.flat,
             ramp: self.ramp || other.ramp,
             coat: self.coat || other.coat,
+            brdf: self.brdf || other.brdf,
+            cube_map: self.cube_map || other.cube_map,
         }
     }
 }
@@ -1280,7 +1289,7 @@ impl Model {
             }
             Some(avatar) => {
                 let built = material_records::at_rest(avatar);
-                let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()));
+                let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()), &|cube| avatar.cube_texture(cube as usize));
                 if moved {
                     worn = Some((built, humanoid.iter().map(|(_, node)| node).collect::<Vec<usize>>()));
                 }
@@ -1298,14 +1307,14 @@ impl Model {
                         material.outline = Some(Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
                     }
                     material.shades = layers.shades;
-                    material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add) });
+                    material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add), brdf_map: layers.brdf_map.map(&mut add), module_masks: layers.module_masks.map(&mut add) });
                 }
                 let mut kept: Vec<Option<usize>> = vec![None; images.len()];
                 let mut drawn = Vec::new();
                 for material in &mut materials {
                     let outline = material.outline.as_mut().and_then(|outline| outline.width_image.as_mut());
-                    let (emission, matcap_mask) = material.own.as_mut().map_or((None, None), |own| (own.emission.as_mut(), own.matcap_mask.as_mut()));
-                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), emission, matcap_mask, outline].into_iter().flatten() {
+                    let (emission, matcap_mask, brdf_map, module_masks) = material.own.as_mut().map_or((None, None, None, None), |own| (own.emission.as_mut(), own.matcap_mask.as_mut(), own.brdf_map.as_mut(), own.module_masks.as_mut()));
+                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), emission, matcap_mask, brdf_map, module_masks, outline].into_iter().flatten() {
                         *image = *kept[*image].get_or_insert_with(|| {
                             drawn.push(std::mem::replace(&mut images[*image], Texels::Made(Image { width: 0, height: 0, rgba: Vec::new() })));
                             drawn.len() - 1
@@ -2569,6 +2578,52 @@ pub mod tests {
         let poiyomi_at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
         let features = skinned.draws.iter().find(|draw| draw.material == poiyomi_at).unwrap().features;
         assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
+    }
+
+    #[test]
+    fn a_poiyomi_record_draws_its_reflections_specular_and_cube_map_from_its_properties() {
+        use expressions::{Brdf, CubeBlend, CubeDirection, CubeMap};
+        let model_of = |edit: &dyn Fn(&mut Value)| {
+            let bytes = exporter_edited(|avatar| {
+                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
+                avatar["materials"][poiyomi]["keywords"] = serde_json::json!(["MOCHIE_PBR", "_CUBEMAP"]);
+                let record = &mut avatar["materials"][poiyomi];
+                let properties = &mut record["properties"];
+                for (name, value) in [("_MochieBRDF", 1.0), ("_MochieMetallicMultiplier", 0.5), ("_MochieRoughnessMultiplier", 0.8), ("_MochieReflectionStrength", 0.2), ("_MochieSpecularStrength", 0.7), ("_MochieRoughnessMapInvert", 1.0), ("_MochieGSAAEnabled", 0.0), ("_MochieLitFallback", 0.0)] {
+                    properties[name] = serde_json::json!({"float": value});
+                }
+                properties["_MochieSpecularTint"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
+                for (name, value) in [("_CubeMapEnabled", 1.0), ("_CubeMapIntensity", 0.5), ("_CubemapBlendType", 1.0), ("_CubeMapBlendAmount", 0.25), ("_CubeMapSmoothness", 0.5), ("_CubeMapEmissionStrength", 2.0), ("_CubeMapUVMode", 0.0), ("_CubeMapLightMask", 1.0)] {
+                    properties[name] = serde_json::json!({"float": value});
+                }
+                properties["_CubeMapColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
+                properties["_LightingAOMaps"] = properties["_MainTex"].clone();
+                properties["_LightDataAOStrengthG"] = serde_json::json!({"float": 0.5});
+                edit(record);
+            });
+            let avatar = avatar_core::read(&bytes).unwrap().model;
+            let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Poiyomi).unwrap();
+            (Model::parse(&bytes).unwrap(), at)
+        };
+        let (model, at) = model_of(&|_| ());
+        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
+        let half = srgb_to_linear(0.5);
+        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false }), "its levels, inversions and tints in linear light, reflecting Unity's grey cube");
+        assert_eq!(look.cube_map, Some(CubeMap { color: [0.5, 0.5 * half, 0.0], cube: None, lod: 2.0, direction: CubeDirection::View, blend: CubeBlend::Multiply, amount: 0.25, emission: 2.0, light_mask: 1.0 }), "its colour by its brightness, at the level its smoothness takes");
+        let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
+        assert!(features.brdf && features.cube_map, "its draw compiles both");
+        let masks = |model: &Model, at: usize| model.images[model.materials[at].own.unwrap().module_masks.unwrap()].rgba.chunks_exact(4).map(|texel| [texel[0], texel[1]]).collect::<Vec<_>>();
+        let occluded = masks(&model, at);
+        assert_eq!(occluded, vec![[255, 128]], "the red map's green, at half strength, occludes its reflections by half; its red occludes none, and no cube mask covers red");
+        let (unoccluding, at) = model_of(&|record| record["properties"]["_LightDataAOStrengthG"] = serde_json::json!({"float": 0.0}));
+        assert_eq!(masks(&unoccluding, at), vec![[255, 255]], "an occlusion of no strength leaves its reflections whole");
+        let (turned, at) = model_of(&|record| record["properties"]["_CubeMapRotation"] = serde_json::json!({"vector": [0.0, 90.0, 0.0, 0.0]}));
+        let look = &turned.looks.as_ref().unwrap().materials[turned.materials[at].own.unwrap().look];
+        assert!(look.cube_map.is_none() && look.brdf.is_some(), "a turned cube map is not drawn");
+        let (unbuilt, at) = model_of(&|record| record["keywords"] = serde_json::json!(["_CUBEMAP"]));
+        let look = &unbuilt.looks.as_ref().unwrap().materials[unbuilt.materials[at].own.unwrap().look];
+        assert!(look.brdf.is_none() && look.cube_map.is_some(), "a shader built without the reflections' keyword draws none");
+        assert!(unbuilt.materials[at].own.unwrap().module_masks.is_none(), "and an unmasked cube map with nothing reflecting carries no masks");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! emission, theme colours), its colour adjustment and outline, read from its shader family's own properties, in
 //! place of the atlas regions a converter laid them in.
 
-use super::expressions::{AudioLink, Circle, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme};
+use super::expressions::{AudioLink, Brdf, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
@@ -31,6 +31,12 @@ pub struct Layers {
     pub outline: Option<Outline>,
     /// lilToon's shade colours where its lighting has a toon shadow.
     pub shades: Option<Shades>,
+    /// Its Reflections & Specular map's metallic, smoothness, reflection and specular levels, each in its own channel,
+    /// over the material's UV; white where it has none.
+    pub brdf_map: Option<Image>,
+    /// Its cube map's mask in red and its reflections' ambient occlusion in green, over the material's UV, each white
+    /// where it has none; None where it has neither.
+    pub module_masks: Option<Image>,
 }
 
 /// lilToon's first shade colour over the material's UV, sRGB, its alpha the shadow's strength mask, and its second
@@ -92,11 +98,26 @@ pub fn component(bound: &str) -> (&str, Option<usize>) {
     }
 }
 
-/// Every record's layers, in record order, and the looks they name; `texture` decodes a glTF texture's image.
-pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Looks, Vec<Layers>) {
+/// Every record's layers, in record order, and the looks they name; `texture` decodes a glTF texture's image and
+/// `cube` a cubemap.
+pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>, cube: &dyn Fn(u32) -> Option<avatar_core::CubeTexture>) -> (Looks, Vec<Layers>) {
     let decoded = RefCell::new(HashMap::new());
-    let mut looks = Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), clearcoat_fallbacks: Vec::new(), shades: Vec::new(), rim_tint: None };
+    let mut looks = Looks { index: None, materials: Vec::new(), decals: Vec::new(), matcaps: Vec::new(), matcap_masks: None, emission: None, clearcoat_maps: Vec::new(), cubes: Vec::new(), shades: Vec::new(), rim_tint: None };
     let mut matcaps: Vec<u32> = Vec::new();
+    let mut cubes: Vec<u32> = Vec::new();
+    let mut place_cube = |looks: &mut Looks, index: Option<u32>| -> Option<usize> {
+        let index = index?;
+        if let Some(at) = cubes.iter().position(|&known| known == index) {
+            return Some(at);
+        }
+        let Some(texture) = cube(index) else {
+            tracing::warn!("cubemap {index} does not decode; its materials draw as if they named none");
+            return None;
+        };
+        cubes.push(index);
+        looks.cubes.push(latitude_longitude(&texture));
+        Some(cubes.len() - 1)
+    };
     // A decoded texture is dropped after the last record that names it, so the records' textures are never all held at once.
     let mut readers: HashMap<u32, usize> = HashMap::new();
     for record in records {
@@ -118,7 +139,19 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                 let matcap = [0, 1, 2, 3].map(|slot| m.matcap(slot));
                 let audio_link = m.audio_link();
                 let emission = m.emission(audio_link.as_ref().is_some_and(|heard| heard.terms.emission.is_some()));
-                if decals.iter().all(Option::is_none) && matcap.iter().all(Option::is_none) && emission.is_none() && matches!(lighting, Lighting::Lit { ramp: None, cap: None, .. }) {
+                let brdf = m.brdf().map(|(mut brdf, map, cube)| {
+                    brdf.cube = place_cube(&mut looks, cube);
+                    layers.brdf_map = map;
+                    brdf
+                });
+                let mut cube_mask = None;
+                let cube_map = m.cube_map().map(|(mut cube_map, mask, cube)| {
+                    cube_map.cube = place_cube(&mut looks, cube);
+                    cube_mask = mask;
+                    cube_map
+                });
+                layers.module_masks = m.module_masks(cube_mask.as_ref(), brdf.is_some());
+                if decals.iter().all(Option::is_none) && matcap.iter().all(Option::is_none) && emission.is_none() && brdf.is_none() && cube_map.is_none() && matches!(lighting, Lighting::Lit { ramp: None, cap: None, .. }) {
                     return layers;
                 }
                 let mut themes: [Option<Theme>; 4] = Default::default();
@@ -165,7 +198,7 @@ pub fn read(records: &[Record], texture: &dyn Fn(u32) -> Option<Image>) -> (Look
                         heard
                     })
                     .filter(|heard| heard.terms.emission.is_some() || heard.terms.matcaps.iter().any(Option::is_some));
-                looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: m.rim(), rim_shade: m.rim_shade(), themes, clearcoat: None, audio_link });
+                looks.materials.push(Look { rect: [0.0, 0.0, 1.0, 1.0], decals, matcaps: matcaps_drawn, emission, lighting, rim: m.rim(), rim_shade: m.rim_shade(), themes, clearcoat: None, brdf, cube_map, audio_link });
                 layers.look = Some(looks.materials.len() - 1);
                 layers
             })();
@@ -604,6 +637,114 @@ impl<'a> Properties<'a> {
         Ok(Some(Mask { property, channel: (self.float(channel, 0.0) as usize).min(3), invert, global, blend, slot }))
     }
 
+    /// Poiyomi's Reflections & Specular where it is on and drawn from the first UV without global masks, themes or a
+    /// second specular layer, its map's levels over the material's UV where it has one, and the cubemap it reflects
+    /// where it names one.
+    fn brdf(&self) -> Option<(Brdf, Option<Image>, Option<u32>)> {
+        if !self.poiyomi() || self.float("_MochieBRDF", 0.0) == 0.0 || !self.keyword("MOCHIE_PBR") {
+            return None;
+        }
+        let unsupported = ["_MochieMetallicMapsUV", "_MochieMetallicMapsStochastic", "_PBRSplitMaskSample", "_Specular2ndLayer", "_MochieMetallicGlobalMask", "_MochieSmoothnessGlobalMask", "_MochieReflectionStrengthGlobalMask", "_MochieSpecularStrengthGlobalMask", "_MochieSpecularTintThemeIndex", "_MochieReflectionTintThemeIndex"];
+        if unsupported.iter().any(|name| self.float(name, 0.0) != 0.0) || self.colour("_MochieMetallicMapsPan", [0.0; 4]) != [0.0; 4] {
+            return None;
+        }
+        let map = self.slot("_MochieMetallicMaps").map(|slot| {
+            let size = self.layer_size(&["_MochieMetallicMaps"]);
+            let channels = [("Metallic", 0.0), ("Roughness", 1.0), ("ReflectionMask", 2.0), ("SpecularMask", 3.0)].map(|(name, otherwise)| self.float(&format!("_MochieMetallicMaps{name}Channel"), otherwise) as usize);
+            let rgba = over(size, Some(&slot)).iter().flat_map(|texel| channels.map(|channel| if channel < 4 { (texel[channel] * 255.0).round() as u8 } else { 255 })).collect();
+            Image { width: size.0, height: size.1, rgba }
+        });
+        let tint = |name: &str| {
+            let [r, g, b, _] = self.linear(name, [1.0; 4]);
+            [r, g, b]
+        };
+        let brdf = Brdf {
+            levels: [self.saved("_MochieMetallicMultiplier", 0.0), self.saved("_MochieRoughnessMultiplier", 1.0), self.saved("_MochieReflectionStrength", 1.0), self.saved("_MochieSpecularStrength", 1.0)],
+            inverts: ["_MochieMetallicMapInvert", "_MochieRoughnessMapInvert", "_MochieReflectionMaskInvert", "_MochieSpecularMaskInvert"].map(|name| self.float(name, 0.0) != 0.0),
+            specular_tint: tint("_MochieSpecularTint"),
+            reflection_tint: tint("_MochieReflectionTint"),
+            gsaa: (self.float("_MochieGSAAEnabled", 1.0) != 0.0).then(|| [self.float("_PoiGSAAVariance", 0.15), self.float("_PoiGSAAThreshold", 0.1)]),
+            cube: None,
+            lit_cube: self.float("_MochieLitFallback", 1.0) != 0.0,
+        };
+        Some((brdf, map, self.cubemap("_MochieReflCube")))
+    }
+
+    /// Poiyomi's cube map where it is on and still, its mask where one masks it, and the cubemap it draws where it
+    /// names one.
+    fn cube_map(&self) -> Option<(CubeMap, Option<Mask>, Option<u32>)> {
+        if !self.poiyomi() || self.float("_CubeMapEnabled", 0.0) == 0.0 || !self.keyword("_CUBEMAP") {
+            return None;
+        }
+        let still = |name: &str| self.colour(name, [0.0; 4])[..3] == [0.0; 3];
+        if !still("_CubeMapRotation") || !still("_CubeMapRotationPan") || !still("_CubeMapMaskPan") || ["_CubeMapHueShiftEnabled", "_CubeMapMaskUV", "_CubeMapColorThemeIndex"].iter().any(|name| self.float(name, 0.0) != 0.0) {
+            return None;
+        }
+        let direction = match self.float("_CubeMapUVMode", 1.0) as i32 {
+            0 => CubeDirection::View,
+            1 => CubeDirection::Reflection,
+            _ => CubeDirection::Normal,
+        };
+        let blend = match self.float("_CubemapBlendType", 0.0) as i32 {
+            0 => CubeBlend::Replace,
+            1 => CubeBlend::Multiply,
+            2 => CubeBlend::Add,
+            _ => return None,
+        };
+        let mask = self.masked("_CubeMapMask", "_CubeMapMaskChannel", "_CubeMapMaskInvert", "_CubeMapMaskGlobalMask", 0).ok()?;
+        // Poiyomi inverts the cube map's mask after blending in the global mask, where `mask` inverts before.
+        if mask.as_ref().is_some_and(|mask| mask.invert && mask.global.is_some()) {
+            return None;
+        }
+        let [r, g, b, _] = self.linear("_CubeMapColor", [1.0; 4]);
+        let intensity = self.saved("_CubeMapIntensity", 1.0);
+        let rough = 1.0 - self.saved("_CubeMapSmoothness", 1.0);
+        let cube_map = CubeMap {
+            color: [r * intensity, g * intensity, b * intensity],
+            cube: None,
+            lod: rough * rough * 8.0,
+            direction,
+            blend,
+            amount: self.saved("_CubeMapBlendAmount", 1.0),
+            emission: self.saved("_CubeMapEmissionStrength", 0.0),
+            light_mask: self.float("_CubeMapLightMask", 0.0),
+        };
+        Some((cube_map, mask, self.cubemap("_CubeMap")))
+    }
+
+    /// The cube map's mask in red and, where the material reflects, the ambient occlusion its reflections and highlight
+    /// take in green (none where a global mask moves it), over the material's UV; None where it has neither.
+    fn module_masks(&self, cube_mask: Option<&Mask>, reflects: bool) -> Option<Image> {
+        let occluded = reflects && self.slot("_LightingAOMaps").is_some() && self.float("_LightingAOMapsUV", 0.0) == 0.0 && self.colour("_LightingAOMapsPan", [0.0; 4]) == [0.0; 4] && self.float("_LightDataAOGlobalMaskR", 0.0) == 0.0;
+        if cube_mask.is_none() && !occluded {
+            return None;
+        }
+        let used: Vec<&str> = cube_mask.map(|mask| mask.property).into_iter().chain(occluded.then_some("_LightingAOMaps")).collect();
+        let size = self.layer_size(&used);
+        let cover = cube_mask.map(|mask| self.mask(mask, size));
+        let strengths = ["R", "G", "B", "A"].map(|channel| self.float(&format!("_LightDataAOStrength{channel}"), if channel == "R" { 1.0 } else { 0.0 }));
+        let occlusion: Option<Vec<u8>> = occluded.then(|| over(size, self.slot("_LightingAOMaps").as_ref()).iter().map(|texel| {
+            let occluded = (0..4).fold(1.0f32, |least, at| least.min(1.0 + (texel[at] - 1.0) * strengths[at]));
+            (occluded.clamp(0.0, 1.0) * 255.0).round() as u8
+        }).collect());
+        let texels = (size.0 * size.1) as usize;
+        let rgba = (0..texels).flat_map(|at| [cover.as_ref().map_or(255, |cover| cover[at]), occlusion.as_ref().map_or(255, |occlusion| occlusion[at]), 255, 255]).collect();
+        Some(Image { width: size.0, height: size.1, rgba })
+    }
+
+    /// Whether the material's shader is built with `keyword`, without which a Poiyomi module draws nothing.
+    fn keyword(&self, keyword: &str) -> bool {
+        self.record.keywords.iter().any(|known| known == keyword)
+    }
+
+    /// The cubemap a cube texture property names.
+    fn cubemap(&self, name: &str) -> Option<u32> {
+        match self.property(name)? {
+            MaterialProperty::Texture(texture) => Some(texture.cubemap?.0),
+            _ => None,
+        }
+    }
+
     /// Poiyomi matcap `slot` at rest and its mask; None where it is off or maps by a view not drawn here.
     fn matcap(&self, slot: usize) -> Option<(Matcap, Option<Mask>, Option<Slot>)> {
         let p = ["_Matcap", "_Matcap2", "_Matcap3", "_Matcap4"][slot];
@@ -1018,4 +1159,113 @@ fn sample(image: &Image, [u, v]: [f32; 2]) -> [f32; 4] {
 fn resized(image: &Image, side: u32) -> Image {
     let source = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone()).expect("an image holds its pixels");
     Image { width: side, height: side, rgba: image::imageops::resize(&source, side, side, image::imageops::FilterType::Triangle).into_raw() }
+}
+
+/// A cubemap as `Looks::cubes` holds one: each of its `FALLBACK_LEVELS` levels a latitude-longitude image of the
+/// cube's mip level of that number, or the sharpest whose faces the image's texels still sample without skipping any.
+fn latitude_longitude(cube: &avatar_core::CubeTexture) -> Image {
+    let count = if cube.mipmaps { (u32::BITS - cube.width.leading_zeros()) as usize } else { 1 };
+    let side = |level: usize| (cube.width >> level).max(1) as usize;
+    let starts: Vec<usize> = (0..count).scan(0, |at, level| {
+        let start = *at;
+        *at += side(level) * side(level) * 8;
+        Some(start)
+    }).collect();
+    let sharpest = (0..count).find(|&level| side(level) <= 2 * (FALLBACK_WIDTH as usize / 4)).unwrap_or(count - 1);
+    let (width, height) = (FALLBACK_WIDTH as usize, FALLBACK_LEVEL_HEIGHT as usize);
+    let mut rgba = Vec::with_capacity(width * height * FALLBACK_LEVELS as usize * 4);
+    for level in 0..FALLBACK_LEVELS as usize {
+        let mip = level.max(sharpest).min(count - 1);
+        let n = side(mip);
+        let texel = |face: usize, x: usize, y: usize| {
+            let at = starts[mip] + (y * n + x) * 8;
+            let bytes = &cube.faces[face][at..at + 8];
+            [0, 1, 2].map(|channel| half_to_f32(u16::from_le_bytes([bytes[channel * 2], bytes[channel * 2 + 1]])))
+        };
+        for y in 0..height {
+            for x in 0..width {
+                let theta = (y as f32 + 0.5) / height as f32 * std::f32::consts::PI;
+                let phi = (0.5 - (x as f32 + 0.5) / width as f32) * std::f32::consts::TAU;
+                // Unity's axes: glTF's with X negated.
+                let unity = [theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin()];
+                let (face, s, t) = cube_face(unity);
+                let (fx, fy) = ((s * n as f32 - 0.5).clamp(0.0, n as f32 - 1.0), (t * n as f32 - 0.5).clamp(0.0, n as f32 - 1.0));
+                let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
+                let (x1, y1) = ((x0 + 1).min(n - 1), (y0 + 1).min(n - 1));
+                let (ax, ay) = (fx - x0 as f32, fy - y0 as f32);
+                let (a, b, c, d) = (texel(face, x0, y0), texel(face, x1, y0), texel(face, x0, y1), texel(face, x1, y1));
+                let colour = [0, 1, 2].map(|at| (a[at] + (b[at] - a[at]) * ax) * (1.0 - ay) + (c[at] + (d[at] - c[at]) * ax) * ay);
+                rgba.extend(rgbm(colour));
+            }
+        }
+    }
+    Image { width: FALLBACK_WIDTH, height: FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT, rgba }
+}
+
+/// The cube face a direction in the cube's axes meets, in Unity's order (+X, -X, +Y, -Y, +Z, -Z), and where across and
+/// down it, from 0 to 1, the first row nearest +Y on a side face.
+fn cube_face([x, y, z]: [f32; 3]) -> (usize, f32, f32) {
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, sc, tc, major) = if ax >= ay && ax >= az {
+        if x > 0.0 { (0, -z, -y, ax) } else { (1, z, -y, ax) }
+    } else if ay >= az {
+        if y > 0.0 { (2, x, z, ay) } else { (3, x, -z, ay) }
+    } else if z > 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    (face, (sc / major + 1.0) * 0.5, (tc / major + 1.0) * 0.5)
+}
+
+/// Linear light as an RGBM texel: colour over its multiplier, the multiplier in alpha as a share of FALLBACK_RANGE.
+fn rgbm(colour: [f32; 3]) -> [u8; 4] {
+    let peak = colour.iter().fold(0.0f32, |peak, &channel| peak.max(channel)).min(FALLBACK_RANGE);
+    let alpha = ((peak / FALLBACK_RANGE * 255.0).ceil() as u8).max(1);
+    let scale = alpha as f32 / 255.0 * FALLBACK_RANGE;
+    let [r, g, b] = colour.map(|channel| ((channel / scale).clamp(0.0, 1.0) * 255.0).round() as u8);
+    [r, g, b, alpha]
+}
+
+fn half_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = (bits >> 10) & 0x1f;
+    let fraction = (bits & 0x3ff) as f32;
+    sign * match exponent {
+        0 => fraction * (-24f32).exp2(),
+        31 => if fraction == 0.0 { f32::INFINITY } else { f32::NAN },
+        _ => (1.0 + fraction / 1024.0) * (exponent as f32 - 15.0).exp2(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cube_lies_over_its_latitude_longitude_image_as_its_faces_lie_in_unitys_axes() {
+        let halves = |red: f32, green: f32| [red, green, 0.0, 1.0].map(|value: f32| match value {
+            0.0 => 0u16,
+            _ => ((value.log2() as i32 + 15) as u16) << 10,
+        });
+        let face = |red: f32, greens: [f32; 2]| greens.iter().flat_map(|&green| std::iter::repeat_n(halves(red, green), 2)).flat_map(|texel| texel.into_iter().flat_map(u16::to_le_bytes)).collect::<Vec<u8>>();
+        let reds = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+        let faces: [Vec<u8>; 6] = std::array::from_fn(|at| face(reds[at], if at == 4 { [1.0, 0.0] } else { [0.0, 0.0] }));
+        let image = latitude_longitude(&avatar_core::CubeTexture { width: 2, mipmaps: false, faces });
+        let at = |x: u32, y: u32| {
+            let texel = &image.rgba[((y * FALLBACK_WIDTH + x) * 4) as usize..][..4];
+            let range = texel[3] as f32 / 255.0 * FALLBACK_RANGE;
+            [texel[0] as f32 / 255.0 * range, texel[1] as f32 / 255.0 * range]
+        };
+        let close = |[red, green]: [f32; 2], expected: [f32; 2], why: &str| assert!((red - expected[0]).abs() <= 0.02 * expected[0].max(0.1) && (green - expected[1]).abs() <= 0.02, "{why}: {red} {green}, expected {expected:?}");
+        close(at(0, 64), [0.5, 0.0], "glTF +X is Unity's -X face");
+        close(at(128, 64), [0.25, 0.0], "glTF -X is Unity's +X face");
+        close(at(63, 0), [1.0, 0.0], "straight up is +Y");
+        close(at(63, 127), [2.0, 0.0], "straight down is -Y");
+        close(at(63, 42), [4.0, 1.0], "above the horizon toward +Z is the +Z face's first row");
+        close(at(63, 85), [4.0, 0.0], "below it, its last");
+        close(at(192, 64), [8.0, 0.0], "-Z is the last face");
+        let level = (FALLBACK_LEVEL_HEIGHT * FALLBACK_WIDTH * 4) as usize;
+        assert_eq!(image.rgba[..level], image.rgba[6 * level..], "a cube of one level draws it at every blur level");
+    }
 }

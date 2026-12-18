@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -13,8 +15,15 @@ export function developmentConfig(token = process.env.VOICE_DEV_TOKEN?.trim()) {
   return { token, storageKey: `voice.dev.${endpoint_id}`, serviceWorker: false, transferTimeout: 120000 };
 }
 
+// A checkout without the built bundle serves a page whose script never runs, so it would sit at the token prompt.
+function ensureBuilt() {
+  if (['puppet.js', 'lib'].every((built) => existsSync(path.join(root, built)))) return;
+  execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: path.dirname(root), stdio: ['ignore', 'inherit', 'inherit'] });
+}
+
 export async function serveDevelopment({ config, port = 5173 } = {}) {
   config ??= developmentConfig();
+  ensureBuilt();
   const server = http.createServer(async (request, response) => {
     const host = request.headers.host;
     if (host !== `127.0.0.1:${server.address().port}` && host !== `localhost:${server.address().port}`) return response.writeHead(403).end();

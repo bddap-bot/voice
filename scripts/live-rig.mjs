@@ -57,6 +57,8 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   const sourceHashes = { 'test/fixtures/wake-reply/botq_dash_wasm.js': sha256(relayFixture) };
   const capture = { rt: [], frames: [], heard: [], marks: [], levels: [], said: [], playback: [] };
   const consoleErrors = [];
+  const failedLoads = [];
+  const initialStatus = /<span id="status">([^<]*)</.exec(await readFile(path.join(root, 'docs/index.html'), 'utf8'))[1];
   let server, pageUrl, chrome;
   const record = () => writeFile(path.join(outDir, captureFile), JSON.stringify({ ...extra, commit, page: pageUrl, sourceHashes, capture, consoleErrors }, null, 2));
   let drain = async () => {};
@@ -79,9 +81,10 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
         chrome.devtools.call(body ? 'Fetch.fulfillRequest' : 'Fetch.continueRequest', body ? { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }], body: body.toString('base64') } : { requestId }, m.sessionId).catch(() => {});
       }
       else if (m.method === 'Runtime.exceptionThrown') consoleErrors.push({ at: now(), text: m.params.exceptionDetails.exception?.description ?? m.params.exceptionDetails.text });
+      else if (m.method === 'Network.responseReceived' && m.params.response.status >= 400) failedLoads.push(`${m.params.response.status} ${m.params.response.url}`);
       else if (m.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(m.params.type)) consoleErrors.push({ at: now(), text: m.params.args.map((v) => v.value ?? v.description).join(' ') });
     });
-    await call('Page.enable'); await call('Runtime.enable');
+    await call('Page.enable'); await call('Runtime.enable'); await call('Network.enable');
     await call('Fetch.enable', { patterns: [{ urlPattern: `${relayUrl}*` }, { urlPattern: meterUrl }] });
     await call('Page.addScriptToEvaluateOnNewDocument', { source: `
   localStorage.setItem('voice.token', ${JSON.stringify(config.token)});
@@ -196,8 +199,20 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
 
     async function load(url) {
       const ready = readyCount();
+      const navigated = Date.now();
+      const since = now();
+      failedLoads.length = 0;
       await call('Page.navigate', { url });
-      await until("document.querySelector('#puppet')?.getAttribute('aria-disabled')==='false'", 240000, 'page ready');
+      for (;;) {
+        const shown = await evaluate(`JSON.stringify({ fresh: performance.timeOrigin >= ${navigated}, ready: document.querySelector('#puppet')?.getAttribute('aria-disabled') === 'false', status: document.querySelector('#status')?.textContent, failed: document.querySelector('#status')?.classList.contains('err') })`).then(JSON.parse, () => ({}));
+        const waited = Date.now() - navigated;
+        if (waited > 240000) throw new Error(`the page was not ready after 240 s: ${shown.status}`);
+        if (!shown.fresh) { await sleep(100); continue; }
+        if (shown.ready) break;
+        if (shown.failed) throw new Error(`the page did not connect: ${shown.status}`);
+        if (shown.status === initialStatus && waited > 30000) throw new Error(`the page's script never started; failed loads: ${failedLoads.join(', ') || 'none'}; page errors: ${consoleErrors.filter((error) => error.at >= since).map((error) => error.text).join(' | ') || 'none'}`);
+        await sleep(100);
+      }
       mark('page-ready');
       const dl = Date.now() + 300000;
       while (readyCount() <= ready) { await drain(); const failure = capture.heard.find((m) => m.error); if (failure) throw new Error(`spotter: ${failure.error}`); if (Date.now() > dl) throw new Error('spotter never ready'); await sleep(200); }

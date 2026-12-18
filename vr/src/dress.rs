@@ -553,7 +553,21 @@ fn reference_camera(camera: &serde_json::Value) -> Result<Camera, String> {
     let ambient = Vec3::new(constant("unity_SHAr")?, constant("unity_SHAg")?, constant("unity_SHAb")?);
     let size = camera.pointer("/lighting/reflection/size").and_then(serde_json::Value::as_array).ok_or("camera.json: no /lighting/reflection/size")?;
     let scene_cube: [u64; 2] = size.iter().map(serde_json::Value::as_u64).collect::<Option<Vec<_>>>().and_then(|size| size.try_into().ok()).ok_or("camera.json: /lighting/reflection/size is not 2 whole numbers")?;
-    let lights = Lights { key_direction: -from_unity(Vec3::ZERO, turn("/light_euler")?).transform_vector3(Vec3::Z), key_color: Vec3::from(camera_floats(camera, "/lighting/light_color")?), rim_direction: Vec3::Y, rim_color: Vec3::ZERO, sky: ambient, ground: ambient };
+    // A recording older than its record draws what the reference's probe recorded.
+    let (unassigned_reflection, unassigned_cube_map) = match camera.pointer("/lighting/unassigned_cube") {
+        None => (Lights::PAGE.unassigned_reflection, Lights::PAGE.unassigned_cube_map),
+        Some(_) => (Vec3::from(camera_floats(camera, "/lighting/unassigned_cube/decoded")?), glam::Vec4::from(camera_floats(camera, "/lighting/unassigned_cube/sampled")?)),
+    };
+    let lights = Lights {
+        key_direction: -from_unity(Vec3::ZERO, turn("/light_euler")?).transform_vector3(Vec3::Z),
+        key_color: Vec3::from(camera_floats(camera, "/lighting/light_color")?),
+        rim_direction: Vec3::Y,
+        rim_color: Vec3::ZERO,
+        sky: ambient,
+        ground: ambient,
+        unassigned_reflection,
+        unassigned_cube_map,
+    };
     Ok(Camera { view, lights, width, height, background, scene_cube })
 }
 
@@ -627,6 +641,20 @@ mod tests {
         assert_eq!((lights.sky, lights.ground, lights.key_color), (Vec3::new(0.1, 0.3, 0.1), Vec3::new(0.1, 0.3, 0.1), Vec3::new(2.0, 1.0, 0.5)));
         camera["lighting"]["ambient_sh"]["unity_SHAb"] = serde_json::json!([0.1]);
         assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: /lighting/ambient_sh/unity_SHAb is not 4 numbers"));
+    }
+
+    #[test]
+    fn a_camera_records_what_poiyomi_reads_from_a_cube_a_material_names_none_of() {
+        let mut camera = serde_json::json!({ "position": [0.0, 1.5, 1.36], "rotation_euler": [0, 180, 0], "fov_vertical": 12, "width": 512, "height": 512, "background": [0.5, 0.5, 0.5], "light_euler": [40, 160, 0], "lighting": lighting() });
+        let lights = reference_camera(&camera).unwrap().lights;
+        assert_eq!((lights.unassigned_reflection, lights.unassigned_cube_map), (Lights::PAGE.unassigned_reflection, Lights::PAGE.unassigned_cube_map), "a recording without the record reads what the probe recorded");
+        camera["lighting"]["unassigned_cube"] = serde_json::json!({ "size": [1, 1], "mip_levels": 1, "hdr": [1, 1, 0, 0], "sampled": [0.1, 0.2, 0.3, 0.4], "decoded": [0.5, 0.6, 0.7] });
+        let lights = reference_camera(&camera).unwrap().lights;
+        assert_eq!((lights.unassigned_reflection, lights.unassigned_cube_map), (Vec3::new(0.5, 0.6, 0.7), glam::Vec4::new(0.1, 0.2, 0.3, 0.4)));
+        camera["lighting"]["unassigned_cube"]["sampled"] = serde_json::json!([0.1, 0.2, 0.3]);
+        assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: /lighting/unassigned_cube/sampled is not 4 numbers"));
+        camera["lighting"]["unassigned_cube"].as_object_mut().unwrap().remove("decoded");
+        assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: no /lighting/unassigned_cube/decoded"));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use ash::vk::{self, Handle};
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -769,6 +769,10 @@ pub struct Lights {
     pub rim_color: Vec3,
     pub sky: Vec3,
     pub ground: Vec3,
+    /// What Poiyomi's reflection and clear coat read from a fallback cube a material names none of, decoded.
+    pub unassigned_reflection: Vec3,
+    /// What Poiyomi's cube map reads from a cube a material names none of.
+    pub unassigned_cube_map: Vec4,
 }
 
 impl Lights {
@@ -779,12 +783,20 @@ impl Lights {
         rim_color: Vec3::new(0.157, 0.200, 0.764),
         sky: Vec3::new(0.596, 0.681, 0.859),
         ground: Vec3::new(0.0064, 0.0048, 0.0106),
+        // Avatar Workshop's reference records them, in its probe scene as in every other, as `lighting.unassigned_cube`.
+        unassigned_reflection: Vec3::splat(0.216638029),
+        unassigned_cube_map: Vec4::new(0.216638029, 0.216638029, 0.216638029, 0.5019608),
     };
 
     fn shader(&self) -> Shader {
         let constants: String = [("KEY_DIRECTION", self.key_direction), ("KEY_COLOR", self.key_color), ("RIM_DIRECTION", self.rim_direction), ("RIM_COLOR", self.rim_color), ("SKY", self.sky), ("GROUND", self.ground)]
             .map(|(name, light)| format!("const {name} = vec3<f32>({:?}, {:?}, {:?});\n", light.x, light.y, light.z)).concat();
-        Shader::parse(&(constants + include_str!("../shaders/avatar.wgsl")))
+        let (reflection, cube_map) = (self.unassigned_reflection, self.unassigned_cube_map);
+        let unassigned = format!(
+            "const UNASSIGNED_REFLECTION = vec3<f32>({:?}, {:?}, {:?});\nconst UNASSIGNED_CUBE_MAP = vec4<f32>({:?}, {:?}, {:?}, {:?});\n",
+            reflection.x, reflection.y, reflection.z, cube_map.x, cube_map.y, cube_map.z, cube_map.w
+        );
+        Shader::parse(&(constants + &unassigned + include_str!("../shaders/avatar.wgsl")))
     }
 }
 
@@ -2644,6 +2656,11 @@ mod tests {
     /// it draws the same but for what its model space reaches. `normal` is a corner's normal there by its x.
     #[allow(clippy::too_many_arguments)]
     fn coat_drawn(rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, cubes: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
+        shader_drawn(AVATAR_SHADER.clone(), rgba, look, matcaps, clearcoat_maps, cubes, turn, normal)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shader_drawn(shader: std::sync::Arc<Shader>, rgba: [u8; 4], look: crate::vrm::expressions::Look, matcaps: Vec<crate::vrm::Image>, clearcoat_maps: Vec<crate::vrm::Image>, cubes: Vec<crate::vrm::Image>, turn: Quat, normal: fn(f32) -> Vec3) -> ([u8; 4], [u8; 4], bool) {
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let corners = [[-1.0, 0.0], [0.0, 0.0], [0.0, 1.0], [-1.0, 1.0], [0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
         let position = builder.accessor("VEC3", &corners.iter().flat_map(|&[x, y]| (turn.inverse() * Vec3::new(x, y, 0.0)).to_array()).collect::<Vec<_>>());
@@ -2672,7 +2689,7 @@ mod tests {
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
         let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT)) * Mat4::from_quat(turn);
-        let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();
+        let mut renderer = Renderer::shaded(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT, shader).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         let eyes = [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None];
         let mut capture = |skinned: &Skinned, seconds: f64| {
@@ -3101,9 +3118,14 @@ mod tests {
         let close = |drawn: [u8; 4], expected: [f32; 3], why: &str| assert!(drawn[..3].iter().zip(expected).all(|(&a, b)| (a as f32 - b).abs() <= 2.0), "{why}: {drawn:?}, expected {expected:?}");
         let plain = drawn(None);
         close(drawn(Some(brdf([0.0, 1.0, 0.0, 0.0], [1.0; 3]))), plain.map(f32::from)[..3].try_into().unwrap(), "a surface neither reflecting nor highlighted draws as one without");
-        // Unity's grey cube, met square on: a metal's reflectance is its albedo and it keeps none of its light.
-        close(drawn(Some(brdf([1.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(0.2140), 0.0, 0.0], "a smooth red metal reflects the grey cube in red alone");
-        let reflected = 0.04 * 0.2140;
+        // The cube Unity hands a material naming none, met square on: a metal's reflectance is its albedo and it keeps none of its light.
+        close(drawn(Some(brdf([1.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(Lights::PAGE.unassigned_reflection.x), 0.0, 0.0], "a smooth red metal reflects the unassigned cube in red alone");
+        let mut look = looks_test::look();
+        look.brdf = Some(brdf([1.0, 1.0, 1.0, 0.0], [1.0; 3]));
+        let dark = Lights { unassigned_reflection: Vec3::ZERO, ..Lights::PAGE };
+        let (unreflected, _, _) = shader_drawn(std::sync::Arc::new(dark.shader()), [255, 0, 0, 255], look, Vec::new(), Vec::new(), Vec::new(), Quat::IDENTITY, |_| Vec3::Z);
+        close(unreflected, [0.0; 3], "and reflects the unassigned cube the lights hand it");
+        let reflected = 0.04 * Lights::PAGE.unassigned_reflection.x;
         close(drawn(Some(brdf([0.0, 1.0, 1.0, 0.0], [1.0; 3]))), [encode(decode(plain[0]) * 0.96 + reflected), encode(reflected), encode(reflected)], "a dielectric keeps 96% of its light and reflects 4% of the cube");
         let lit = drawn(Some(brdf([0.0, 0.3, 0.0, 4.0], [0.0, 1.0, 0.0])));
         assert!(lit[1] > plain[1] + 8 && lit[0].abs_diff(plain[0]) <= 1 && lit[2].abs_diff(plain[2]) <= 1, "a green-tinted highlight of the key light adds green alone: {lit:?} over {plain:?}");
@@ -3117,7 +3139,7 @@ mod tests {
         let glanced = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Exposed { exposure_occlusion: 4.0 });
         close(glanced, [encode(decode(plain[0]) * 0.96 + reflected * seen), encode(reflected * seen), encode(reflected * seen)], "and dims its reflection under a key light below its exposure occlusion");
         let unfresnelled = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Fresnel { front: 0.0, back: 1.0 });
-        close(unfresnelled, [encode(decode(plain[0]) * 0.96 + 0.2140), encode(0.2140), encode(0.2140)], "a shader up to 9.1 whose Fresnel takes a front face none of the way reflects the whole cube there");
+        close(unfresnelled, [encode(decode(plain[0]) * 0.96 + Lights::PAGE.unassigned_reflection.x), encode(Lights::PAGE.unassigned_reflection.x), encode(Lights::PAGE.unassigned_reflection.x)], "a shader up to 9.1 whose Fresnel takes a front face none of the way reflects the whole cube there");
         let fresnelled = formed([0.0, 1.0, 1.0, 0.0], BrdfForm::Fresnel { front: 1.0, back: 0.0 });
         close(fresnelled, [encode(decode(plain[0]) * 0.96 + reflected), encode(reflected), encode(reflected)], "and all of the way reflects the dielectric's 4% square on");
     }
@@ -3160,7 +3182,12 @@ mod tests {
         let dark = drawn(black, None, Quat::IDENTITY);
         let over_black = |blend: CubeBlend| drawn(black, Some(cube_map(None, CubeDirection::Reflection, blend, 1.0, 0.0)), Quat::IDENTITY);
         let (replaced, multiplied) = (over_black(CubeBlend::Replace), over_black(CubeBlend::Multiply));
-        assert!(replaced[..3].iter().zip(&dark[..3]).all(|(&a, &b)| a > b + 8), "replacing black by half Poiyomi's grey lights it: {replaced:?} over {dark:?}");
+        assert!(replaced[..3].iter().zip(&dark[..3]).all(|(&a, &b)| a > b + 8), "replacing black by the unassigned cube lights it: {replaced:?} over {dark:?}");
+        let unlaid = Lights { unassigned_cube_map: Vec4::new(1.0, 1.0, 1.0, 0.0), ..Lights::PAGE };
+        let mut look = looks_test::look();
+        look.cube_map = Some(cube_map(None, CubeDirection::Reflection, CubeBlend::Replace, 1.0, 0.0));
+        let (transparent, _, _) = shader_drawn(std::sync::Arc::new(unlaid.shader()), black, look, Vec::new(), Vec::new(), cubes.clone(), Quat::IDENTITY, |_| Vec3::Z);
+        assert!(transparent.iter().zip(dark).all(|(&a, b)| a.abs_diff(b) <= 1), "the unassigned cube is laid at the alpha the lights hand it: {transparent:?} over {dark:?}");
         assert!(multiplied.iter().zip(dark).all(|(&a, b)| a.abs_diff(b) <= 1), "multiplying black leaves it black: {multiplied:?}");
         let white = drawn([255; 4], None, Quat::IDENTITY);
         assert!(drawn([255; 4], Some(cube_map(None, CubeDirection::Reflection, CubeBlend::Multiply, 1.0, 0.0)), Quat::IDENTITY)[0] < white[0], "and dims white");
@@ -3258,8 +3285,8 @@ mod tests {
             (0.5, OFF, None, 0.0, Some(0), false, lit(), Quat::IDENTITY, facing, old(1, false, 0.5), "a half-smooth coat mixes the two levels about its roughness"),
             (0.0, OFF, None, 0.0, Some(0), false, lit(), Quat::IDENTITY, facing, old(1, false, 0.0), "a rough coat reflects the blurriest level"),
             (1.5, OFF, None, 0.0, Some(0), false, lit(), Quat::IDENTITY, facing, old(1, false, 1.5), "a smoothness past one stays on the sharpest level"),
-            (1.0, OFF, None, 0.0, None, false, lit(), Quat::IDENTITY, facing, [0.2140; 3], "a coat without a fallback reflects Unity's grey cube"),
-            (1.0, OFF, None, 0.0, None, true, flat(), Quat::IDENTITY, facing, flat_light.map(|light| 0.2140 * light), "a lit fallback takes the light the albedo is multiplied by"),
+            (1.0, OFF, None, 0.0, None, false, lit(), Quat::IDENTITY, facing, [Lights::PAGE.unassigned_reflection.x; 3], "a coat without a fallback reflects the unassigned cube"),
+            (1.0, OFF, None, 0.0, None, true, flat(), Quat::IDENTITY, facing, flat_light.map(|light| Lights::PAGE.unassigned_reflection.x * light), "a lit fallback takes the light the albedo is multiplied by"),
             (1.0, WIDENING, None, 0.0, Some(0), false, lit(), Quat::IDENTITY, bent, reflected(1, false, 1.0, WIDENING, bent, None, 0.0), "a smooth coat without a Fresnel strength stays sharp over a bend"),
             (1.0, WIDENING, Some(1.0), 0.0, Some(0), false, lit(), Quat::IDENTITY, bent, reflected(1, false, 1.0, WIDENING, bent, Some(1.0), 0.0), "with one, the bend blurs it by its widened roughness"),
             (1.0, WIDENING, Some(1.0), 0.0, Some(0), false, lit(), Quat::IDENTITY, facing, reflected(1, false, 1.0, WIDENING, facing, Some(1.0), 0.0), "and a flat surface stays sharp"),

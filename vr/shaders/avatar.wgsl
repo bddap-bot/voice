@@ -648,8 +648,6 @@ fn pow5(x: f32) -> f32 {
 // expressions::FALLBACK_LEVELS and FALLBACK_LEVEL_HEIGHT.
 const FALLBACK_LEVELS = 7.0;
 const FALLBACK_LEVEL_HEIGHT = 128.0;
-// Unity's default cube, which a coat without a fallback reflects: sRGB 0.5.
-const DEFAULT_CUBE = vec3<f32>(0.2140);
 const PI = 3.14159265359;
 
 // Rows are clamped half a texel inside the level so filtering never reads its neighbour.
@@ -659,7 +657,7 @@ fn fallback_level(layer: i32, u: f32, v: f32, level: f32) -> vec3<f32> {
 }
 
 fn fallback(layer: i32, direction: vec3<f32>, roughness: f32) -> vec3<f32> {
-    if layer < 0 { return DEFAULT_CUBE; }
+    if layer < 0 { return UNASSIGNED_REFLECTION; }
     let lod = clamp(roughness * (FALLBACK_LEVELS - 1.0), 0.0, FALLBACK_LEVELS - 1.0);
     // Straight up or down every longitude is the same texel, and atan2 of two zeros is none of them.
     let u = select(0.5 - atan2(direction.z, -direction.x) / (2.0 * PI), 0.0, abs(direction.y) > 0.999999);
@@ -721,8 +719,6 @@ const BRDF_EXPOSED = 2u;
 // Unity's linear dielectric reflectance at normal incidence, and the share of the albedo a dielectric keeps.
 const DIELECTRIC_LINEAR = 0.04;
 const DIELECTRIC_KEPT = 0.96;
-// The cube Poiyomi's cube map reads where it names no cubemap.
-const CUBE_MAP_GREY = vec4<f32>(vec3<f32>(0.21763764082), 0.5);
 
 // Poiyomi's Reflections & Specular over `albedo`: the key light's highlight and the cube's reflection, added to the
 // light, and the share of the albedo's light a reflecting surface keeps.
@@ -758,7 +754,7 @@ fn brdf(at: u32, front: bool, look: u32, material: Material, uv: vec2<f32>, grad
 fn cube_map(look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec4<f32> {
     let layer = looks[look].cube_map;
     let direction = select(select(normal, reflect(-view, normal), layer.direction == 1u), -view, layer.direction == 0u);
-    var sampled = CUBE_MAP_GREY;
+    var sampled = UNASSIGNED_CUBE_MAP;
     if layer.cube >= 0 {
         sampled = vec4<f32>(fallback(layer.cube, in_model(direction), layer.lod / (FALLBACK_LEVELS - 1.0)), 1.0);
     }

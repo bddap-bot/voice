@@ -158,7 +158,7 @@ pub struct ClearCoat {
     /// Its place in `Looks::clearcoat_maps`, read through the mesh's second UV; a place past the maps reads as none.
     pub map: Option<usize>,
     /// Its place in `Looks::cubes`, the cubemap it reflects where the scene has no reflection probe; none, or
-    /// a place past them, reflects Unity's default grey cube.
+    /// a place past them, reflects the cube Unity hands a material that names none.
     pub fallback: Option<usize>,
     /// Whether the fallback's reflection is lit as the material's albedo is.
     pub lit_fallback: bool,
@@ -177,7 +177,7 @@ pub struct Brdf {
     /// Filament's geometric specular antialiasing's variance and threshold, where it is on.
     pub gsaa: Option<[f32; 2]>,
     /// Its place in `Looks::cubes`, the cubemap it reflects where the scene's own is under two texels or
-    /// `reflects_scene` is off; none reflects Unity's default grey cube.
+    /// `reflects_scene` is off; none reflects the cube Unity hands a material that names none.
     pub cube: Option<usize>,
     /// Whether the reflection is lit as the material's albedo is.
     pub lit_cube: bool,
@@ -222,7 +222,7 @@ pub enum CubeBlend {
 #[derive(Clone, Debug, PartialEq)]
 pub struct CubeMap {
     pub color: [f32; 3],
-    /// Its place in `Looks::cubes`; none is the grey Poiyomi draws for a cube map without a texture, at half alpha.
+    /// Its place in `Looks::cubes`; none reads the cube Unity hands a material that names none.
     pub cube: Option<usize>,
     pub lod: f32,
     pub direction: CubeDirection,

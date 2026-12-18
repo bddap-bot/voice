@@ -85,6 +85,7 @@ impl Shading {
             ("audio_link_reached", features.audio_link as u8 as f64),
             ("flat_reached", features.flat as u8 as f64),
             ("ramp_reached", features.ramp as u8 as f64),
+            ("multilayer_reached", features.multilayer as u8 as f64),
             ("untinted_reached", untinted as u8 as f64),
             ("brdf_reached", features.brdf as u8 as f64),
             ("cube_map_reached", features.cube_map as u8 as f64),
@@ -324,6 +325,47 @@ struct LookData {
     brdf: BrdfData,
     cube_map: CubeMapData,
     heard: HeardData,
+    multilayer: MultilayerData,
+}
+
+/// Each layer's tint and weight in `tints`, the first's weight unread.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MultilayerData {
+    tints: [[f32; 4]; 3],
+    edge: [f32; 3],
+    edge_range: f32,
+    borders: [f32; 3],
+    main: f32,
+    blurs: [f32; 3],
+    strength: f32,
+    ignore_ambient: f32,
+    environment: f32,
+    nonlinear: u32,
+    on: u32,
+    eased: u32,
+    pad: [u32; 3],
+}
+
+fn multilayer_data(shadow: &crate::vrm::expressions::Multilayer) -> MultilayerData {
+    let [second, third] = shadow.deeper.each_ref().map(Option::as_ref);
+    let tint = |layer: Option<&crate::vrm::expressions::ShadowLayer>| layer.map_or([0.0; 4], |layer| [layer.tint[0], layer.tint[1], layer.tint[2], layer.weight]);
+    let [t0, t1, t2] = shadow.tint;
+    MultilayerData {
+        tints: [[t0, t1, t2, 1.0], tint(second), tint(third)],
+        edge: shadow.edge.as_ref().map_or([0.0; 3], |edge| edge.color),
+        edge_range: shadow.edge.as_ref().map_or(0.0, |edge| edge.range),
+        borders: [shadow.border, second.map_or(0.0, |layer| layer.border), third.map_or(0.0, |layer| layer.border)],
+        main: shadow.main,
+        blurs: [shadow.blur, second.map_or(0.0, |layer| layer.blur), third.map_or(0.0, |layer| layer.blur)],
+        strength: shadow.strength,
+        ignore_ambient: shadow.ignore_ambient,
+        environment: shadow.environment,
+        nonlinear: shadow.nonlinear as u32,
+        on: 1,
+        eased: shadow.eased as u32,
+        pad: [0; 3],
+    }
 }
 
 #[repr(C)]
@@ -398,6 +440,7 @@ fn heard_data(heard: &crate::vrm::expressions::AudioLink) -> HeardData {
 const _: () = assert!(avatar_core::audio_link::WIDTH == 128 && avatar_core::audio_link::TEXELS == 4096, "avatar.wgsl's AudioLinkTexture");
 const _: () = assert!(crate::audio::RATE == avatar_core::audio_link::RATE, "AudioLink's bins and time constants assume its rate");
 const _: () = assert!(std::mem::size_of::<HeardData>() % 16 == 0 && std::mem::offset_of!(LookData, heard) % 16 == 0 && std::mem::offset_of!(HeardData, overrides) == 32 && std::mem::offset_of!(HeardData, matcap_alpha) == 104);
+const _: () = assert!(std::mem::size_of::<MultilayerData>() == 128 && std::mem::offset_of!(LookData, multilayer) % 16 == 0);
 const _: () = assert!(std::mem::size_of::<LookData>() % 16 == 0 && std::mem::offset_of!(LookData, edge_color) % 16 == 0 && std::mem::offset_of!(LookData, rim_color) % 16 == 0 && std::mem::offset_of!(LookData, matcaps) % 16 == 0 && std::mem::offset_of!(LookData, coat) % 16 == 0 && std::mem::offset_of!(CoatData, gsaa) % 8 == 0 && std::mem::offset_of!(LookData, brdf) % 16 == 0 && std::mem::offset_of!(LookData, cube_map) % 16 == 0 && std::mem::size_of::<BrdfData>() == 96 && std::mem::size_of::<CubeMapData>() == 48);
 
 /// The points a ramp-lit look's ramp is held at, as many as the avatar shader reads.
@@ -431,7 +474,7 @@ fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_la
     let emission = look.emission.as_ref();
     let shadow = match &look.lighting {
         Lighting::Flat { shadow, .. } => shadow.as_ref(),
-        Lighting::Lit { .. } => None,
+        Lighting::Lit { .. } | Lighting::Multilayer { .. } => None,
     };
     let second = shadow.and_then(|shadow| shadow.second.as_ref());
     let edge = shadow.and_then(|shadow| shadow.edge.as_ref());
@@ -454,7 +497,7 @@ fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_la
         emission_theme: emission.and_then(|emission| emission.theme).map_or(-1, |slot| slot as i32),
         flat: features.flat as u32,
         light_cap: match look.lighting {
-            Lighting::Flat { cap: Some(cap), .. } | Lighting::Lit { ramp: Some(_), cap: Some(cap), .. } => cap,
+            Lighting::Flat { cap: Some(cap), .. } | Lighting::Lit { ramp: Some(_), cap: Some(cap), .. } | Lighting::Multilayer { cap: Some(cap), .. } => cap,
             _ => f32::MAX,
         },
         ramp: match &look.lighting {
@@ -562,6 +605,10 @@ fn look_data(look: &crate::vrm::expressions::Look, places: &[Place], rim_tint_la
             pad: 0,
         }),
         heard: look.audio_link.as_ref().map_or_else(HeardData::default, heard_data),
+        multilayer: match &look.lighting {
+            Lighting::Multilayer { shadow, .. } => multilayer_data(shadow),
+            _ => MultilayerData::default(),
+        },
     }
 }
 
@@ -2763,6 +2810,50 @@ mod tests {
     }
 
     #[test]
+    fn a_multilayer_material_turns_from_the_key_light_to_its_tint_by_its_shadow_strength() {
+        use crate::vrm::expressions::{Lighting, Multilayer, ShadowEdge, ShadowLayer};
+        let plain = Multilayer { eased: false, tint: [0.5, 0.25, 1.0], border: 0.5, blur: 0.1, deeper: [None, None], main: 0.0, edge: None, ignore_ambient: 1.0, environment: 0.0, strength: 1.0, nonlinear: true };
+        let drawn = |shadow: Multilayer| {
+            let mut look = looks_test::look();
+            look.lighting = Lighting::Multilayer { cap: Some(1.0), shadow };
+            faces_drawn([128, 64, 32, 255], look, [[0.4685, 0.7496, 0.5622], [-0.4685, -0.7496, 0.5622]], Faces::default())
+        };
+        let linear = |c: u8| ((c as f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+        let srgb = |value: f32| ((1.055 * value.powf(1.0 / 2.4) - 0.055) * 255.0).round() as u8;
+        let lit_by = |light: [f32; 3]| [0, 1, 2].map(|k| srgb(linear([128, 64, 32][k]) * light[k]));
+        let near = |drawn: [u8; 4], expected: [u8; 3]| drawn[..3].iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 2);
+        let [lit, dark] = drawn(plain.clone());
+        assert!(near(lit, [128, 64, 32]), "the side facing the key light draws the albedo under the capped light: {lit:?}");
+        assert!(near(dark, lit_by([0.5, 0.25, 1.0])), "the side turned from it draws the albedo lit by the tint: {dark:?}");
+        let [_, half] = drawn(Multilayer { strength: 0.5, ..plain.clone() });
+        assert!(near(half, lit_by([0.75, 0.625, 1.0])), "shadow strength takes the tint that far: {half:?}");
+        let [_, second] = drawn(Multilayer { deeper: [Some(ShadowLayer { tint: [1.0, 0.0, 0.5], weight: 0.5, border: 0.5, blur: 0.3 }), None], ..plain.clone() });
+        assert!(near(second, lit_by([0.75, 0.125, 0.75])), "past its border a deeper layer takes the tint by its weight: {second:?}");
+        let [_, based] = drawn(Multilayer { main: 1.0, ..plain.clone() });
+        let tinted = [0, 1, 2].map(|k| linear([128, 64, 32][k]) * [0.5, 0.25, 1.0][k]);
+        assert!(near(based, lit_by(tinted)), "base colour blend tints the shadow by the albedo: {based:?}");
+        let [_, edged] = drawn(Multilayer { edge: Some(ShadowEdge { color: [1.0, 0.0, 0.0], range: 1.0 }), ..plain.clone() });
+        let toward = (0.5 + 0.5 * Vec3::new(-0.4685, -0.7496, 0.5622).normalize().dot(Vec3::new(0.4685, 0.7496, 0.5622).normalize())) / 0.55;
+        let lifted = 0.5 + 0.5 * toward * toward * (3.0 - 2.0 * toward);
+        assert!(near(edged, lit_by([lifted, 0.25, 1.0])), "the border colour lifts the tint towards white across the widened border: {edged:?} against {lifted}");
+        let [lit_linear, dark_linear] = drawn(Multilayer { nonlinear: false, ..plain.clone() });
+        assert!(near(lit_linear, [128, 64, 32]) && near(dark_linear, lit_by([0.5, 0.25, 1.0])), "a linear border reaches the same ends: {lit_linear:?} {dark_linear:?}");
+        let [lit_eased, dark_eased] = drawn(Multilayer { eased: true, border: 0.25, blur: 0.02, ..plain.clone() });
+        let [_, dark_plain] = drawn(Multilayer { border: 0.25, blur: 0.02, ..plain.clone() });
+        assert!(near(lit_eased, [128, 64, 32]) && near(dark_eased, lit_by([0.5, 0.25, 1.0])) && near(dark_plain, [128, 64, 32]), "an eased light map falls below a border the half-Lambert term clears: {dark_eased:?} {dark_plain:?}");
+        let [_, third] = drawn(Multilayer { deeper: [None, Some(ShadowLayer { tint: [0.0, 1.0, 0.0], weight: 1.0, border: 0.5, blur: 0.1 })], ..plain.clone() });
+        assert!(near(third, lit_by([0.0, 1.0, 0.0])), "the third layer takes the tint past its border: {third:?}");
+        let [_, short] = drawn(Multilayer { deeper: [Some(ShadowLayer { tint: [1.0, 0.0, 0.5], weight: 1.0, border: 0.1, blur: 0.02 }), None], ..plain.clone() });
+        assert!(near(short, lit_by([0.5, 0.25, 1.0])), "a deeper layer short of its own border leaves the tint: {short:?}");
+        let ambient = (Lights::PAGE.sky + Lights::PAGE.ground) * 0.5;
+        let [_, dim] = drawn(Multilayer { ignore_ambient: 0.0, ..plain.clone() });
+        assert!(near(dim, lit_by([0.5 * ambient.x, 0.25 * ambient.y, ambient.z])), "a shadow ignoring no ambient light is lit by it: {dim:?}");
+        let [_, surround] = drawn(Multilayer { ignore_ambient: 0.0, environment: 1.0, ..plain });
+        let towards = [0.5 * ambient.x, 0.25 * ambient.y, ambient.z].iter().zip(ambient.to_array()).map(|(shade, by)| shade + (1.0 - shade) * by).collect::<Vec<_>>();
+        assert!(near(surround, lit_by([towards[0], towards[1], towards[2]])), "env strength moves the shadow towards the light by the ambient light: {surround:?}");
+    }
+
+    #[test]
     fn a_shade_keeps_of_what_a_decal_makes_of_the_albedo_the_share_it_keeps_of_each_channel() {
         use crate::vrm::expressions::{Decal, DecalBlend, Lighting, SecondShadow, Shadow};
         const ALBEDO: [u8; 3] = [230, 128, 0];
@@ -3197,7 +3288,7 @@ mod tests {
 
     #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
-        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, coat: true, brdf: true, cube_map: true };
+        let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, multilayer: true, coat: true, brdf: true, cube_map: true };
         for shading in [Shading::default(), Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false }, Shading { outline_unlit: true, ..Shading::default() }] {
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Vertex, "coated_vertex"), (naga::ShaderStage::Fragment, "depth"), (naga::ShaderStage::Fragment, "fragment"), (naga::ShaderStage::Fragment, "cutout"), (naga::ShaderStage::Fragment, "coated_fragment"), (naga::ShaderStage::Fragment, "coated_cutout")] {
                 AVATAR_SHADER.spirv(stage, entry, &shading.constants()).unwrap();

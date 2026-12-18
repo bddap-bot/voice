@@ -330,6 +330,7 @@ pub struct Features {
     pub audio_link: bool,
     pub flat: bool,
     pub ramp: bool,
+    pub multilayer: bool,
     pub coat: bool,
     pub brdf: bool,
     pub cube_map: bool,
@@ -339,7 +340,7 @@ impl Features {
     pub fn of(look: &expressions::Look) -> Features {
         let shadow = match &look.lighting {
             expressions::Lighting::Flat { shadow, .. } => shadow.as_ref(),
-            expressions::Lighting::Lit { .. } => None,
+            expressions::Lighting::Lit { .. } | expressions::Lighting::Multilayer { .. } => None,
         };
         let slots = |present: [bool; 4]| present.iter().enumerate().fold(0, |bits, (slot, &on)| bits | (on as u32) << slot);
         Features {
@@ -353,6 +354,7 @@ impl Features {
             audio_link: look.audio_link.is_some(),
             flat: matches!(look.lighting, expressions::Lighting::Flat { .. }),
             ramp: matches!(&look.lighting, expressions::Lighting::Lit { ramp: Some(ramp), .. } if ramp.len() >= 2),
+            multilayer: matches!(look.lighting, expressions::Lighting::Multilayer { .. }),
             coat: look.clearcoat.is_some(),
             brdf: look.brdf.is_some(),
             cube_map: look.cube_map.is_some(),
@@ -376,6 +378,7 @@ impl std::ops::BitOr for Features {
             audio_link: self.audio_link || other.audio_link,
             flat: self.flat || other.flat,
             ramp: self.ramp || other.ramp,
+            multilayer: self.multilayer || other.multilayer,
             coat: self.coat || other.coat,
             brdf: self.brdf || other.brdf,
             cube_map: self.cube_map || other.cube_map,
@@ -2604,6 +2607,56 @@ pub mod tests {
         let poiyomi_at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
         let features = skinned.draws.iter().find(|draw| draw.material == poiyomi_at).unwrap().features;
         assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
+    }
+
+    #[test]
+    fn a_tinted_multilayer_poiyomi_record_draws_its_shadow_layers() {
+        use expressions::{Lighting, Multilayer, ShadowEdge, ShadowLayer};
+        let lighting_of = |edit: &dyn Fn(&mut Value)| {
+            let bytes = exporter_edited(|avatar| {
+                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
+                let record = &mut avatar["materials"][poiyomi];
+                let properties = &mut record["properties"];
+                for (name, value) in [("_LightingMode", 1.0), ("_ShadowStrength", 0.6), ("_LightingIgnoreAmbientColor", 0.0), ("_ShadowBorderRange", 0.05), ("_ShadowMainStrength", 0.3), ("_ShadowEnvStrength", 0.2)] {
+                    properties[name] = serde_json::json!({"float": value});
+                }
+                properties["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 1.0]});
+                properties["_Shadow2ndColor"] = serde_json::json!({"color": [1.0, 0.0, 0.0, 0.5]});
+                properties["_ShadowBorderColor"] = serde_json::json!({"color": [1.0, 1.0, 0.0, 0.5]});
+                edit(record);
+            });
+            let avatar = avatar_core::read(&bytes).unwrap().model;
+            let model = Model::parse(&bytes).unwrap();
+            let at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
+            model.materials[at].own.map(|own| model.looks.as_ref().unwrap().materials[own.look].lighting.clone())
+        };
+        let grey = srgb_to_linear(0.5);
+        let expected = Lighting::Multilayer {
+            cap: Some(1.0),
+            shadow: Multilayer {
+                eased: true,
+                tint: [grey; 3],
+                border: 0.5,
+                blur: 0.1,
+                deeper: [Some(ShadowLayer { tint: [1.0, 0.0, 0.0], weight: 0.5, border: 0.5, blur: 0.3 }), None],
+                main: 0.3,
+                edge: Some(ShadowEdge { color: [0.5, 0.5, 0.0], range: 0.05 }),
+                ignore_ambient: 0.0,
+                environment: 0.2,
+                strength: 0.6,
+                nonlinear: true,
+            },
+        };
+        assert_eq!(lighting_of(&|_| {}), Some(expected), "its layers in linear light, the border colour by its alpha, at the shader's defaults where unset");
+        assert_eq!(lighting_of(&|record| record["properties"]["_LightingColorMode"] = serde_json::json!({"float": 1.0})), None, "a light colour mode other than Poiyomi's own is lit by angle with no look");
+        assert!(matches!(lighting_of(&|record| record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 1.0})), Some(Lighting::Multilayer { shadow: Multilayer { eased: false, .. }, .. })), "a normalized light map is the half-Lambert term itself");
+        assert_eq!(lighting_of(&|record| record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 2.0})), None, "a saturated light map is not drawn as layers");
+        let later = |record: &mut Value| record["declared"]["_ShadowNormalStrength"] = serde_json::json!({"float": 1.0});
+        assert!(matches!(lighting_of(&later), Some(Lighting::Multilayer { shadow: Multilayer { eased: false, .. }, .. })), "a shader that blends each layer's normal steps its borders over the half-Lambert term");
+        assert!(matches!(lighting_of(&|record| { later(record); record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 2.0}) }), Some(Lighting::Multilayer { .. })), "and reads no light map");
+        assert_eq!(lighting_of(&|record| { later(record); record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 4.0}) }), None, "unless it is a signed distance field's");
+        assert!(matches!(lighting_of(&|record| record["properties"]["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 0.0]})), Some(Lighting::Multilayer { shadow: Multilayer { tint: [1.0, 1.0, 1.0], .. }, .. })), "a first colour with no alpha tints white");
+        assert_eq!(lighting_of(&|record| record["properties"]["_ShadowStrength"] = serde_json::json!({"float": 0.0})), Some(Lighting::Flat { cap: Some(1.0), shadow: None }), "no shadow strength lights it flat");
     }
 
     #[test]

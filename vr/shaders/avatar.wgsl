@@ -176,6 +176,21 @@ struct Look {
     brdf: Brdf,
     cube_map: CubeMap,
     heard: Heard,
+    multilayer: Multilayer,
+}
+struct Multilayer {
+    tints: array<vec4<f32>, 3>,
+    edge: vec3<f32>,
+    edge_range: f32,
+    borders: vec3<f32>,
+    main: f32,
+    blurs: vec3<f32>,
+    strength: f32,
+    ignore_ambient: f32,
+    environment: f32,
+    nonlinear: u32,
+    on: u32,
+    eased: u32,
 }
 struct Term {
     range: vec2<f32>,
@@ -434,6 +449,7 @@ override emission_reached: bool;
 override audio_link_reached: bool;
 override flat_reached: bool;
 override ramp_reached: bool;
+override multilayer_reached: bool;
 override untinted_reached: bool;
 override brdf_reached: bool;
 override cube_map_reached: bool;
@@ -699,8 +715,8 @@ fn in_model(direction: vec3<f32>) -> vec3<f32> {
 
 // The light Poiyomi lights a reflection by where it is lit as the albedo: that of a white albedo shaded by the material's
 // shade colour.
-fn albedo_light(material: Material, look: u32, normal: vec3<f32>, at: u32) -> vec3<f32> {
-    return lighting(material, look, normal, toon(material, normal, KEY_DIRECTION), vec3<f32>(1.0), material.shade, value(at, LIGHT_ADD, 0u, looks[look].light_add));
+fn albedo_light(material: Material, look: u32, normal: vec3<f32>, at: u32, width: f32) -> vec3<f32> {
+    return lighting(material, look, normal, toon(material, normal, KEY_DIRECTION), vec3<f32>(1.0), material.shade, value(at, LIGHT_ADD, 0u, looks[look].light_add), width);
 }
 
 // Poiyomi's exposure occlusion: a reflection at `rough` seen at a glance dims where the key light is below
@@ -722,7 +738,7 @@ const DIELECTRIC_KEPT = 0.96;
 
 // Poiyomi's Reflections & Specular over `albedo`: the key light's highlight and the cube's reflection, added to the
 // light, and the share of the albedo's light a reflecting surface keeps.
-fn brdf(at: u32, front: bool, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>) -> vec4<f32> {
+fn brdf(at: u32, front: bool, look: u32, material: Material, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>, width: f32) -> vec4<f32> {
     let layer = looks[look].brdf;
     var levels = layer.levels * textureSampleGrad(brdf_map, texture_sampler, uv, gradient[0], gradient[1]);
     levels = mix(levels, 1.0 - levels, layer.inverts);
@@ -735,7 +751,7 @@ fn brdf(at: u32, front: bool, look: u32, material: Material, uv: vec2<f32>, grad
     let highlight = key_highlight(normal, view, rough, specular) * select(1.0, 1.0 / PI, exposed) * levels.w * layer.specular_tint * occlusion;
     var environment = fallback(layer.cube, in_model(reflect(-view, normal)), select(perceptual * (1.7 - 0.7 * perceptual), widened, exposed));
     if layer.lit_cube != 0u {
-        environment *= albedo_light(material, look, normal, at);
+        environment *= albedo_light(material, look, normal, at, width);
     }
     let nv = saturate(dot(normal, view));
     var grazing = mix(specular, specular + mix(specular, vec3<f32>(1.0), 0.5) * 0.5, pow5(1.0 - nv));
@@ -772,7 +788,7 @@ fn cube_blend(base: vec3<f32>, layer: CubeMap, cube: vec4<f32>) -> vec3<f32> {
 }
 
 // Poiyomi's clear coat in a scene without a reflection probe, which the overlay's always is.
-fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>) -> vec3<f32> {
+fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, width: f32) -> vec3<f32> {
     let layer = looks[look].coat;
     if layer.on == 0u { return vec3<f32>(0.0); }
     var levels = layer.levels;
@@ -798,7 +814,7 @@ fn coat(at: u32, look: u32, uv: vec2<f32>, gradient: mat2x2<f32>, normal: vec3<f
     }
     var environment = fallback(layer.fallback, reflected, roughness);
     if layer.lit_fallback != 0u {
-        environment *= albedo_light(materials[draw.material], look, normal, at);
+        environment *= albedo_light(materials[draw.material], look, normal, at, width);
     }
     let reflection = environment / (rough * rough + 1.0) * mirror * layer.reflection_tint * levels.z;
     return saturate((highlight + reflection) * levels.x);
@@ -845,7 +861,7 @@ fn coated(input: CoatedVarying, front: bool) -> vec4<f32> {
     let at = facing(plain, front);
     let du = dpdx(at.normal);
     let dv = dpdy(at.normal);
-    return shaded(plain, at, coat(input.surface, at.look, input.coat_uv, gradient, at.normal, dot(du, du) + dot(dv, dv), at.view));
+    return shaded(plain, at, coat(input.surface, at.look, input.coat_uv, gradient, at.normal, dot(du, du) + dot(dv, dv), at.view, at.toward_width));
 }
 
 fn covered(input: Varying) -> f32 {
@@ -862,6 +878,8 @@ struct Facing {
     normal: vec3<f32>,
     view: vec3<f32>,
     front: bool,
+    toward: f32,
+    toward_width: f32,
 }
 
 fn facing(input: Varying, front: bool) -> Facing {
@@ -874,7 +892,10 @@ fn facing(input: Varying, front: bool) -> Facing {
     if !front {
         normal = -normal;
     }
-    return Facing(look, normal, normalize(frame.eyes[draw.eye].camera - input.world), front);
+    // Taken here, where every fragment entry passes before it branches, since the clear coat lights its reflection
+    // before the surface is shaded.
+    let toward = saturate(dot(KEY_DIRECTION, normal) * 0.5 + 0.5);
+    return Facing(look, normal, normalize(frame.eyes[draw.eye].camera - input.world), front, toward, fwidth(toward));
 }
 
 // A flat material takes its main light's colour whole, as a Lambert surface square to it would, and the ambient
@@ -883,9 +904,46 @@ fn flat_light(look: u32, lift: f32) -> vec3<f32> {
     return max(min(KEY_COLOR + 0.5 * (SKY + GROUND), vec3<f32>(looks[look].light_cap)) + lift, vec3<f32>(0.0));
 }
 
-fn lighting(material: Material, look: u32, normal: vec3<f32>, lit: f32, albedo: vec3<f32>, shade: vec3<f32>, lift: f32) -> vec3<f32> {
+fn layer_edge(v: f32, width: f32, border: f32, blur: f32, reach: f32, nonlinear: bool) -> f32 {
+    if !nonlinear {
+        return band(v, width, border, blur, reach);
+    }
+    let low = saturate(border - 0.5 * blur - reach) - width;
+    // smoothstep is undefined where its edges meet: a border with no blur on a flat face.
+    return smoothstep(low, max(saturate(border + 0.5 * blur) + width, low + 1e-6), v);
+}
+
+fn multilayer(look: u32, normal: vec3<f32>, albedo: vec3<f32>, lift: f32, half_width: f32) -> vec3<f32> {
+    let m = looks[look].multilayer;
+    let direct = flat_light(look, 0.0);
+    let ambient = min(0.5 * (SKY + GROUND), vec3<f32>(looks[look].light_cap));
+    let half_lambert = saturate(dot(normal, KEY_DIRECTION) * 0.5 + 0.5);
+    var toward = half_lambert;
+    var width = half_width;
+    if m.eased != 0u {
+        toward = smoothstep(0.0, 1.0, half_lambert);
+        width *= 6.0 * half_lambert * (1.0 - half_lambert);
+    }
+    let nonlinear = m.nonlinear != 0u;
+    var tint = m.tints[0].rgb;
+    for (var i = 1u; i < 3u; i++) {
+        tint = mix(tint, m.tints[i].rgb, m.tints[i].a * (1.0 - layer_edge(toward, width, m.borders[i], m.blurs[i], 0.0, nonlinear)));
+    }
+    tint = mix(tint, tint * albedo, m.main);
+    tint = mix(tint, vec3<f32>(1.0), layer_edge(toward, width, m.borders.x, m.blurs.x, m.edge_range, nonlinear) * m.edge);
+    var shadow = tint * mix(ambient, direct, m.ignore_ambient);
+    shadow = mix(shadow, direct, ambient * m.environment);
+    shadow = mix(direct, shadow, m.strength);
+    let lit = layer_edge(toward, width, m.borders.x, m.blurs.x, 0.0, nonlinear);
+    return max(mix(shadow, direct, lit) + lift, vec3<f32>(0.0)) * albedo;
+}
+
+fn lighting(material: Material, look: u32, normal: vec3<f32>, lit: f32, albedo: vec3<f32>, shade: vec3<f32>, lift: f32, width: f32) -> vec3<f32> {
     if flat_reached && looks[look].flat != 0u {
         return flat_light(look, lift) * albedo;
+    }
+    if multilayer_reached && looks[look].multilayer.on != 0u {
+        return multilayer(look, normal, albedo, lift, width);
     }
     if ramp_reached && looks[look].ramped != 0u {
         // Toon Standard's base pass: its main light through its ramp at the half-Lambert term, the shade lent the
@@ -917,8 +975,8 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let du = dpdx(normal);
     let dv = dpdy(normal);
     let curvature = dot(du, du) + dot(dv, dv);
-    let toward = saturate(dot(KEY_DIRECTION, normal) * 0.5 + 0.5);
-    let toward_width = fwidth(toward);
+    let toward = at.toward;
+    let toward_width = at.toward_width;
     let turned = max(1.0 - abs(dot(normal, view)), 1e-4);
     let turned_width = fwidth(turned);
     var raw = surface.color.rgb;
@@ -965,10 +1023,10 @@ fn shaded(input: Varying, at: Facing, sheen: vec3<f32>) -> vec4<f32> {
     let base = vec4<f32>(albedo, coverage(sampled.a, material.alpha_add));
     let lift = value(input.surface, LIGHT_ADD, 0u, looks[look].light_add);
     let flat_light = flat_light(look, lift);
-    var light = lighting(material, look, normal, lit, base.rgb, shade, lift);
+    var light = lighting(material, look, normal, lit, base.rgb, shade, lift, toward_width);
     var environment = vec3<f32>(0.0);
     if brdf_reached && looks[look].brdf.on != 0u {
-        let added = brdf(input.surface, at.front, look, material, input.uv, gradient, normal, curvature, view, base.rgb);
+        let added = brdf(input.surface, at.front, look, material, input.uv, gradient, normal, curvature, view, base.rgb, toward_width);
         light *= added.a;
         environment = added.rgb;
     }

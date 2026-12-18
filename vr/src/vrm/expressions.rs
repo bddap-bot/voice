@@ -234,8 +234,8 @@ pub struct CubeMap {
 
 /// How a material takes the light: by the angle it meets each light at, through its `ramp` of brightnesses over the
 /// half-Lambert term from 0 to 1 where it has one (VRChat's Toon Standard), its shade lent the albedo by `shadow_tint`;
-/// or `Flat`, by the lights' colour alone, turning to its shade colours past the `shadow`'s border where it has one. A
-/// ramp-lit or flat one is capped at `cap` where its shader caps it.
+/// `Flat`, by the lights' colour alone, turning to its shade colours past the `shadow`'s border where it has one; or
+/// by Poiyomi's Multilayer Math. A ramp-lit, flat or multilayer one is capped at `cap` where its shader caps it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Lighting {
     Lit {
@@ -244,6 +244,33 @@ pub enum Lighting {
         cap: Option<f32>,
     },
     Flat { cap: Option<f32>, shadow: Option<Shadow> },
+    Multilayer { cap: Option<f32>, shadow: Multilayer },
+}
+
+/// Poiyomi's Multilayer Math. Its first layer's tint is white where its colour has no alpha. A shader that blends no
+/// layer's normal steps its borders over its light map, which under an even ambient light is the half-Lambert term
+/// eased in and out where `eased`; one that does steps them over the half-Lambert term itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Multilayer {
+    pub eased: bool,
+    pub tint: [f32; 3],
+    pub border: f32,
+    pub blur: f32,
+    pub deeper: [Option<ShadowLayer>; 2],
+    pub main: f32,
+    pub edge: Option<ShadowEdge>,
+    pub ignore_ambient: f32,
+    pub environment: f32,
+    pub strength: f32,
+    pub nonlinear: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShadowLayer {
+    pub tint: [f32; 3],
+    pub weight: f32,
+    pub border: f32,
+    pub blur: f32,
 }
 
 /// lilToon's shadow: past `border` (with `blur`) of the half-Lambert term the albedo turns to `Looks::shades`' first

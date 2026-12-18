@@ -2,7 +2,7 @@
 //! emission, theme colours), its colour adjustment and outline, read from its shader family's own properties, in
 //! place of the atlas regions a converter laid them in.
 
-use super::expressions::{AudioLink, Brdf, BrdfForm, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
+use super::expressions::{AudioLink, Brdf, BrdfForm, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Multilayer, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, ShadowLayer, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
 use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
@@ -518,7 +518,10 @@ impl<'a> Properties<'a> {
 
     fn lighting(&self) -> Lighting {
         if self.poiyomi() && self.flat_poiyomi() {
-            return Lighting::Flat { cap: self.capped().then(|| self.saved("_LightingCap", 1.0)), shadow: None };
+            return Lighting::Flat { cap: self.poiyomi_cap(), shadow: None };
+        }
+        if let Some(shadow) = self.multilayer() {
+            return Lighting::Multilayer { cap: self.poiyomi_cap(), shadow };
         }
         if self.record.shader_name == "VRChat/Mobile/Toon Lit" {
             return Lighting::Flat { cap: None, shadow: None };
@@ -530,6 +533,48 @@ impl<'a> Properties<'a> {
             return Lighting::Lit { ramp: Some(self.ramp()), shadow_tint: self.saved("_ShadowAlbedo", 0.5), cap: (self.saved("_LimitBrightness", 1.0) != 0.0).then_some(1.0) };
         }
         Lighting::Lit { ramp: None, shadow_tint: 0.0, cap: None }
+    }
+
+    fn poiyomi_cap(&self) -> Option<f32> {
+        self.capped().then(|| self.saved("_LightingCap", 1.0))
+    }
+
+    /// None where a texture, a mask or a light map other than the key light's angle shapes the shadow, which the
+    /// overlay does not draw.
+    fn multilayer(&self) -> Option<Multilayer> {
+        if !self.poiyomi() || self.float("_LightingMode", 0.0) != 1.0 {
+            return None;
+        }
+        let modes = [("_LightingColorMode", 0.0), ("_LightingDirectionMode", 0.0), ("_ShadowMaskType", 0.0), ("_ShadowBorderMapToggle", 0.0)];
+        let maps = ["_ShadowColorTex", "_Shadow2ndColorTex", "_Shadow3rdColorTex", "_ShadowStrengthMask", "_MultilayerMathBlurMap", "_LightingShadowMasks", "_LightingDetailShadowMaps", "_LightingAOMaps"];
+        if modes.iter().any(|&(mode, poi)| self.saved(mode, poi) != poi) || maps.iter().any(|map| self.slot(map).is_some()) {
+            return None;
+        }
+        let map = self.saved("_LightingMapMode", 0.0);
+        let eased = match (self.declares("_ShadowNormalStrength"), map) {
+            (true, 4.0) | (false, 2.0..) => return None,
+            (true, _) => false,
+            (false, map) => map == 0.0,
+        };
+        let deeper = |n: &str, border: f32, blur: f32| {
+            let [r, g, b, weight] = self.linear(&format!("_Shadow{n}Color"), [0.0; 4]);
+            (weight > 0.0).then(|| ShadowLayer { tint: [r, g, b], weight, border: self.saved(&format!("_Shadow{n}Border"), border), blur: self.saved(&format!("_Shadow{n}Blur"), blur) })
+        };
+        let [r, g, b, a] = self.linear("_ShadowColor", [0.7, 0.75, 0.85, 1.0]);
+        let [er, eg, eb, ea] = self.linear("_ShadowBorderColor", [1.0, 0.0, 0.0, 1.0]);
+        Some(Multilayer {
+            eased,
+            tint: if a > 0.0 { [r, g, b] } else { [1.0; 3] },
+            border: self.saved("_ShadowBorder", 0.5),
+            blur: self.saved("_ShadowBlur", 0.1),
+            deeper: [deeper("2nd", 0.5, 0.3), deeper("3rd", 0.25, 0.1)],
+            main: self.saved("_ShadowMainStrength", 0.0),
+            edge: (ea * (er + eg + eb) > 0.0).then(|| ShadowEdge { color: [er * ea, eg * ea, eb * ea], range: self.saved("_ShadowBorderRange", 0.0) }),
+            ignore_ambient: self.saved("_LightingIgnoreAmbientColor", 1.0),
+            environment: self.saved("_ShadowEnvStrength", 0.0),
+            strength: self.saved("_ShadowStrength", 1.0),
+            nonlinear: self.saved("_LightingMulitlayerNonLinear", 1.0) != 0.0,
+        })
     }
 
     fn capped(&self) -> bool {

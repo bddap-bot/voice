@@ -68,11 +68,12 @@ struct Shading {
     features: Features,
     untinted: bool,
     outline_unlit: bool,
+    own_look: bool,
 }
 
 impl Shading {
     fn constants(self) -> naga::back::PipelineConstants {
-        let Shading { pages, features, untinted, outline_unlit } = self;
+        let Shading { pages, features, untinted, outline_unlit, own_look } = self;
         [
             ("decal_pages_used", pages as f64),
             ("decal_slots", features.decals as f64),
@@ -90,6 +91,7 @@ impl Shading {
             ("brdf_reached", features.brdf as u8 as f64),
             ("cube_map_reached", features.cube_map as u8 as f64),
             ("outline_unlit", outline_unlit as u8 as f64),
+            ("own_look", own_look as u8 as f64),
         ].into_iter().map(|(name, value)| (name.to_owned(), value)).collect()
     }
 }
@@ -1301,7 +1303,7 @@ impl Renderer {
                 Shading { outline_unlit, ..Shading::default() }
             } else {
                 let features = Features { coat: features.coat && !outline, ..features };
-                Shading { pages: if features.decals == 0 { 0 } else { pages.len() }, features, untinted: false, outline_unlit }
+                Shading { pages: if features.decals == 0 { 0 } else { pages.len() }, features, untinted: false, outline_unlit, own_look: material.own.is_some() }
             };
             PipelineKey {
             blend: material.alpha == Alpha::Blend,
@@ -3289,7 +3291,7 @@ mod tests {
     #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
         let every = Features { decals: 0b1111, matcaps: 0b1111, shadow: true, second_shadow: true, rim: true, rim_shade: true, emission: true, audio_link: true, flat: true, ramp: true, multilayer: true, coat: true, brdf: true, cube_map: true };
-        for shading in [Shading::default(), Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false }, Shading { outline_unlit: true, ..Shading::default() }] {
+        for shading in [Shading::default(), Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false, own_look: false }, Shading { pages: *DECAL_PAGES, features: every, untinted: true, outline_unlit: false, own_look: true }, Shading { outline_unlit: true, ..Shading::default() }] {
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Vertex, "coated_vertex"), (naga::ShaderStage::Fragment, "depth"), (naga::ShaderStage::Fragment, "fragment"), (naga::ShaderStage::Fragment, "cutout"), (naga::ShaderStage::Fragment, "coated_fragment"), (naga::ShaderStage::Fragment, "coated_cutout")] {
                 AVATAR_SHADER.spirv(stage, entry, &shading.constants()).unwrap();
             }

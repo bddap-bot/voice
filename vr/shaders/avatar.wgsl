@@ -455,6 +455,9 @@ override brdf_reached: bool;
 override cube_map_reached: bool;
 // An outline hull whose colour takes nothing from the surface's shading.
 override outline_unlit: bool;
+// A material drawing its own look, which every fragment of a draw shares. Read per fragment from the atlas index, the
+// look makes each read of it divergent, which a mobile GPU pays for on every fragment.
+override own_look: bool;
 
 // Pages are indexed by constants alone: indexing them by a per-texel value needs a device feature the overlay does not ask for.
 fn decal(page: i32, layer: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
@@ -883,9 +886,9 @@ struct Facing {
 }
 
 fn facing(input: Varying, front: bool) -> Facing {
-    let indices = vec2<f32>(textureDimensions(look_index));
     var look = materials[draw.material].look;
-    if look == 0u {
+    if !own_look && look == 0u {
+        let indices = vec2<f32>(textureDimensions(look_index));
         look = u32(round(textureLoad(look_index, vec2<i32>(clamp(input.uv * indices, vec2<f32>(0.0), indices - 1.0)), 0).r * 255.0));
     }
     var normal = normalize(input.normal);

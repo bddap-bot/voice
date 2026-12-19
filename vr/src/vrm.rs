@@ -178,17 +178,20 @@ fn imported_expressions(avatar: &avatar_core::Avatar) -> (HashMap<String, Vec<(u
     (expressions, own)
 }
 
-/// A figure imported from a VRM file's eye look: the descriptor's turns of each eye at the edge of its range, where the eyes look from beside the head.
-fn imported_look_at(avatar: &avatar_core::Avatar, nodes: &[Node], humanoid: &Bones<usize>) -> LookAt {
+/// A figure's eye look from its descriptor: each eye's turn at the edge of its range, and where the eyes look from beside the head.
+fn descriptor_look_at(avatar: &avatar_core::Avatar, nodes: &[Node], humanoid: &Bones<usize>) -> LookAt {
     let mut look = LookAt::still();
     let world = |node: usize| std::iter::successors(Some(node), |&node| nodes[node].parent).fold(Mat4::IDENTITY, |below, node| Mat4::from_scale_rotation_translation(nodes[node].scale, nodes[node].rotation, nodes[node].translation) * below);
     if let Some(head) = humanoid.get("head") {
         look.offset = world(head).inverse().transform_point3(Vec3::from(avatar.model.descriptor.view_position));
     }
     let Some(eyes) = &avatar.model.descriptor.eyes.look else { return look };
+    // The importer keeps a VRM file's turn at a 90° gaze; a VRChat descriptor's is the limit an eye follows its target to.
+    let imported = matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1);
     let turned = |straight: &avatar_core::model::EyeRotations, turned: &avatar_core::model::EyeRotations, left: bool| {
         let pick = |rotations: &avatar_core::model::EyeRotations| Quat::from_array(if left { rotations.left } else { rotations.right });
-        RangeMap { input: GAZE_RANGE, output: pick(straight).angle_between(pick(turned)).to_degrees() }
+        let output = pick(straight).angle_between(pick(turned)).to_degrees();
+        RangeMap { input: if imported { GAZE_RANGE } else { output.max(1e-3) }, output }
     };
     // An eye turns outward by `outer`, toward the nose by `inner`: the left eye outward is a look to the figure's left, the right eye's to its right.
     let left = eyes.left_eye.is_some();
@@ -218,6 +221,9 @@ const ARM_OUT: f32 = 110.0 * std::f32::consts::PI / 180.0;
 const ARM_ACROSS: f32 = -25.0 * std::f32::consts::PI / 180.0;
 const ARM_DOWN: f32 = -60.0 * std::f32::consts::PI / 180.0;
 const ARM_UP: f32 = 75.0 * std::f32::consts::PI / 180.0;
+/// The joints' summed turn in a firm fist, radians: a finger's three, and the thumb's.
+const FINGER_CURL: f32 = 180.0 * std::f32::consts::PI / 180.0;
+const THUMB_CURL: f32 = 90.0 * std::f32::consts::PI / 180.0;
 /// The spine's comfortable twist, shared between its bones, for a target past the arm's range.
 const TORSO: f32 = 50.0 * std::f32::consts::PI / 180.0;
 /// How much nearer the other shoulder must be before the point changes hands, so a target crossing the middle does not flick the arms.
@@ -1257,13 +1263,11 @@ impl Model {
                 outline.width_image = outline.width_image.map(|image| decoded[&image]);
             }
         }
-        let (expressions, own, look_at) = match exported.as_ref().filter(|avatar| matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1)) {
-            Some(avatar) => {
-                let (expressions, own) = imported_expressions(avatar);
-                (expressions, own, imported_look_at(avatar, &nodes, &humanoid))
-            }
-            None => (HashMap::new(), Vec::new(), LookAt::still()),
+        let (expressions, own) = match exported.as_ref().filter(|avatar| matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1)) {
+            Some(avatar) => imported_expressions(avatar),
+            None => (HashMap::new(), Vec::new()),
         };
+        let look_at = exported.as_ref().map_or_else(LookAt::still, |avatar| descriptor_look_at(avatar, &nodes, &humanoid));
         let particles = match exporter.filter(|_| !vrm) {
             Some(avatar) => {
                 let locals: Vec<Mat4> = nodes.iter().map(|node| Mat4::from_scale_rotation_translation(node.scale, node.rotation, node.translation)).collect();
@@ -1485,7 +1489,7 @@ impl Model {
         let mut hidden = HashSet::new();
         for _ in 0..crate::SETTLE {
             pose.clone_from(&standing);
-            core.step(&model, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, crate::DELTA, &mut hidden);
+            core.step(&model, &mut pose, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::DELTA, &mut hidden);
         }
         let posed: HashSet<usize> = core.posed().iter().copied().collect();
         for (at, node) in model.nodes.iter_mut().enumerate() {
@@ -1584,6 +1588,25 @@ impl Model {
             let parent = self.nodes[node].parent.map_or(Quat::IDENTITY, |parent| self.rest_turns[parent]);
             pose.rotations[node] = (parent.inverse() * turn * parent * self.nodes[node].rotation).normalize();
         }
+    }
+
+    /// How far each finger of `hand` curls in `pose` from the file's rest, thumb first: its three joints' turns over a
+    /// firm fist's.
+    pub fn finger_curls(&self, pose: &Pose, hand: Hand) -> Option<[f32; 5]> {
+        let first = match hand {
+            Hand::Left => 25,
+            Hand::Right => 40,
+        };
+        let mut curls = [0.0; 5];
+        for (finger, curl) in curls.iter_mut().enumerate() {
+            let mut bent = 0.0;
+            for joint in 0..3 {
+                let node = self.humanoid.get(BONES[first + 3 * finger + joint])?;
+                bent += self.nodes[node].rotation.angle_between(pose.rotations[node]);
+            }
+            *curl = bent / if finger == 0 { THUMB_CURL } else { FINGER_CURL };
+        }
+        Some(curls)
     }
 
     pub fn feet(&self, worlds: &[Mat4]) -> Option<[Vec3; 2]> {
@@ -2062,6 +2085,65 @@ pub mod tests {
         builder.set("textures", serde_json::json!([{ "extensions": { "EXT_texture_webp": { "source": image } } }]));
         builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }, "alphaMode": "MASK", "extensions": { "VRMC_materials_mtoon": { "shadeColorFactor": [0.5, 0.5, 0.5] } } }]));
         builder.glb()
+    }
+
+    /// A VRM 1.0 figure of hips and both hands' finger bones, each a node of its own under the hips, tilted at rest.
+    fn hands() -> Model {
+        let mut bones = serde_json::json!({ "hips": { "node": 0 } });
+        for (at, name) in BONES[25..55].iter().enumerate() {
+            bones[*name] = serde_json::json!({ "node": at + 2 });
+        }
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": bones } } }));
+        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let mut nodes = vec![serde_json::json!({ "children": (2..32).collect::<Vec<usize>>() }), serde_json::json!({ "mesh": 0 })];
+        let tilt = Quat::from_rotation_x(0.3).to_array();
+        nodes.extend((0..30).map(|at| serde_json::json!({ "translation": [0.01 * at as f32, 0.0, 0.0], "rotation": tilt })));
+        builder.set("nodes", Value::Array(nodes));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
+        Model::parse(&builder.glb()).unwrap()
+    }
+
+    #[test]
+    fn a_finger_curls_by_its_joints_turn_from_rest_over_a_fists() {
+        assert_eq!((BONES[25], BONES[40]), ("leftThumbMetacarpal", "rightThumbMetacarpal"));
+        let model = hands();
+        for side in [Hand::Left, Hand::Right] {
+            assert!(model.finger_curls(&model.rest(), side).unwrap().iter().all(|curl| curl.abs() < 1e-4), "{side:?} at rest");
+            let first = if side == Hand::Left { 25 } else { 40 };
+            let mut hand = Humanoid::default();
+            for (at, name) in BONES[first..first + 15].iter().enumerate() {
+                let turn = if at < 3 { 0.25 } else if at < 6 { 0.5 } else { 0.0 };
+                hand.rotations.set(Bone::named(name).unwrap(), Quat::from_rotation_z(turn));
+            }
+            let curls = model.finger_curls(&model.pose(&hand), side).unwrap();
+            let wanted = [0.75 / THUMB_CURL, 1.5 / FINGER_CURL, 0.0, 0.0, 0.0];
+            assert!(curls.iter().zip(wanted).all(|(curl, wanted)| (curl - wanted).abs() < 1e-4), "{side:?}: {curls:?} against {wanted:?}");
+            assert!((FINGER_CURL - std::f32::consts::PI).abs() < 1e-6 && (THUMB_CURL - std::f32::consts::FRAC_PI_2).abs() < 1e-6, "a firm fist turns a finger's joints 180° and the thumb's 90°");
+        }
+        let pointing = crate::builtins::hands(&model, &model.rest(), Some(Hand::Right));
+        assert_eq!(pointing, [(crate::builtins::Gesture::HandOpen, 0.0), (crate::builtins::Gesture::FingerPoint, 0.0)]);
+        let fingerless = Model::parse(&figure(Version::One)).unwrap();
+        assert_eq!(fingerless.finger_curls(&fingerless.rest(), Hand::Left), None);
+        assert_eq!(crate::builtins::hands(&fingerless, &fingerless.rest(), Some(Hand::Left)), [(crate::builtins::Gesture::FingerPoint, 0.0), (crate::builtins::Gesture::Neutral, 0.0)]);
+    }
+
+    #[test]
+    fn an_exporter_files_eyes_follow_up_to_its_descriptors_limits_and_look_from_its_view() {
+        let turn = |x: f32, y: f32| serde_json::json!({ "linked": true, "left": (Quat::from_rotation_y(y) * Quat::from_rotation_x(x)).to_array(), "right": (Quat::from_rotation_y(y) * Quat::from_rotation_x(x)).to_array() });
+        let bytes = exporter_edited(|avatar| {
+            avatar["humanoid"]["bones"]["LeftEye"] = serde_json::json!({ "node": 7 });
+            avatar["descriptor"]["eyes"]["look"] = serde_json::json!({
+                "leftEye": 7, "straight": turn(0.0, 0.0), "up": turn(-0.35, 0.0), "down": turn(0.25, 0.0), "left": turn(0.0, 0.45), "right": turn(0.0, -0.55),
+            });
+        });
+        let (model, _) = Model::worn(&bytes).unwrap();
+        let [sideways, up, down] = model.eye_reach();
+        assert!((sideways - 0.45).abs() < 1e-4 && (up - 0.35).abs() < 1e-4 && (down - 0.25).abs() < 1e-4, "{:?}", model.eye_reach());
+        let (plain, _) = Model::worn(&exporter_edited(|avatar| {
+            avatar["descriptor"]["eyes"].as_object_mut().unwrap().remove("look");
+        }))
+        .unwrap();
+        assert_eq!(plain.eye_reach(), [0.0; 3], "without eye look the eyes stay still");
     }
 
     #[test]
@@ -2898,7 +2980,7 @@ pub mod tests {
         let (mut drawn, mut hidden) = (standing.clone(), HashSet::new());
         for _ in 0..crate::SETTLE {
             drawn.clone_from(&standing);
-            core.step(&file, &mut drawn, Mat4::IDENTITY, &[], 0.0, 0.0, crate::DELTA, &mut hidden);
+            core.step(&file, &mut drawn, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::DELTA, &mut hidden);
         }
         let model = Model::standing_drawn(&bytes).unwrap();
         let (rest, at_file) = (model.rest(), file.rest());

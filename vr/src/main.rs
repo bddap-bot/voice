@@ -10,6 +10,7 @@ mod conversation;
 mod device;
 mod dress;
 mod echo;
+mod builtins;
 mod evaluated;
 mod gaze;
 mod identity;
@@ -164,6 +165,9 @@ struct Puppet {
     core: evaluated::Evaluated,
 }
 
+/// How far into a point its hand makes VRChat's pointing gesture.
+const POINTED: f32 = 0.5;
+
 /// Colours across a radial's bar, enough that each authored step of a stepped one shows.
 pub const SWATCHES: usize = 48;
 
@@ -306,9 +310,11 @@ impl Puppet {
         let stand = place(feet);
         let body = stand.mat4() * glam::Mat4::from_scale(glam::Vec3::splat(size)) * fitted;
         let to_model = body.inverse();
+        let mut pointing_hand = None;
         if let Some((target, weight)) = pointing.step(now, delta, mouth, locate) {
             if let Some(reach) = self.model.point_at(&mut pose, to_model.transform_point3(target.into()), weight, pointing.hand()) {
                 pointing.made(reach);
+                pointing_hand = (weight >= POINTED).then_some(reach.hand);
             }
             worlds = self.model.worlds(&pose);
         }
@@ -316,7 +322,8 @@ impl Puppet {
         // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and `aa` viseme.
         let faces = self.model.has_faces();
         let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
-        let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, core_mouth, core_blink, delta, &mut self.drawn.hidden);
+        let inputs = evaluated::Inputs { mouth: core_mouth, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand) };
+        let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
         self.reach = reach;
         self.drawn.rematerial(&moved);
         if faces {
@@ -650,6 +657,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             board.reset();
             reveal.reset();
             puppet.particles.reset();
+            puppet.core.lose_track();
             std::thread::sleep(DORMANT_POLL);
             continue;
         };

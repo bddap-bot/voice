@@ -9,6 +9,7 @@ use avatar_core::model::{ContactShape, LipSync, MaterialProperty};
 use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
+use crate::builtins::{Gesture, Motion};
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::{Material, Model, Pose};
 
@@ -136,6 +137,24 @@ pub struct Evaluated {
     defaults: Vec<(String, f32)>,
     /// Along each radial's bar, the colour its parameter gives the materials it recolours, by parameter.
     pub strips: HashMap<String, Vec<[u8; 4]>>,
+    motion: Motion,
+}
+
+/// What the overlay gives the figure each frame besides its pose and the wearer's hands.
+#[derive(Clone, Copy, Debug)]
+pub struct Inputs {
+    /// The mouth's opening from the speech it plays, 0 to 1.
+    pub mouth: f32,
+    /// The eyelids, 0 open to 1 shut.
+    pub blink: f32,
+    /// The gesture each hand makes, left then right, with its weight.
+    pub gestures: [(Gesture, f32); 2],
+}
+
+impl Default for Inputs {
+    fn default() -> Inputs {
+        Inputs { mouth: 0.0, blink: 0.0, gestures: [(Gesture::Neutral, 0.0); 2] }
+    }
 }
 
 /// An exporter file read for wearing, everything but its evaluator, which holds what one thread alone may use: the
@@ -217,7 +236,7 @@ impl Evaluated {
             .map(|(id, (_, tags))| Sender { id: id as u64, at: Transform::IDENTITY, shape: ContactShape::Sphere { radius: 0.0 }, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY), tags: tags.iter().map(|tag| tag.to_string()).collect(), owner: Toucher::Other })
             .collect();
         let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
-        Ok(Evaluated { evaluator, targets, posed, mouth, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new() })
+        Ok(Evaluated { evaluator, targets, posed, mouth, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new(), motion: Motion::default() })
     }
 
     /// Sets every expression parameter as `remembered` keeps it, the rest at the file's value.
@@ -229,11 +248,11 @@ impl Evaluated {
 
     /// Evaluates a frame of `delta` seconds and lays it over the figure: the overlay's own pose of the humanoid bones
     /// (its played clips, gaze and pointing) given as poses, the figure placed by `body` and moved at its own scale,
-    /// the wearer's `hands` as hand colliders and contact senders there, `mouth` through the descriptor's `aa` viseme
-    /// and `blink` through its eyelids. Returns how near each hand came to a PhysBone, and the materials a clip moves
-    /// as `Targets::apply` does.
+    /// the wearer's `hands` as hand colliders and contact senders there, and VRChat's built-in parameters from
+    /// `inputs`, its hands' pose and its motion. Returns how near each hand came to a PhysBone, and the materials a
+    /// clip moves as `Targets::apply` does.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, model: &Model, pose: &mut Pose, body: Mat4, hands: &[Hand], mouth: f32, blink: f32, delta: f32, hidden: &mut std::collections::HashSet<usize>) -> (Vec<Reach>, Vec<(usize, Material)>) {
+    pub fn step(&mut self, model: &Model, pose: &mut Pose, body: Mat4, hands: &[Hand], inputs: Inputs, delta: f32, hidden: &mut std::collections::HashSet<usize>) -> (Vec<Reach>, Vec<(usize, Material)>) {
         let worlds = model.worlds(pose);
         self.given.clear();
         self.given.extend(self.posed.iter().map(|&node| (node, transform(worlds[node]))));
@@ -254,16 +273,38 @@ impl Evaluated {
             (sender.at, sender.shape) = (at, if along.length() == 0.0 { ContactShape::Sphere { radius } } else { ContactShape::Capsule { radius, height } });
             senders.push(sender.clone());
         }
+        let Inputs { mouth, blink, gestures } = inputs;
         self.evaluator.set_eyes(blink, 0.0);
         let speaking = mouth > 0.0 && self.mouth.is_some();
-        self.evaluator.set_builtin("Viseme", if speaking { AA } else { 0.0 });
-        self.evaluator.set_builtin("Voice", mouth);
+        let ([x, y, z], turning) = self.motion.step(translation, rotation, scale.x, delta);
+        let [(left, left_weight), (right, right_weight)] = gestures;
+        for (name, value) in [
+            ("Viseme", if speaking { AA } else { 0.0 }),
+            ("Voice", mouth),
+            ("GestureLeft", left.value()),
+            ("GestureLeftWeight", left_weight),
+            ("GestureRight", right.value()),
+            ("GestureRightWeight", right_weight),
+            ("VelocityX", x),
+            ("VelocityY", y),
+            ("VelocityZ", z),
+            ("AngularY", turning),
+            ("VRMode", 1.0),
+        ] {
+            let known = self.evaluator.set_builtin(name, value);
+            debug_assert!(known, "{name} is a built-in parameter");
+        }
         self.evaluator.evaluate(&Input { dt: delta, root, poses: &self.given, held: &[], senders: &senders, hands: &colliders, sockets: &[] });
         let moved = self.targets.apply(&self.evaluator, &model.materials, pose, hidden);
         if let (true, Some((mesh, target))) = (speaking, self.mouth) {
             pose.weights[mesh][target] *= mouth.clamp(0.0, 1.0);
         }
         (self.reach(hands, body), moved)
+    }
+
+    /// Forgets where the figure stood, for a frame it was not drawn: its next step reads no motion from the gap.
+    pub fn lose_track(&mut self) {
+        self.motion = Motion::default();
     }
 
     /// How near each of `hands` comes to a PhysBone bone the last frame left, the figure placed by `body`.
@@ -452,7 +493,7 @@ mod tests {
             let carried = frame.saturating_sub(120) as f32 * DELTA;
             let body = Mat4::from_translation(Vec3::new(carried, 1.0, 0.0)) * Mat4::from_scale(Vec3::splat(size));
             let mut pose = model.rest();
-            live.step(&model, &mut pose, body, &[], 0.0, 0.0, DELTA, &mut hidden);
+            live.step(&model, &mut pose, body, &[], Inputs::default(), DELTA, &mut hidden);
             own.follow(&live.given, Vec3::new(carried, 1.0, 0.0) / size, Quat::IDENTITY, DELTA);
             metres.follow(&live.given, Vec3::new(carried, 1.0 / size, 0.0), Quat::IDENTITY, DELTA);
             apart = apart.max(parted(&live, &own));
@@ -484,7 +525,7 @@ mod tests {
         let mut hidden = HashSet::new();
         for _ in 0..3 {
             let mut pose = posed.clone();
-            live.step(&model, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, DELTA, &mut hidden);
+            live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
             let drawn = model.worlds(&pose);
             assert!((drawn[arm].w_axis - wanted[arm].w_axis).length() < 1e-4, "node {arm} is drawn at {} where the overlay posed it at {}", drawn[arm].w_axis, wanted[arm].w_axis);
         }
@@ -500,7 +541,7 @@ mod tests {
         let mut hidden = HashSet::new();
         for _ in 0..90 {
             for evaluated in [&mut touched, &mut alone] {
-                evaluated.step(&model, &mut model.rest(), body, &[], 0.0, 0.0, DELTA, &mut hidden);
+                evaluated.step(&model, &mut model.rest(), body, &[], Inputs::default(), DELTA, &mut hidden);
             }
         }
         let rest = touched.tip_places();
@@ -509,9 +550,9 @@ mod tests {
         let finger = [Hand::sphere(crate::FINGERTIP, body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), reach)];
         let mut nearest = f32::INFINITY;
         for _ in 0..30 {
-            let (reach, _) = touched.step(&model, &mut model.rest(), body, &finger, 0.0, 0.0, DELTA, &mut hidden);
+            let (reach, _) = touched.step(&model, &mut model.rest(), body, &finger, Inputs::default(), DELTA, &mut hidden);
             nearest = nearest.min(reach[0].gap);
-            alone.step(&model, &mut model.rest(), body, &[], 0.0, 0.0, DELTA, &mut hidden);
+            alone.step(&model, &mut model.rest(), body, &[], Inputs::default(), DELTA, &mut hidden);
         }
         assert!(nearest < 0.0, "the fingertip's reach says it touched: {nearest}");
         assert!(parted(&touched, &alone) > 0.05, "a fingertip reaching into a tip moves its chain: {}", parted(&touched, &alone));
@@ -528,12 +569,54 @@ mod tests {
             let mut pose = model.rest();
             for _ in 0..3 {
                 pose = model.rest();
-                live.step(&model, &mut pose, Mat4::IDENTITY, &[], mouth, 0.0, DELTA, &mut hidden);
+                live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs { mouth, ..Inputs::default() }, DELTA, &mut hidden);
             }
             pose.weights[mesh][target]
         };
         assert!((weight(0.4) - 0.4).abs() < 1e-5, "a mouth at 0.4 opens aa to 0.4");
         assert_eq!(weight(0.0), 0.0, "a closed mouth closes it");
+    }
+
+    #[test]
+    fn each_gesture_the_figure_makes_shows_the_face_the_evaluator_shows_for_it() {
+        let bytes = fixture();
+        let (model, _) = worn(&bytes);
+        let mut hidden = HashSet::new();
+        for gesture in [Gesture::Fist, Gesture::HandOpen, Gesture::FingerPoint, Gesture::Victory, Gesture::RockNRoll, Gesture::HandGun, Gesture::ThumbsUp] {
+            let mut live = worn(&bytes).1.unwrap();
+            let mut set = reference(&bytes);
+            let inputs = Inputs { gestures: [(gesture, 0.8), (Gesture::Neutral, 0.0)], ..Inputs::default() };
+            for _ in 0..45 {
+                live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], inputs, DELTA, &mut hidden);
+                // A host sets its inputs every frame, over what a behaviour wrote to them.
+                set.evaluator.set_builtin("GestureLeft", gesture.value());
+                set.evaluator.set_builtin("GestureLeftWeight", 0.8);
+                set.follow(&live.given, Vec3::ZERO, Quat::IDENTITY, DELTA);
+            }
+            let faces = |evaluated: &Evaluated| evaluated.evaluator.output().blendshapes.iter().map(|(_, name, weight)| (name.clone(), *weight)).collect::<Vec<_>>();
+            assert_eq!(faces(&live), faces(&set), "{gesture:?}");
+            assert!(faces(&live).iter().any(|(_, weight)| *weight > 50.0), "{gesture:?} shows a face");
+        }
+    }
+
+    #[test]
+    fn the_figure_carried_reads_its_velocity_at_its_own_scale_in_vr() {
+        let bytes = fixture();
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        let mut hidden = HashSet::new();
+        let size = 0.2;
+        for frame in 0..90 {
+            let body = Mat4::from_translation(Vec3::new(0.0, 1.0, frame as f32 * DELTA)) * Mat4::from_scale(Vec3::splat(size));
+            live.step(&model, &mut model.rest(), body, &[], Inputs::default(), DELTA, &mut hidden);
+        }
+        let read = |live: &Evaluated, name: &str| live.evaluator.animator().builtin(name).unwrap();
+        assert!((read(&live, "VelocityZ") - 1.0 / size).abs() < 0.05, "carried ahead at 1 m/s at a fifth of its size moves it 5 of its own metres a second: {}", read(&live, "VelocityZ"));
+        assert_eq!((read(&live, "VelocityX"), read(&live, "AngularY"), read(&live, "VRMode")), (0.0, 0.0, 1.0));
+        live.lose_track();
+        let far = Mat4::from_translation(Vec3::new(3.0, 1.0, 0.0)) * Mat4::from_scale(Vec3::splat(size));
+        live.step(&model, &mut model.rest(), far, &[], Inputs::default(), DELTA, &mut hidden);
+        assert!(read(&live, "VelocityX").abs() < 1e-6, "summoned elsewhere it reads no leap: {}", read(&live, "VelocityX"));
     }
 
     #[test]
@@ -550,7 +633,7 @@ mod tests {
             let mut pose = model.rest();
             for _ in 0..30 {
                 pose = model.rest();
-                live.step(&model, &mut pose, Mat4::IDENTITY, &[], 0.0, 0.0, DELTA, &mut hidden);
+                live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
             }
             let mut hidden: Vec<usize> = hidden.into_iter().collect();
             hidden.sort();

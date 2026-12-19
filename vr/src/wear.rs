@@ -311,7 +311,7 @@ fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8
     for at in 0..settle + frames {
         let travelled = at.saturating_sub(settle) as f32 * FRAME.as_secs_f32() * GLIDE;
         let body = glam::Mat4::from_translation(glam::Vec3::X * travelled) * glam::Mat4::from_scale(glam::Vec3::splat(size));
-        carried.step(&puppet.model, &mut standing.clone(), body, &[], 0.0, 0.0, FRAME.as_secs_f32(), &mut hidden);
+        carried.step(&puppet.model, &mut standing.clone(), body, &[], crate::evaluated::Inputs::default(), FRAME.as_secs_f32(), &mut hidden);
         reference.follow(&carried.given, glam::Vec3::X * travelled / size, glam::Quat::IDENTITY, FRAME.as_secs_f32());
         let (now, then) = (carried.tip_places(), reference.tip_places());
         if at + 1 < settle {

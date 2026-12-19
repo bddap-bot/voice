@@ -62,11 +62,14 @@ pub struct PlaybackBuffer {
     loudest: f32,
     /// Silenced audio of the model's current turn, so a sign-off heard while silenced plays from its first word.
     held: VecDeque<f32>,
+    visemes: crate::viseme::Visemes,
+    /// How many queued samples, from the next to play, the visemes have already been given.
+    heard_ahead: usize,
 }
 
 impl Default for PlaybackBuffer {
     fn default() -> Self {
-        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, held: VecDeque::new() }
+        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, held: VecDeque::new(), visemes: Default::default(), heard_ahead: 0 }
     }
 }
 
@@ -91,6 +94,7 @@ impl PlaybackBuffer {
         for sample in input {
             if self.samples.len() == CAPACITY {
                 self.samples.pop_front();
+                self.heard_ahead = self.heard_ahead.saturating_sub(1);
             }
             self.samples.push_back(sample);
             self.silent_run = if sample.abs() > SILENT { 0 } else { self.silent_run + 1 };
@@ -115,6 +119,8 @@ impl PlaybackBuffer {
     pub fn clear(&mut self) {
         self.samples.clear();
         self.paused = 0;
+        self.visemes = Default::default();
+        self.heard_ahead = 0;
     }
 
     /// The page's `pause`: true if it paused.
@@ -153,6 +159,7 @@ impl PlaybackBuffer {
         if self.paused > 0 {
             self.paused = self.paused.saturating_sub(output.len());
             self.level = 0.0;
+            self.visemes.hush();
             if self.paused == 0 {
                 tracing::info!("barge-resume: no transcript came, playing on");
             }
@@ -161,6 +168,7 @@ impl PlaybackBuffer {
         let delay = if self.since_push >= DELAY { 0 } else { DELAY };
         while self.samples.len() > delay + output.len() && self.samples.iter().take(output.len()).all(|sample| sample.abs() <= SILENT) {
             self.samples.drain(..output.len());
+            self.heard_ahead = self.heard_ahead.saturating_sub(output.len());
         }
         let mut written = 0;
         while written < output.len() && self.samples.len() > delay {
@@ -170,6 +178,7 @@ impl PlaybackBuffer {
         if self.samples.is_empty() {
             self.silent_run += output.len() - written;
         }
+        self.hear(output, written);
         self.since_sound = if output[..written].iter().any(|sample| sample.abs() > SILENT) { 0 } else { self.since_sound.saturating_add(output.len()) };
         let kept = (-(output.len() as f32) / samples(crate::turn::onset_window())).exp();
         self.energy = kept * self.energy + (1.0 - kept) * output.iter().map(|sample| sample * sample).sum::<f32>() / output.len().max(1) as f32;
@@ -177,6 +186,30 @@ impl PlaybackBuffer {
         self.since_push += output.len();
         let window = &output[output.len().saturating_sub(WINDOW)..];
         self.level = level(window);
+    }
+
+    /// Gives the visemes what plays, then the queue up to `AHEAD` past it: `output` was just pulled, its first
+    /// `written` samples from the queue.
+    fn hear(&mut self, output: &[f32], written: usize) {
+        let heard = self.heard_ahead.min(written);
+        self.heard_ahead -= heard;
+        let unheard = if self.samples.is_empty() { &output[heard..] } else { &output[heard..written] };
+        self.visemes.push(unheard);
+        let ahead = crate::viseme::AHEAD.min(self.samples.len());
+        if ahead > self.heard_ahead {
+            let queued: Vec<f32> = self.samples.range(self.heard_ahead..ahead).copied().collect();
+            self.visemes.push(&queued);
+            self.heard_ahead = ahead;
+        }
+    }
+
+    /// How many samples wait to play.
+    pub fn queued(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn viseme(&self) -> usize {
+        self.visemes.viseme()
     }
 
     /// The root-mean-square of the latest output, which the mouth follows.
@@ -188,12 +221,6 @@ impl PlaybackBuffer {
 /// The root-mean-square of `window`, the output energy the mouth follows.
 pub fn level(window: &[f32]) -> f32 {
     (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len().max(1) as f32).sqrt()
-}
-
-/// The level of `samples` as heard at sample `at`: the analyser window ending there.
-pub fn level_at(samples: &[f32], at: usize) -> f32 {
-    let end = at.min(samples.len());
-    level(&samples[end.saturating_sub(WINDOW)..end])
 }
 
 /// The mouth one frame on from `mouth`, eased as the page eases it toward the opening `energy` asks for.

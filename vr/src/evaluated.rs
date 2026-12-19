@@ -13,8 +13,6 @@ use crate::builtins::{Gesture, Motion};
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::{Material, Model, Pose};
 
-/// The descriptor's viseme order puts `aa` here.
-const AA: f32 = 10.0;
 /// The host's name for the wearer, whose controllers and fingertip touch the figure as another player's hands do.
 const WEARER: u64 = 1;
 /// The wearer's hands the figure feels, each named across frames by its place here, with its contact tags.
@@ -126,8 +124,10 @@ pub struct Evaluated {
     targets: Targets,
     /// The humanoid bones the overlay poses, parents first.
     posed: Vec<usize>,
-    /// The descriptor's `aa` viseme's mesh and morph target, which the overlay's mouth level scales.
-    mouth: Option<(usize, usize)>,
+    /// Whether the descriptor shapes the mouth by `Viseme`.
+    lips: bool,
+    /// Each viseme's mesh and morph target, in `Viseme`'s order, which the overlay's mouth level scales.
+    visemes: Vec<Option<(usize, usize)>>,
     pub tips: Vec<Tip>,
     /// Each PhysBone bone as a segment from one node's place to a point on another, with its chain's radius.
     bones: Vec<(usize, usize, Vec3, f32)>,
@@ -145,6 +145,8 @@ pub struct Evaluated {
 pub struct Inputs {
     /// The mouth's opening from the speech it plays, 0 to 1.
     pub mouth: f32,
+    /// VRChat's `Viseme` for the sound it plays.
+    pub viseme: usize,
     /// The eyelids, 0 open to 1 shut.
     pub blink: f32,
     /// The gesture each hand makes, left then right, with its weight.
@@ -156,7 +158,7 @@ pub struct Inputs {
 
 impl Default for Inputs {
     fn default() -> Inputs {
-        Inputs { mouth: 0.0, blink: 0.0, gestures: [(Gesture::Neutral, 0.0); 2], elapsed: None }
+        Inputs { mouth: 0.0, viseme: 0, blink: 0.0, gestures: [(Gesture::Neutral, 0.0); 2], elapsed: None }
     }
 }
 
@@ -203,9 +205,13 @@ impl Evaluated {
         posed.sort_by_key(|&node| (depth(node), node));
         posed.dedup();
         let targets = Targets::new(avatar, &evaluator, built);
-        let mouth = match &avatar.model.descriptor.lip_sync {
-            LipSync::VisemeBlendShape { mesh, visemes } if !visemes.aa.is_empty() => morph_target(avatar, mesh.0 as usize, &visemes.aa),
-            _ => None,
+        let lips = matches!(avatar.model.descriptor.lip_sync, LipSync::VisemeBlendShape { .. } | LipSync::VisemeParameterOnly {});
+        let visemes = match &avatar.model.descriptor.lip_sync {
+            LipSync::VisemeBlendShape { mesh, visemes: v } => [&v.sil, &v.pp, &v.ff, &v.th, &v.dd, &v.kk, &v.ch, &v.ss, &v.nn, &v.rr, &v.aa, &v.e, &v.ih, &v.oh, &v.ou]
+                .into_iter()
+                .map(|name| (!name.is_empty()).then(|| morph_target(avatar, mesh.0 as usize, name)).flatten())
+                .collect(),
+            _ => Vec::new(),
         };
         let rest = nodes.world(&nodes.rest);
         let place = |node: usize, at: Vec3| vec3(rest[node].point(core_vec3(at)));
@@ -239,7 +245,7 @@ impl Evaluated {
             .map(|(id, (_, tags))| Sender { id: id as u64, at: Transform::IDENTITY, shape: ContactShape::Sphere { radius: 0.0 }, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY), tags: tags.iter().map(|tag| tag.to_string()).collect(), owner: Toucher::Other })
             .collect();
         let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
-        Ok(Evaluated { evaluator, targets, posed, mouth, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new(), motion: Motion::default() })
+        Ok(Evaluated { evaluator, targets, posed, lips, visemes, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new(), motion: Motion::default() })
     }
 
     /// Sets every expression parameter as `remembered` keeps it, the rest at the file's value.
@@ -276,13 +282,13 @@ impl Evaluated {
             (sender.at, sender.shape) = (at, if along.length() == 0.0 { ContactShape::Sphere { radius } } else { ContactShape::Capsule { radius, height } });
             senders.push(sender.clone());
         }
-        let Inputs { mouth, blink, gestures, elapsed } = inputs;
+        let Inputs { mouth, viseme, blink, gestures, elapsed } = inputs;
         self.evaluator.set_eyes(blink, 0.0);
-        let speaking = mouth > 0.0 && self.mouth.is_some();
+        let speaking = mouth > 0.0 && self.lips;
         let ([x, y, z], turning) = self.motion.step(translation, rotation, scale.x, elapsed.unwrap_or(delta));
         let [(left, left_weight), (right, right_weight)] = gestures;
         for (name, value) in [
-            ("Viseme", if speaking { AA } else { 0.0 }),
+            ("Viseme", if speaking { viseme as f32 } else { 0.0 }),
             ("Voice", mouth),
             ("GestureLeft", left.value()),
             ("GestureLeftWeight", left_weight),
@@ -299,7 +305,7 @@ impl Evaluated {
         }
         self.evaluator.evaluate(&Input { dt: delta, root, poses: &self.given, held: &[], senders: &senders, hands: &colliders, sockets: &[] });
         let moved = self.targets.apply(&self.evaluator, &model.materials, pose, hidden);
-        if let (true, Some((mesh, target))) = (speaking, self.mouth) {
+        if let (true, Some(&Some((mesh, target)))) = (speaking && viseme != 0, self.visemes.get(viseme)) {
             pose.weights[mesh][target] *= mouth.clamp(0.0, 1.0);
         }
         (self.reach(hands, body), moved)
@@ -562,22 +568,28 @@ mod tests {
     }
 
     #[test]
-    fn the_mouth_opens_the_descriptors_aa_viseme_by_its_level() {
+    fn the_viseme_it_hears_opens_by_the_mouths_level_and_the_others_stay_shut() {
         let bytes = fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
-        let (mesh, target) = live.mouth.expect("the fixture's descriptor names an aa viseme");
+        let named: Vec<(usize, (usize, usize))> = live.visemes.iter().enumerate().skip(1).filter_map(|(viseme, target)| Some((viseme, (*target)?))).collect();
+        assert!(named.len() > 1, "the fixture's descriptor names more visemes than aa");
         let mut hidden = HashSet::new();
-        let mut weight = |mouth: f32| {
+        let mut weights = |mouth: f32, viseme: usize| {
             let mut pose = model.rest();
             for _ in 0..3 {
                 pose = model.rest();
-                live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs { mouth, ..Inputs::default() }, DELTA, &mut hidden);
+                live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs { mouth, viseme, ..Inputs::default() }, DELTA, &mut hidden);
             }
-            pose.weights[mesh][target]
+            named.iter().map(|&(viseme, (mesh, target))| (viseme, pose.weights[mesh][target])).collect::<Vec<_>>()
         };
-        assert!((weight(0.4) - 0.4).abs() < 1e-5, "a mouth at 0.4 opens aa to 0.4");
-        assert_eq!(weight(0.0), 0.0, "a closed mouth closes it");
+        for &(shown, _) in &named {
+            for (viseme, weight) in weights(0.4, shown) {
+                let expected = if viseme == shown { 0.4 } else { 0.0 };
+                assert!((weight - expected).abs() < 1e-5, "{} shown at 0.4 leaves {} at {weight}", crate::viseme::NAMES[shown], crate::viseme::NAMES[viseme]);
+            }
+            assert!(weights(0.0, shown).iter().all(|&(_, weight)| weight == 0.0), "a closed mouth closes {}", crate::viseme::NAMES[shown]);
+        }
     }
 
     #[test]

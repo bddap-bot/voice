@@ -17,8 +17,10 @@ mod identity;
 mod session;
 mod settings;
 mod speaker;
+mod spectrum;
 mod telemetry;
 mod turn;
+mod viseme;
 mod voice;
 mod gesture;
 mod hub;
@@ -303,7 +305,7 @@ fn dressed(Fetched { mut model, mut clips, core, .. }: Fetched, id: &str, render
 
 impl Puppet {
     /// Steps the figure `elapsed` seconds on, its animation by at most `MAX_STEP` of them.
-    fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
+    fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, viseme: usize, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
         let delta = elapsed.min(MAX_STEP);
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
@@ -324,10 +326,10 @@ impl Puppet {
             worlds = self.model.worlds(&pose);
         }
         self.gaze.look(&self.model, &mut pose, &worlds, to_model.transform_point3(head.into()), delta);
-        // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and `aa` viseme.
+        // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and visemes.
         let faces = self.model.has_faces();
         let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
-        let inputs = evaluated::Inputs { mouth: core_mouth, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand), elapsed: Some(elapsed) };
+        let inputs = evaluated::Inputs { mouth: core_mouth, viseme, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand), elapsed: Some(elapsed) };
         let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
         self.reach = reach;
         self.drawn.rematerial(&moved);
@@ -872,7 +874,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 }
                 _ => stand,
             }
-        }, size, head.t, &touching(&hands, tip, &outlines.iter().filter(|(&which, &(device, _))| runtime.hand_index(which) == Some(device)).map(|(&which, &(_, hull))| (which, hull)).collect()), voice.mouth(), &mut pointing, started, |name| objects.locate(name));
+        }, size, head.t, &touching(&hands, tip, &outlines.iter().filter(|(&which, &(device, _))| runtime.hand_index(which) == Some(device)).map(|(&which, &(_, hull))| (which, hull)).collect()), voice.mouth(), voice.viseme(), &mut pointing, started, |name| objects.locate(name));
         objects.step(started, &object::View { stand, size, head, eyes: eye_offsets, tip: right.map(|(right, _)| right.apply(tip)) });
         let animated = Instant::now();
         let eye_points = eye_offsets.map(|eye: Pose| head.then(&eye).t);
@@ -1050,6 +1052,10 @@ fn run() -> Result<(), String> {
     }
     if args.get(1).is_some_and(|mode| mode == "card") {
         return card(&args[2..]);
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if args.get(1).is_some_and(|mode| mode == "visemes") {
+        return viseme::train::run(&args[2..]);
     }
     if args.get(1).is_some_and(|mode| mode == "turn") {
         return turn::replay(&args[2..]);

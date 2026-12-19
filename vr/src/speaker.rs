@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tract_onnx::prelude::*;
 
+use crate::spectrum::{triangles, Fft};
+
 const SOURCE: &str = include_str!("../../docs/speaker.js");
 pub const DECIMATION: usize = crate::audio::RATE as usize / 16_000;
 const TAPS: usize = 127;
@@ -86,13 +88,7 @@ pub fn page() -> &'static Constants {
 struct Bank {
     hamming: Vec<f32>,
     filters: Vec<(usize, Vec<f32>)>,
-    cosines: Vec<f64>,
-    sines: Vec<f64>,
-    reversed: Vec<usize>,
-}
-
-fn mel(hz: f64) -> f64 {
-    1127.0 * (1.0 + hz / 700.0).ln()
+    fft: Fft,
 }
 
 fn bank() -> &'static Bank {
@@ -100,31 +96,8 @@ fn bank() -> &'static Bank {
     BANK.get_or_init(|| {
         let Constants { rate, frame, fft, bins, .. } = *page();
         let hamming = (0..frame).map(|n| (0.54 - 0.46 * (2.0 * std::f64::consts::PI * n as f64 / (frame - 1) as f64).cos()) as f32).collect();
-        let filters = (0..bins)
-            .map(|bin| {
-                let low = mel(20.0);
-                let step = (mel(rate as f64 / 2.0) - low) / (bins + 1) as f64;
-                let (left, center, right) = (low + bin as f64 * step, low + (bin + 1) as f64 * step, low + (bin + 2) as f64 * step);
-                let weights: Vec<f32> = (0..fft / 2)
-                    .map(|index| {
-                        let m = mel((index * rate) as f64 / fft as f64);
-                        (if m <= left || m >= right { 0.0 } else if m <= center { (m - left) / (center - left) } else { (right - m) / (right - center) }) as f32
-                    })
-                    .collect();
-                let first = weights.iter().position(|&weight| weight > 0.0).unwrap();
-                let last = weights.iter().rposition(|&weight| weight > 0.0).unwrap();
-                (first, weights[first..=last].to_vec())
-            })
-            .collect();
-        let angle = |index: usize| -2.0 * std::f64::consts::PI * index as f64 / fft as f64;
-        let bits = fft.trailing_zeros();
-        Bank {
-            hamming,
-            filters,
-            cosines: (0..fft / 2).map(|index| angle(index).cos()).collect(),
-            sines: (0..fft / 2).map(|index| angle(index).sin()).collect(),
-            reversed: (0..fft).map(|index| index.reverse_bits() >> (usize::BITS - bits)).collect(),
-        }
+        let filters = triangles(rate, fft, bins, 20.0, rate as f64 / 2.0).into_iter().map(|(first, weights)| (first, weights.into_iter().map(|weight| weight as f32).collect())).collect();
+        Bank { hamming, filters, fft: Fft::new(fft) }
     })
 }
 
@@ -139,26 +112,9 @@ fn log_mel(samples: &[f32], into: &mut [f32]) -> f64 {
         frame[index] -= 0.97 * frame[index - 1];
     }
     frame[0] -= 0.97 * frame[0];
-    let mut re: Vec<f64> = bank.reversed.iter().map(|&source| if source < length { frame[source] * bank.hamming[source] as f64 } else { 0.0 }).collect();
+    let mut re: Vec<f64> = (0..fft).map(|index| if index < length { frame[index] * bank.hamming[index] as f64 } else { 0.0 }).collect();
     let mut im = vec![0.0f64; fft];
-    let mut size = 2;
-    while size <= fft {
-        let half = size / 2;
-        let stride = fft / size;
-        for start in (0..fft).step_by(size) {
-            for k in 0..half {
-                let (cos, sin) = (bank.cosines[k * stride], bank.sines[k * stride]);
-                let (a, b) = (start + k, start + k + half);
-                let tr = re[b] * cos - im[b] * sin;
-                let ti = re[b] * sin + im[b] * cos;
-                re[b] = re[a] - tr;
-                im[b] = im[a] - ti;
-                re[a] += tr;
-                im[a] += ti;
-            }
-        }
-        size <<= 1;
-    }
+    bank.fft.transform(&mut re, &mut im);
     for (slot, (first, weights)) in into.iter_mut().zip(&bank.filters) {
         let sum: f64 = weights.iter().enumerate().map(|(index, &weight)| weight as f64 * (re[first + index] * re[first + index] + im[first + index] * im[first + index])).sum();
         *slot = sum.max(f32::EPSILON as f64).ln() as f32;

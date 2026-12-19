@@ -91,15 +91,16 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         puppet.animator.reseed(crate::motion::Random(SEED));
         let mut pointing = Pointing::default();
         let mut work = Vec::new();
+        let mut playing = Duration::ZERO;
         let mut played = Vec::new();
         let gpu_before = gpu_time();
         let mut clipped = 0;
         let mut motion = Motion::default();
         let outlines = HashMap::from([(Hand::Right, OUTLINE)]);
-        let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, mouth: f32, picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
+        let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, (mouth, viseme): (f32, usize), picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
             let started = Instant::now();
             let hands: Vec<HandPose> = hand.into_iter().map(|pose| HandPose { hand: Hand::Right, pose }).collect();
-            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, &outlines), mouth, pointing, started, |_| Some(TARGET));
+            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, &outlines), mouth, viseme, pointing, started, |_| Some(TARGET));
             let quad = facing(stand.apply([0.0, -FLOOR, 0.0]), HEAD);
             let local = quad.inverse();
             puppet.draw(&posed, local.mat4() * body);
@@ -129,22 +130,32 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         };
         let frames = |span: Duration| (span.as_secs_f64() / FRAME.as_secs_f64()) as usize;
         if let Some(samples) = &speech {
+            let mut reply = crate::audio::PlaybackBuffer::default();
+            let mut output = vec![0.0; (FRAME.as_secs_f64() * crate::audio::RATE as f64).round() as usize];
+            let mut arriving = samples.chunks(output.len());
             let mut mouth = 0.0;
-            let per_frame = FRAME.as_secs_f64() * crate::audio::RATE as f64;
-            for at in 0..=(samples.len() as f64 / per_frame).ceil() as usize {
-                mouth = crate::audio::follow(mouth, crate::audio::level_at(samples, (at as f64 * per_frame) as usize));
-                frame(&mut puppet, &mut pointing, HELD, None, mouth, None)?;
+            loop {
+                match arriving.next() {
+                    Some(packet) => reply.push(packet),
+                    None if reply.queued() == 0 => break,
+                    None => {}
+                }
+                let pulled = Instant::now();
+                reply.pull(&mut output);
+                playing += pulled.elapsed();
+                mouth = crate::audio::follow(mouth, reply.level());
+                frame(&mut puppet, &mut pointing, HELD, None, (mouth, reply.viseme()), None)?;
             }
         }
         for at in 0..frames(IDLE) {
-            frame(&mut puppet, &mut pointing, HELD, None, 0.0, (at + 1 == frames(IDLE)).then(|| pictures.join("idle.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, None, (0.0, 0), (at + 1 == frames(IDLE)).then(|| pictures.join("idle.png")).as_deref())?;
         }
         for at in 0..frames(CARRIED + SETTLE) {
-            frame(&mut puppet, &mut pointing, carried(at as f32 / frames(CARRIED) as f32), None, 0.0, None)?;
+            frame(&mut puppet, &mut pointing, carried(at as f32 / frames(CARRIED) as f32), None, (0.0, 0), None)?;
         }
         for at in 0..frames(TOUCHED + SETTLE) {
             let progress = at as f32 / frames(TOUCHED) as f32;
-            frame(&mut puppet, &mut pointing, HELD, (progress < 1.0).then(|| sweeping(progress)), 0.0, (at == frames(TOUCHED) / 4).then(|| pictures.join("touched.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, (progress < 1.0).then(|| sweeping(progress)), (0.0, 0), (at == frames(TOUCHED) / 4).then(|| pictures.join("touched.png")).as_deref())?;
         }
         for gesture in action::gestures() {
             if !puppet.animator.gesture(gesture) {
@@ -152,7 +163,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             }
             played.push(gesture);
             for at in 0..frames(GESTURE) {
-                frame(&mut puppet, &mut pointing, HELD, None, speaking(at), (at == frames(GESTURE_PICTURE)).then(|| pictures.join(format!("gesture-{gesture}.png"))).as_deref())?;
+                frame(&mut puppet, &mut pointing, HELD, None, (speaking(at), crate::viseme::AA), (at == frames(GESTURE_PICTURE)).then(|| pictures.join(format!("gesture-{gesture}.png"))).as_deref())?;
             }
         }
         let mut rows = String::from("seconds,probe,phase,gap_mm,bone,turn_deg_since_near\n");
@@ -176,7 +187,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             let mut rest: HashMap<usize, glam::Quat> = HashMap::new();
             let mut picture = None;
             while phase != Phase::Done {
-                let posed = frame(&mut puppet, &mut pointing, HELD, (!matches!(phase, Phase::Settle(_))).then(|| held(at)), 0.0, picture.take().map(|name: String| pictures.join(name)).as_deref())?;
+                let posed = frame(&mut puppet, &mut pointing, HELD, (!matches!(phase, Phase::Settle(_))).then(|| held(at)), (0.0, 0), picture.take().map(|name: String| pictures.join(name)).as_deref())?;
                 clock += 1;
                 let seconds = clock as f32 * FRAME.as_secs_f32();
                 let tip = puppet.reach.iter().find(|reach| reach.hand == FINGERTIP).copied();
@@ -249,7 +260,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         print!("{}: contact\n{log}", avatar.id);
         pointing.start("target".into(), Instant::now());
         for at in 0..frames(POINT) {
-            frame(&mut puppet, &mut pointing, HELD, None, speaking(at), (at == frames(POINT_PICTURE)).then(|| pictures.join("point.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, None, (speaking(at), crate::viseme::AA), (at == frames(POINT_PICTURE)).then(|| pictures.join("point.png")).as_deref())?;
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
@@ -269,7 +280,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let mut sorted = measured.clone();
         sorted.sort_by(f64::total_cmp);
         let report = format!(
-            "{}: {} vertices, {} joints, {}; gestures {played:?}; pointed with the {pointed}; {} frames past the first 45: work mean {:.2} p95 {:.2} max {:.2} ms; GPU {gpu} per frame; {glided}{}",
+            "{}: {} vertices, {} joints, {}; gestures {played:?}; pointed with the {pointed}; {} frames past the first 45: work mean {:.2} p95 {:.2} max {:.2} ms; GPU {gpu} per frame; {}{glided}{}",
             avatar.id,
             puppet.skinned.vertices.len(),
             puppet.skinned.joints(),
@@ -278,6 +289,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             measured.iter().sum::<f64>() / measured.len() as f64,
             sorted[sorted.len() * 95 / 100],
             sorted[sorted.len() - 1],
+            speech.as_ref().map_or(String::new(), |samples| format!("speech played in {:.2} ms a second of it; ", playing.as_secs_f64() * 1e3 / (samples.len() as f64 / crate::audio::RATE as f64))),
             grounded.join("; "),
         );
         println!("{report}");
@@ -366,7 +378,7 @@ fn stand(puppet: &mut crate::Puppet, renderer: &mut Renderer, distance: f32, spa
     let mut last = None;
     for _ in 0..frames {
         let started = Instant::now();
-        let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], 0.0, &mut Pointing::default(), started, |_| None);
+        let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], 0.0, 0, &mut Pointing::default(), started, |_| None);
         let figure = facing(stand.apply([0.0, -FLOOR * size, 0.0]), head.t);
         let (quad, half) = match stance {
             Stance::Grounded => grown_window(&puppet.skinned, &puppet.drawn.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),

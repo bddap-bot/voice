@@ -91,6 +91,10 @@ impl Session {
         self.played.lock().unwrap().level()
     }
 
+    pub fn viseme(&self) -> usize {
+        self.played.lock().unwrap().viseme()
+    }
+
     pub fn silence(&self, on: bool) {
         self.played.lock().unwrap().silence(on);
     }

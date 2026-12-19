@@ -365,6 +365,10 @@ impl Voice {
         awake.mouth = audio::follow(awake.mouth, awake.session.level());
         awake.mouth
     }
+
+    pub fn viseme(&self) -> usize {
+        self.awake.as_ref().map_or(0, |awake| awake.session.viseme())
+    }
 }
 
 #[cfg(test)]

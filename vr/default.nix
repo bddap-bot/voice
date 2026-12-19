@@ -33,6 +33,16 @@ let
     fangjun-test-sr-1 = { path = "test/fangjun-test-sr-1.wav"; sha256 = "9175e523081bf6a630ce72a55b05f92148eaafaf58cbbbe743686cd81c50848e"; };
     speaker2_a_en = { path = "test/3d-speaker/speaker2_a_en_16k.wav"; sha256 = "a723c134978a17fe12ca2374d0281a8003a56fa44ff9d2249a08791714983362"; };
   }));
+  # The scripted phoneme sequences in each American English MBROLA voice, at the rate the overlay plays speech.
+  phonemes = pkgs.runCommand "voice-vr-phonemes" { nativeBuildInputs = [ pkgs.mbrola pkgs.sox ]; } ''
+    mkdir $out
+    for voice in us1 us2 us3; do
+      for script in ${./visemes/scripted}/*.pho; do
+        mbrola -e ${pkgs.mbrola}/share/mbrola/voices/$voice/$voice $script spoken.wav
+        sox spoken.wav -r 48000 -e floating-point -b 32 -c 1 -t raw $out/$voice-$(basename $script .pho).f32
+      done
+    done
+  '';
   # The newest glibc the standalone headset's SteamOS ships; the bundle runs on the system's own loader and libraries.
   deviceGlibc = "2.39";
   host = target: let
@@ -79,7 +89,7 @@ let
     pname = "voice-vr";
     src = pkgs.lib.fileset.toSource {
       root = ./..;
-      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ./golden ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/live.js ../docs/speaker.js ../docs/turn.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ];
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/live.js ../docs/speaker.js ../docs/turn.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ];
     };
     preBuild = ''
       # Cargo reads a dependency newer than its dependent as rebuilt; the store's one mtime keeps copy order out of that test.
@@ -90,7 +100,7 @@ let
     preCheck = ''
       export LD_LIBRARY_PATH=${pkgs.vulkan-loader}/lib
       export VK_ICD_FILENAMES=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json
-      export VOICE_VR_SPEAKER_MODEL=${speakerModel} VOICE_VR_SPEECH=${speech} VOICE_VR_ACTION_MODEL=${actionModel} VOICE_VR_TURN_MODEL=${turnModel}
+      export VOICE_VR_SPEAKER_MODEL=${speakerModel} VOICE_VR_SPEECH=${speech} VOICE_VR_ACTION_MODEL=${actionModel} VOICE_VR_TURN_MODEL=${turnModel} VOICE_VR_PHONEMES=${phonemes}
       export VOICE_VR_EXPORTER_FIXTURE=$NIX_BUILD_TOP/cargo-vendor-dir/avatar-core-0.1.0/fixtures/synthetic.glb
     '';
   } // pkgs.lib.optionalAttrs (!cross) {
@@ -130,7 +140,7 @@ let
     substitute ${./voice-vr.vrmanifest} $out/voice-vr.vrmanifest --replace-fail '"binary_path_linux": "@out@/bin/voice-vr"' '"binary_path_linux_arm": "bin/voice-vr"'
   '';
 in
-pkgs.runCommand "voice-vr-${native.version}" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = rec { inherit bundle; simulatedController = import ./simulated { inherit pkgs; }; harness = import ./harness { inherit pkgs simulatedController; }; }; } ''
+pkgs.runCommand "voice-vr-${native.version}" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = rec { inherit bundle; unchecked = native.overrideAttrs { doCheck = false; }; simulatedController = import ./simulated { inherit pkgs; }; harness = import ./harness { inherit pkgs simulatedController; }; }; } ''
   makeWrapper ${native}/bin/voice-vr $out/bin/voice-vr \
     --prefix LD_LIBRARY_PATH : ${runtimeLibraries} \
     --set-default VOICE_VR_SPEAKER_MODEL ${speakerModel} \

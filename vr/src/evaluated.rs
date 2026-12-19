@@ -149,11 +149,14 @@ pub struct Inputs {
     pub blink: f32,
     /// The gesture each hand makes, left then right, with its weight.
     pub gestures: [(Gesture, f32); 2],
+    /// The real time since the last frame, which a held-up frame's `delta` is capped below; `None` is `delta`. The
+    /// figure's velocity divides its motion by it.
+    pub elapsed: Option<f32>,
 }
 
 impl Default for Inputs {
     fn default() -> Inputs {
-        Inputs { mouth: 0.0, blink: 0.0, gestures: [(Gesture::Neutral, 0.0); 2] }
+        Inputs { mouth: 0.0, blink: 0.0, gestures: [(Gesture::Neutral, 0.0); 2], elapsed: None }
     }
 }
 
@@ -273,10 +276,10 @@ impl Evaluated {
             (sender.at, sender.shape) = (at, if along.length() == 0.0 { ContactShape::Sphere { radius } } else { ContactShape::Capsule { radius, height } });
             senders.push(sender.clone());
         }
-        let Inputs { mouth, blink, gestures } = inputs;
+        let Inputs { mouth, blink, gestures, elapsed } = inputs;
         self.evaluator.set_eyes(blink, 0.0);
         let speaking = mouth > 0.0 && self.mouth.is_some();
-        let ([x, y, z], turning) = self.motion.step(translation, rotation, scale.x, delta);
+        let ([x, y, z], turning) = self.motion.step(translation, rotation, scale.x, elapsed.unwrap_or(delta));
         let [(left, left_weight), (right, right_weight)] = gestures;
         for (name, value) in [
             ("Viseme", if speaking { AA } else { 0.0 }),
@@ -613,6 +616,9 @@ mod tests {
         let read = |live: &Evaluated, name: &str| live.evaluator.animator().builtin(name).unwrap();
         assert!((read(&live, "VelocityZ") - 1.0 / size).abs() < 0.05, "carried ahead at 1 m/s at a fifth of its size moves it 5 of its own metres a second: {}", read(&live, "VelocityZ"));
         assert_eq!((read(&live, "VelocityX"), read(&live, "AngularY"), read(&live, "VRMode")), (0.0, 0.0, 1.0));
+        let held_up = Mat4::from_translation(Vec3::new(0.0, 1.0, 89.0 * DELTA + 0.5)) * Mat4::from_scale(Vec3::splat(size));
+        live.step(&model, &mut model.rest(), held_up, &[], Inputs { elapsed: Some(0.5), ..Inputs::default() }, 0.05, &mut hidden);
+        assert!((read(&live, "VelocityZ") - 1.0 / size).abs() < 0.05, "a frame held up half a second divides its motion by the half second: {}", read(&live, "VelocityZ"));
         live.lose_track();
         let far = Mat4::from_translation(Vec3::new(3.0, 1.0, 0.0)) * Mat4::from_scale(Vec3::splat(size));
         live.step(&model, &mut model.rest(), far, &[], Inputs::default(), DELTA, &mut hidden);

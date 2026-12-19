@@ -165,6 +165,9 @@ struct Puppet {
     core: evaluated::Evaluated,
 }
 
+/// The longest step the figure's animation takes, however long a frame was held up.
+const MAX_STEP: f32 = 0.05;
+
 /// How far into a point its hand makes VRChat's pointing gesture.
 const POINTED: f32 = 0.5;
 
@@ -299,7 +302,9 @@ fn dressed(Fetched { mut model, mut clips, core, .. }: Fetched, id: &str, render
 }
 
 impl Puppet {
-    fn step(&mut self, delta: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
+    /// Steps the figure `elapsed` seconds on, its animation by at most `MAX_STEP` of them.
+    fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
+        let delta = elapsed.min(MAX_STEP);
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
         }
@@ -322,7 +327,7 @@ impl Puppet {
         // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and `aa` viseme.
         let faces = self.model.has_faces();
         let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
-        let inputs = evaluated::Inputs { mouth: core_mouth, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand) };
+        let inputs = evaluated::Inputs { mouth: core_mouth, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand), elapsed: Some(elapsed) };
         let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
         self.reach = reach;
         self.drawn.rematerial(&moved);
@@ -856,10 +861,10 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             board_overlay.texture(&mut board_image.upload(&image)?)?;
             board_overlay.show();
         }
-        let delta = interval.as_secs_f32().min(0.05);
+        let delta = interval.as_secs_f32().min(MAX_STEP);
         puppet.animator.walk(matches!(&anchor, Anchor::Grounded(floor) if floor.going()) && size == puppet.full);
         let full = puppet.full;
-        let (posed, body, stand) = puppet.step(delta, |feet| {
+        let (posed, body, stand) = puppet.step(interval.as_secs_f32(), |feet| {
             match &mut anchor {
                 Anchor::Grounded(floor) => {
                     let placed = floor.step(feet.filter(|_| size == full).map(|feet| feet.map(|foot| placement::scale(foot, full))), &head, delta);

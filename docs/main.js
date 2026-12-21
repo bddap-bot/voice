@@ -1065,6 +1065,7 @@ function liveClosed(payload) {
   }
 }
 function relayTurn(owner) {
+  if (hold.held && trace.endsRequest()) return;
   const request = trace.beforeNameCall();
   if (request !== null && (request || hold.held || hubWaiting.size)) return quietAfter(owner);
   // A closing arrives in pieces, so it is judged on everything said since the last hand-off; it drops a hand-off only the page holds.
@@ -1161,7 +1162,7 @@ function sendDraft() {
 function delegate(id, owner) {
   if (!owner || typeof id !== 'string') return;
   owner.delegations.add(id);
-  if (!hubTurn?.started && trace.pending().sent) quietAfter(owner);
+  if (!hubTurn && trace.pending().sent) quietAfter(owner);
   if (trace.endsRequest()) handOff(id);
   else hold.due(id, true);
 }
@@ -1175,7 +1176,7 @@ function handOff(id) {
   }
   const turn = trace.delegated(id);
   hubWaiting.add(id);
-  if (!hubTurn?.started) quietAfter(starting ?? conversation?.audioOwner);
+  if (!hubTurn) quietAfter(starting ?? conversation?.audioOwner);
   puppetRuntime?.waiting(true);
   const traceparent = stageTrace?.delegationCreated(id);
   if (!turn.sent) return hubFailed(id, 'no transcript before the delegation');

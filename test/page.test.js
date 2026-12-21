@@ -1589,7 +1589,7 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result, ['The printer is idle.'], stderr);
 });
 
-test('a reply delivered mid-utterance plays, but the next relay mutes the model again', async () => {
+for (const [when, source] of [['before', 'page'], ['after', 'page'], ['after', 'model'], ['after', 'explicit']]) test(`a reply delivered mid-utterance starts ${when} the next ${source} relay, then playback mutes again`, async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   hear('Check the printer.');
@@ -1599,10 +1599,13 @@ window.addEventListener('test-ready', async () => {
   hear('And the backup');
   replyFromHub('printer', 'first', ['The printer is idle.']);
   await until(() => globalThis.hubAcks?.includes('first'));
-  hear(' from yesterday?');
+  hear(' from yesterday?${source === 'explicit' ? ' Fly, Corvus.' : ''}');
+  if (${source === 'model'}) delegateTurn('backup');
+  const relayed = () => globalThis.delegateFrames.length === 2;
+  if (${when === 'after'}) await until(relayed);
   emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
   say('The printer');
-  await until(() => globalThis.delegateFrames.length === 2);
+  await until(relayed);
   say(' is idle.');
   emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
   await nextTask();
@@ -1698,8 +1701,8 @@ window.addEventListener('test-ready', async () => {
     ['hand-off-quiet', { on: true }],
     ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 25 }],
     ['hub-reply-handed', { id: 'item_backup' }],
-    ['hand-off-quiet', { on: true }],
     ['hub-reply-unspoken', { id: 'item_backup', reason: 'user spoke' }],
+    ['hand-off-quiet', { on: true }],
   ]);
 });
 

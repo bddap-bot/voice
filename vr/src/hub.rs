@@ -353,7 +353,7 @@ impl Hub {
 
     pub fn delegated(&mut self, id: &str, trace: &mut Trace, now: Instant) {
         self.owned.insert(id.to_owned());
-        if !matches!(self.turn, Some(Turn::Speaking)) && !trace.pending(now).text.is_empty() {
+        if self.turn.is_none() && !trace.pending(now).text.is_empty() {
             self.quiet_after(now);
         }
         if trace.ends_request() {
@@ -413,7 +413,7 @@ impl Hub {
         let at = trace.len();
         trace.calls.asked(id, &delegation.text, at);
         self.waiting.insert(id.to_owned());
-        if !matches!(self.turn, Some(Turn::Speaking)) {
+        if self.turn.is_none() {
             self.quiet_after(now);
         }
         tracing::info!("delegating {id}: {:?}", delegation.text);
@@ -483,6 +483,9 @@ impl Hub {
     }
 
     fn relay_turn(&mut self, trace: &Trace, now: Instant) {
+        if self.held.is_some() && trace.ends_request() {
+            return;
+        }
         if trace.before_name_call().is_some_and(|request| !request.is_empty() || self.held.is_some() || !self.waiting.is_empty()) {
             return self.quiet_after(now);
         }
@@ -1304,6 +1307,29 @@ mod tests {
         assert!(f.hub.silenced());
         f.hub.model_turn(false, &mut f.trace, f.now);
         assert!(!f.hub.silenced());
+    }
+
+    #[test]
+    fn a_reply_delivered_mid_utterance_can_start_after_the_next_hand_off() {
+        for source in ["page", "model", "explicit"] {
+            let mut f = Fixture::new();
+            f.hear("Check the printer.");
+            f.delegate("printer");
+            f.hear("And the backup");
+            f.reply(reply("printer", "first", &["The printer is idle."]));
+            f.hear(if source == "explicit" { " from yesterday? Fly, Corvus." } else { " from yesterday?" });
+            match source {
+                "model" => f.delegate("backup"),
+                "explicit" => f.wait(Duration::ZERO, false),
+                _ => f.wait(quiet(), false),
+            }
+            assert_eq!(f.frames("delegate").len(), 2);
+            assert!(!f.hub.silenced());
+            f.speak("The printer is idle.");
+            f.wait(TURN_QUIET, true);
+            assert!(f.hub.silenced());
+            assert_eq!(f.frames("hub-heard")[0]["said"], "The printer is idle.");
+        }
     }
 
     #[test]

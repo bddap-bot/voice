@@ -400,6 +400,16 @@ struct Geometry {
     part: f32,
 }
 
+impl Handoff<Overlay<'_>> {
+    pub fn sort_orders(&self) -> [(sys::VROverlayHandle_t, Result<u32, sys::EVROverlayError>); 2] {
+        self.surfaces.each_ref().map(|surface| {
+            let mut order = 0;
+            let error = call!(surface.runtime.overlay, GetOverlaySortOrder, surface.handle, &mut order);
+            (surface.handle, if error == 0 { Ok(order) } else { Err(error) })
+        })
+    }
+}
+
 impl<S: Surface> Handoff<S> {
     pub fn new(surfaces: [S; 2]) -> Handoff<S> {
         Handoff { surfaces, shown: None, staged: None, moved: false, held: None }

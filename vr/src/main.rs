@@ -524,6 +524,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let epoch = Instant::now();
     let mut last = epoch;
     let mut pressing: Option<(u32, Vec3)> = None;
+    let mut awaiting_spawn = false;
     let mut anchor = Anchor::Riding;
     let mut glide = Glide::default();
     let mut was_full = false;
@@ -636,6 +637,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         if summoned {
             spotter = None;
             voice.summon();
+            awaiting_spawn = true;
+            tracing::info!("summon: head {:.4?}, left {:.4?}, right {:.4?}, overlay handles and sort orders {:?}", runtime.head(&now), hand_now(Hand::Left), hand_now(Hand::Right), overlay.sort_orders());
             puppet.gaze = Gaze::default();
             board.reset();
             board.muted = false;
@@ -905,6 +908,10 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         let shown = renderer.texels(2.0 * half, depth);
         let texels = renderer.density.settle(shown as f32);
         let target = renderer.target_for(texels);
+        if awaiting_spawn {
+            awaiting_spawn = false;
+            tracing::info!("spawn: head {head:.4?}, left {device} {left:.4?}, right {:.4?}, stand {stand:.4?}, size {size:.3}, quad {quad:.4?}, width {:.4} m, eye depths {:.4?} m, controller relative {}", hand(Hand::Right), 2.0 * half, seen.map(|eye| eye[2]), matches!(place, Place::On(..)));
+        }
         if anchored || std::mem::replace(&mut was_full, size == puppet.full) != (size == puppet.full) {
             let state = match anchor { Anchor::Riding => "riding", Anchor::Settling(_) => "settling", Anchor::Stuck(_) => "set down", Anchor::Grounded(_) => "standing on the floor" };
             tracing::info!("puppet {state} at {:.2} m above the floor, size {size:.2}: a {:.2} m quad seen from {depth:.2} m, {texels} texels per eye of a {}x{} target where the display shows {shown}, the budget drawing {:.2} of that", held.t[1], 2.0 * half, target[0], target[1], renderer.density.scale());

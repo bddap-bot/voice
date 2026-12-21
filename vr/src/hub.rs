@@ -551,7 +551,7 @@ impl Hub {
             return;
         }
         while let Some(reply) = self.replies.front_mut() {
-            if reply.submitted == 0 && self.held.is_some() {
+            if reply.submitted == 0 && self.held.is_some() && !trace.pending(now).text.is_empty() {
                 return;
             }
             if reply.status.is_none() && now >= *reply.deadline.get_or_insert(now + TURN_START) {
@@ -1284,5 +1284,31 @@ mod tests {
         f.reply(reply("b", "ok", &["It finished."]));
         f.play("It finished.");
         assert_eq!(f.frames("hub-heard").last().unwrap()["said"], "It finished.");
+    }
+
+    #[test]
+    fn an_empty_duplicate_or_second_pending_request_leaves_only_the_accepted_reply_audible() {
+        for duplicate in [false, true] {
+            let mut f = Fixture::new();
+            f.hear("Check the printer.");
+            f.delegate("printer");
+            if !duplicate {
+                f.hear("And the backup?");
+                f.delegate("backup");
+            }
+            f.reply(reply("printer", "first", &["The printer is idle."]));
+            if duplicate {
+                f.waits = false;
+                f.delegate("duplicate");
+            }
+            f.wait(Duration::from_millis(900));
+            f.stream("The printer is idle.");
+            assert!(f.pull(960).iter().all(|&sample| sample == 0.5), "duplicate={duplicate}");
+            assert_eq!(f.hub.held.is_some(), duplicate);
+            f.drain();
+            f.wait(quiet());
+            assert_eq!(f.frames("delegate").len(), if duplicate { 1 } else { 2 });
+            assert_eq!(f.frames("hub-heard"), [json!({"id":"printer", "stamp":"first", "heard":"spoken", "said":"The printer is idle."})]);
+        }
     }
 }

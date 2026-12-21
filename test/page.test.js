@@ -1601,6 +1601,39 @@ window.addEventListener('test-ready', async () => {
   ]);
 });
 
+for (const duplicate of [false, true]) test(`a ${duplicate ? 'duplicate delegation' : 'second pending request'} leaves only the accepted reply audible`, async () => {
+  const result = await runWakePage(`
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    const turn = type => emitLive({ type: 'turn.' + type, turn: { role: 'assistant' } });
+    globalThis.heldTurns = true;
+    hear('Check the printer.');
+    delegateTurn('printer');
+    await until(() => count('delegate'));
+    if (!${duplicate}) {
+      hear('And the backup?');
+      delegateTurn('backup');
+      await until(() => count('delegate') === 2);
+    }
+    replyFromHub('printer', 'first', ['The printer is idle.']);
+    await until(() => globalThis.hubAcks?.includes('first'));
+    if (${duplicate}) delegateTurn('duplicate');
+    await wait(900);
+    turn('created');
+    speech('printer', 'first', 'The printer is idle.');
+    endSpeech('printer', 'first');
+    await wait(350);
+    turn('done');
+    await wait(500);
+    const answer = captions();
+    turn('created');
+    say('Still checking.');
+    turn('done');
+    await wait(3400);
+    return { answer, spoken: captions(), heard: (globalThis.heardFrames ?? []).map(frame => frame.said), requests: count('delegate') };
+  `);
+  assert.deepEqual(result, { answer: 'The printer is idle.', spoken: 'The printer is idle.', heard: ['The printer is idle.'], requests: duplicate ? 1 : 2 });
+});
+
 test('a new delegation before its transcript cannot speak for an earlier unanswered turn', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {

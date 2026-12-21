@@ -1173,7 +1173,7 @@ function playHubReplies() {
   if (conversation?.renewing) return;
   const reply = hubReplies[0];
   if (!reply) return applyStanding();
-  if (!reply.samples && hold.held) return;
+  if (!reply.samples && hold.held && trace.pending().sent) return;
   const playback = conversation.audioOwner.playback;
   if (!reply.timer) replyWatch.handed(reply.result.id);
   clearTimeout(reply.timer);

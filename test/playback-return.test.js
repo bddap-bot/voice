@@ -84,17 +84,10 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
       window.failures = [];
       window.playback = new LivePlayback(error => failures.push(error.message), document.querySelector('#speaker'));
       window.context = new AudioContext();
-      const oscillator = context.createOscillator(), destination = context.createMediaStreamDestination();
-      oscillator.connect(destination); oscillator.start(); await context.resume();
-      window.sender = new RTCPeerConnection(); window.receiver = new RTCPeerConnection();
-      sender.onicecandidate = ({ candidate }) => { if (candidate) receiver.addIceCandidate(candidate); };
-      receiver.onicecandidate = ({ candidate }) => { if (candidate) sender.addIceCandidate(candidate); };
-      const incoming = new Promise(resolve => receiver.ontrack = event => resolve(event.streams[0]));
-      sender.addTrack(destination.stream.getAudioTracks()[0], destination.stream);
-      await sender.setLocalDescription(await sender.createOffer()); await receiver.setRemoteDescription(sender.localDescription);
-      await receiver.setLocalDescription(await receiver.createAnswer()); await sender.setRemoteDescription(receiver.localDescription);
       const speaker = document.querySelector('#speaker');
-      speaker.srcObject = await playback.attach(await incoming); await speaker.play();
+      speaker.srcObject = await playback.attach(); await speaker.play();
+      const samples = Int16Array.from({ length: 22050 * 90 }, (_, i) => 12000 * Math.sin(i / 8));
+      playback.node.port.postMessage({ type: 'speech', stamp: 'tone', samples, words: [] });
       await context.audioWorklet.addModule('/probe.js');
       const probe = new AudioWorkletNode(context, 'peak-probe');
       context.createMediaStreamSource(speaker.captureStream()).connect(probe).connect(context.destination);
@@ -112,7 +105,7 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
     if (mobile) await evaluate(`dispatchEvent(new Event('blur')); Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' }); Object.defineProperty(document, 'hidden', { configurable: true, value: true }); document.dispatchEvent(new Event('visibilitychange'));`);
     await evaluate(`seen(['blur', 'hidden'], ${leaving})`);
     await evaluate(`(async () => {
-      await playback.context.suspend(); playback.sink.pause(); document.querySelector('#speaker').pause();
+      await playback.context.suspend(); document.querySelector('#speaker').pause();
     })()`);
     assert.equal(await evaluate('document.visibilityState'), 'hidden');
     await evaluate('silent()');
@@ -120,23 +113,22 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
     await call('Target.activateTarget', { targetId });
     if (mobile) await evaluate(`delete document.visibilityState; delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); dispatchEvent(new Event('focus'));`);
     await evaluate(`seen(['visible', 'focus'], ${returning})`);
-    assert.deepEqual(await evaluate('[playback.speaker.paused, playback.sink.paused]'), [false, false], 'returning did not resume playback');
+    assert.deepEqual(await evaluate('playback.speaker.paused'), false, 'returning did not resume playback');
     await evaluate('audible()');
-    const state = await evaluate(`({ events, failures, state: playback.context.state, muted: document.querySelector('#speaker').muted, volume: document.querySelector('#speaker').volume, paused: document.querySelector('#speaker').paused, decoderPaused: playback.sink.paused, target: document.querySelector('a').target })`);
+    const state = await evaluate(`({ events, failures, state: playback.context.state, muted: document.querySelector('#speaker').muted, volume: document.querySelector('#speaker').volume, paused: document.querySelector('#speaker').paused, target: document.querySelector('a').target })`);
     for (const event of ['blur', 'hidden', 'visible', 'focus']) assert.ok(state.events.includes(event), JSON.stringify(state.events));
     assert.deepEqual(state.failures, []);
     assert.equal(state.target, '');
     assert.equal(state.paused, false, JSON.stringify(state));
-    assert.equal(state.decoderPaused, false);
     assert.equal(state.muted, false);
     assert.ok(state.volume > 0);
     t.diagnostic(JSON.stringify(state));
     for (const event of ['visibilitychange', 'focus', 'pageshow']) {
       await evaluate(`(async () => {
-        await playback.context.suspend(); playback.sink.pause(); playback.speaker.pause();
+        await playback.context.suspend(); playback.speaker.pause();
         await silent();
         ${event === 'visibilitychange' ? 'document' : 'window'}.dispatchEvent(new Event('${event}'));
-        if (playback.speaker.paused || playback.sink.paused) throw new Error('${event} did not resume playback');
+        if (playback.speaker.paused) throw new Error('${event} did not resume playback');
         await audible();
       })()`);
       assert.equal(await evaluate('playback.speaker.paused'), false, event);
@@ -153,8 +145,7 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
     assert.equal(await evaluate('playback.speaker.paused'), true);
     await evaluate("dispatchEvent(new Event('pointerdown'))");
     assert.equal(await evaluate('playback.speaker.paused'), false);
-    await evaluate('window.decoder = playback.sink; playback.close()');
-    assert.deepEqual(await evaluate('({ paused: decoder.paused, source: decoder.srcObject, muted: decoder.muted })'), { paused: true, source: null, muted: true });
+    await evaluate('playback.close()');
     await call('Target.activateTarget', { targetId: cover.targetId });
     await call('Target.activateTarget', { targetId });
     assert.equal(await evaluate('playback.context.state'), 'closed');

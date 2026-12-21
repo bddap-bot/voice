@@ -3,7 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, UNDELEGATED_REPLY, WAKE_PHRASE, WOKEN } from '../docs/identity.js';
+import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE, WOKEN } from '../docs/identity.js';
 import { WIDTH, WINDOW } from '../docs/wake.js';
 import { MODEL } from '../docs/speaker.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
@@ -82,6 +82,7 @@ export async function send_only(bytes) {
     };
     return;
   }
+  if (frame.startsWith('speech-cancel\\n')) (globalThis.cancelled ??= []).push(JSON.parse(frame.slice(14)).stamp);
   if (frame.startsWith('hub-ack\\n')) {
     (globalThis.hubAcks ??= []).push(JSON.parse(frame.slice(8)).stamp);
     (globalThis.hubAckFrames ??= []).push(JSON.parse(frame.slice(8)));
@@ -105,6 +106,7 @@ export async function send_only(bytes) {
   }
   else if (frame.startsWith('transcript\\n')) {
     const batch = JSON.parse(frame.slice(frame.indexOf('\\n') + 1));
+    (globalThis.uploaded ??= []).push(...batch.turns);
     deliver(enc.encode('transcript-ack\\n' + JSON.stringify({ session_id: batch.session_id, seq: batch.seq })));
   }
   else if (frame.startsWith('audio\\n')) {
@@ -210,6 +212,21 @@ globalThis.say = (text, start_ms, end_ms) => emitLive({ type: 'output_transcript
 globalThis.delegateTurn = (id) => emitLive({ type: 'delegation.created', item: { id, type: 'delegation', content: [{ type: 'input_text', text: 'Delegated turn.' }], handoff_id: 'handoff_' + id, target: 'client' } });
 globalThis.told = (keep = () => true) => sentLiveEvents.filter(keep).map(({ type, channel, delegation_item_id, content }) => [type, channel, delegation_item_id ?? null, content[0].text]);
 globalThis.closeLive = (reason = 'call ended', offer_id = globalThis.lastOffer?.id) => deliverRelay(new TextEncoder().encode('closed\\n' + JSON.stringify({ reason, offer_id })));
+const relayFrame = (verb, body) => deliverRelay(new TextEncoder().encode(verb + '\\n' + JSON.stringify(body)));
+const captions = () => testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text).join('');
+const speech = (id, stamp, text, { step = 256, offset = 0, part = 0, length } = {}) => {
+  const words = text ? text.split(' ').map((word, i) => ({ word, start: offset + step * i, end: offset + step * (i + 1) })) : [];
+  const samples = Int16Array.from({ length: length ?? step * words.length }, (_, i) => 12000 * Math.sin(i / 8));
+  const pcm = btoa(String.fromCharCode(...new Uint8Array(samples.buffer)));
+  relayFrame('speech', { id, stamp, part, rate: 22050, offset, words, pcm });
+};
+const endSpeech = (id, stamp, status = 'complete') => relayFrame('speech-end', { id, stamp, status });
+const playReply = async (id, stamp, text) => {
+  replyFromHub(id, stamp, [text]);
+  speech(id, stamp, text);
+  endSpeech(id, stamp);
+  await until(() => globalThis.heardFrames?.some(frame => frame.stamp === stamp));
+};
 globalThis.replyFromHub = (id, stamp, commentary = [], timing_ms = 5, extra = {}, image) => {
   const text = new TextEncoder().encode('hub\\n' + JSON.stringify({ id, commentary, instructions: [], timing_ms, stamp, ...extra }) + (image ? '\\n' : ''));
   const frame = new Uint8Array(text.length + (image?.length ?? 0));
@@ -234,7 +251,7 @@ globalThis.microphoneOpens = 0;
 const destination = AudioContext.prototype.createMediaStreamDestination;
 AudioContext.prototype.createMediaStreamDestination = function () {
   const output = destination.call(this);
-  globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
+  if (this.sampleRate !== 22050) globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
   return output;
 };
 Object.defineProperty(navigator, 'mediaDevices', { value: Object.assign(new EventTarget(), { getUserMedia: async () => {
@@ -1355,7 +1372,7 @@ window.addEventListener('test-ready', async () => {
 test('the delegation log renders every trace kind and delegation field', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
-  say('I will inspect the fixture.', 0, 20);
+  await playReply('prior', 'prior', 'I will inspect the fixture.');
   hear('Check the fixture stream.');
   delegateTurn('fixture');
   await until(() => globalThis.delegateFrames?.length);
@@ -1364,7 +1381,7 @@ window.addEventListener('test-ready', async () => {
 });
 `, { size: '1440,900' });
   const observed = result ?? '';
-  const expected = ['MODEL ALONE', 'spoke: I will inspect the fixture.', 'MODEL HEARD', 'heard: Check the fixture stream.', 'DELEGATED', 'sent to hub: Check the fixture stream.', 'context sent: [{"speaker":"live","text":"I will inspect the fixture."}]', 'hub reply: The fixture is complete.', 'hub timing: 42 ms'];
+  const expected = ['HUB SPEECH', 'spoke: I will inspect the fixture.', 'MODEL HEARD', 'heard: Check the fixture stream.', 'DELEGATED', 'sent to hub: Check the fixture stream.', 'context sent: [{"speaker":"live","text":"I will inspect the fixture."}]', 'hub reply: The fixture is complete.', 'hub timing: 42 ms'];
   for (const value of expected) assert.ok(observed.includes(value), `${value}\n${observed}\n${stderr}`);
 });
 
@@ -1392,7 +1409,8 @@ window.addEventListener('test-ready', async () => {
   await until(() => globalThis.delegateFrames?.length);
   replyFromHub('dlg', 'stamp_1', ['Sunny.']);
   await until(() => globalThis.hubAcks?.includes('stamp_1'));
-  say('Sunny.');
+  speech('dlg', 'stamp_1', 'Sunny.');
+  endSpeech('dlg', 'stamp_1');
   await until(() => spans().some((span) => span.name === 'turn'));
   document.body.dataset.result = JSON.stringify({ batches: globalThis.spanBatches ?? [], delegates: globalThis.delegateFrames ?? [] });
 });
@@ -1429,10 +1447,25 @@ window.addEventListener('test-ready', async () => {
   assert.ok(frames.every((frame) => Number.isFinite(frame.duration_ms) && /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/.test(frame.traceparent)));
 });
 
+// Virtual time advances independently of the audio thread. Step completed frames on the test clock.
+const renewalClock = `
+const { LivePlayback } = await import('/live-playback.js');
+LivePlayback.prototype.quiet = async () => {};
+LivePlayback.prototype.attach = async function () {
+  this.context = { sampleRate: 22050, close: async () => {} };
+  this.node = { disconnect() {}, port: { postMessage: data => {
+    if (data.type === 'speech') for (const { word } of data.words) this.reply.played({ word });
+    if (data.type === 'finish') queueMicrotask(() => this.reply.played({ done: true }));
+  } } };
+  return new MediaStream();
+};
+`;
+
 test('a session past twice the window renews at a quiet moment, seeded with the last window, so the turns one call holds stay bounded', async () => {
   const { result, stderr } = await runPage(`
 globalThis.contextTurns = 4;
 window.addEventListener('test-ready', async () => {
+  ${renewalClock}
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const channels = [testChannel];
   const held = [];
@@ -1449,7 +1482,8 @@ window.addEventListener('test-ready', async () => {
   for (let index = 0; index < 24; index++) {
     turn(() => hear('goodbye ' + index));
     await wait(500);
-    turn(() => say('answer ' + index, 0, 10));
+    await playReply('reply', 'stamp' + index, 'answer ' + index);
+    since++;
     await wait(6000);
   }
   held.push(since);
@@ -1477,28 +1511,28 @@ test('a hub reply that arrives while a session renews is spoken on the renewed c
 globalThis.contextTurns = 1;
 window.addEventListener('test-ready', async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  ${renewalClock}
   const first = testChannel;
   globalThis.holdAnswer = true;
   hear('Hello there.');
   await wait(500);
-  say('Let me think.', 0, 10);
+  await playReply('prior', 'prior', 'Let me think.');
   await until(() => offers.length === 2);
   replyFromHub('item_late', 'late_1', ['The printer is idle.']);
   await until(() => globalThis.hubAcks?.includes('late_1'));
   await wait(2000);
-  const before = told(({ channel }) => channel === 'speakable').length;
+  speech('item_late', 'late_1', 'The printer is idle.');
+  endSpeech('item_late', 'late_1');
+  const before = captions();
   releaseAnswer();
-  await until(() => testChannel.sent?.some(({ channel }) => channel === 'speakable'));
-  document.body.dataset.result = JSON.stringify({ before, renewed: testChannel.sent.map(({ type, content }) => [type, content[0].text]), first: (first.sent ?? []).filter(({ channel }) => channel === 'speakable').length });
+  await until(() => heardFrames.length === 2);
+  document.body.dataset.result = JSON.stringify([before, captions(), first.readyState]);
 });
 `, { virtualTime: true });
-  assert.ok(result, stderr);
-  assert.equal(result.before, 0);
-  assert.equal(result.first, 0);
-  assert.deepEqual(result.renewed, [['session.context.append', CLOSING], ['session.context.append', 'The printer is idle.'], ['session.context.append', `${UNDELEGATED_REPLY}\nThe printer is idle.`]]);
+  assert.deepEqual(result, ['Let me think.', 'Let me think. The printer is idle.', 'closed'], stderr);
 });
 
-test('a delegation appends nothing until its hub reply, which reaches Live as speakable context alone, while a display-only push says nothing', async () => {
+test('a display-only push preserves the wait and neither a reply nor a failure sends speakable context', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   const spoken = () => told(({ channel }) => channel === 'speakable');
@@ -1518,17 +1552,14 @@ window.addEventListener('test-ready', async () => {
   delegateTurn('lost');
   await until(() => delegated('lost'));
   deliverRelay(new TextEncoder().encode('hub-error\\n' + JSON.stringify({ id: 'lost', message: 'delegation queue is full' })));
-  await until(() => spoken().some(([, , id]) => id === 'lost'));
+  await until(() => document.querySelector('#log').innerText.includes('delegation queue is full'));
   document.body.dataset.result = JSON.stringify({ closed, pushed, told: spoken(), acks: globalThis.hubAcks ?? [], waiting: testPuppet.calls.filter(([name]) => name === 'waiting').map(([, value]) => value), log: document.querySelector('#log').innerText });
 });
 `);
   assert.ok(result, stderr);
   assert.deepEqual(result.closed, []);
   assert.deepEqual(result.pushed, { told: 0, waiting: [true] });
-  assert.deepEqual(result.told, [
-    ['delegation.context.append', 'speakable', 'slow', 'Four jobs are queued.'],
-    ['delegation.context.append', 'speakable', 'lost', 'The hub request failed.'],
-  ]);
+  assert.deepEqual(result.told, []);
   assert.match(result.log, /Is the printer busy\?[\s\S]*delegation queue is full/);
   assert.deepEqual(result.acks, ['push_1', 'reply_1']);
   assert.deepEqual(result.waiting, [true, false, true, false]);
@@ -1570,52 +1601,6 @@ window.addEventListener('test-ready', async () => {
   ]);
 });
 
-test('a fast reply waits out the current model turn even past the hand-off timeout', async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const modelTurn = (type) => emitLive({ type, turn: { role: 'assistant' } });
-  hear('Check the printer. Fly, Corvus.');
-  delegateTurn('printer');
-  modelTurn('turn.created');
-  replyFromHub('printer', 'first', ['The printer is idle.']);
-  await until(() => globalThis.hubAcks?.includes('first'));
-  await new Promise((resolve) => setTimeout(resolve, 3100));
-  say('I will check.');
-  modelTurn('turn.done');
-  say('The printer is idle.');
-  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text));
-});
-`, { virtualTime: true });
-  assert.deepEqual(result, ['The printer is idle.'], stderr);
-});
-
-for (const [when, source] of [['before', 'page'], ['after', 'page'], ['after', 'model'], ['after', 'explicit']]) test(`a reply delivered mid-utterance starts ${when} the next ${source} relay, then playback mutes again`, async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  hear('Check the printer.');
-  delegateTurn('printer');
-  await until(() => globalThis.delegateFrames?.length);
-  globalThis.heldTurns = true;
-  hear('And the backup');
-  replyFromHub('printer', 'first', ['The printer is idle.']);
-  await until(() => globalThis.hubAcks?.includes('first'));
-  hear(' from yesterday?${source === 'explicit' ? ' Fly, Corvus.' : ''}');
-  if (${source === 'model'}) delegateTurn('backup');
-  const relayed = () => globalThis.delegateFrames.length === 2;
-  if (${when === 'after'}) await until(relayed);
-  emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
-  say('The printer');
-  await until(relayed);
-  say(' is idle.');
-  emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
-  await nextTask();
-  say('I will check.');
-  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text));
-});
-`, { virtualTime: true });
-  assert.deepEqual(result, ['The printer', ' is idle.'], stderr);
-});
-
 test('a new delegation before its transcript cannot speak for an earlier unanswered turn', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
@@ -1637,150 +1622,38 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result, [], stderr);
 });
 
-for (const first of ['transcript', 'delegation']) test(`a relay stays silent with ${first} first and a second pending request, but plays the hub reply`, async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const { LivePlayback } = await import('/live-playback.js');
-  const switches = [];
-  const silence = LivePlayback.prototype.silence;
-  LivePlayback.prototype.silence = function (on) { switches.push(on); return silence.call(this, on); };
-  if (${first === 'delegation'}) delegateTurn('printer');
-  hear('Check the printer.');
-  if (${first === 'transcript'}) delegateTurn('printer');
-  const beforeDispatch = [...switches];
-  emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
-  say('Checking now.');
-  emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
-  await until(() => globalThis.delegateFrames?.length);
-  say('Sure.');
-  hear('And the backup?');
-  delegateTurn('backup');
-  await until(() => globalThis.delegateFrames.length === 2);
-  say('I will check both.');
-  const pending = [...switches];
-  replyFromHub('printer', 'first', ['The printer is idle.']);
-  await until(() => globalThis.hubAcks?.includes('first'));
-  say('The printer is idle.');
-  await nextTask();
-  say('Still checking.');
-  document.body.dataset.result = JSON.stringify({ beforeDispatch, pending, switches, spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
-});
-`, { virtualTime: true });
-  assert.ok(result, stderr);
-  assert.deepEqual(result.beforeDispatch, [true]);
-  assert.deepEqual(result.pending, [true]);
-  assert.deepEqual(result.switches, [true, false, true]);
-  assert.deepEqual(result.spoken, ['The printer is idle.']);
-});
-
-test('after a request closes with the hand-off phrase or a near sound, nothing the model says plays until the hub reply reaches it and its turn then speaking ends, and each reply is logged as spoken or not, without words', async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const { LivePlayback } = await import('/live-playback.js');
-  const silences = [];
-  const silence = LivePlayback.prototype.silence;
-  LivePlayback.prototype.silence = function (on) { silences.push(on); return silence.call(this, on); };
-  const records = () => (globalThis.telemetryBatches ?? []).flat().filter(({ kind, name }) => kind === 'session' && /^(hand-off-quiet|hub-reply-)/.test(name)).map(({ name, detail }) => [name, JSON.parse(detail)]);
-  const modelTurn = (type) => emitLive({ type, turn: { id: 'turn_model', role: 'assistant' } });
-  hear('Hey, Corvus');
-  say('Hello.');
-  hear('Is the printer busy?');
-  delegateTurn('item_printer');
-  await until(() => globalThis.delegateFrames?.length);
-  say('Sure, checking.');
-  const greeting = [...silences];
-  hear('Quiet, Corvus.');
-  modelTurn('turn.created');
-  say('Understood, staying quiet.');
-  replyFromHub('item_printer', 'printer', ['The printer is idle.']);
-  await until(() => globalThis.hubAcks?.includes('printer'));
-  say(' I will hold it.');
-  const replyMidTurn = [...silences];
-  modelTurn('turn.done');
-  say('The printer is idle.');
-  hear('Thanks, Corvus.');
-  const thanks = [...silences];
-  hear('And the backup? Fly, Corvus.');
-  delegateTurn('item_backup');
-  say('Got it, I will hold.');
-  await until(() => globalThis.delegateFrames?.length === 2);
-  hear('Never mind.');
-  say('Okay.');
-  replyFromHub('item_backup', 'backup', ['The backup finished.']);
-  await until(() => globalThis.hubAcks?.includes('backup'));
-  await until(() => globalThis.delegateFrames?.length === 3);
-  hear('Thanks.');
-  await until(() => records().length >= 9);
-  document.body.dataset.result = JSON.stringify({ greeting, replyMidTurn, thanks, silences, records: records(), spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text), sent: globalThis.delegateFrames.map(({ text }) => text), log: document.querySelector('#log').innerText });
-});
-`);
-  assert.ok(result, stderr);
-  assert.deepEqual([result.greeting, result.replyMidTurn, result.thanks, result.silences], [[true], [true], [true, false], [true, false, true, false, true]]);
-  assert.deepEqual(result.spoken, ['Hello.', 'The printer is idle.']);
-  assert.doesNotMatch(result.log, /staying quiet|I will hold/);
-  assert.match(result.sent[1], /And the backup\?$/);
-  assert.equal(result.sent[2], 'Never mind.', 'speech while a request is pending is relayed too');
-  const after = ({ after_ms, ...rest }) => (assert.ok(Number.isInteger(after_ms) && after_ms >= 0), rest);
-  assert.deepEqual(result.records.map(([name, detail]) => [name, 'after_ms' in detail ? after(detail) : detail]), [
-    ['hand-off-quiet', { on: true }],
-    ['hub-reply-handed', { id: 'item_printer' }],
-    ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 57 }],
-    ['hub-reply-spoken', { id: 'item_printer' }],
-    ['hand-off-quiet', { on: true }],
-    ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 25 }],
-    ['hub-reply-handed', { id: 'item_backup' }],
-    ['hub-reply-unspoken', { id: 'item_backup', reason: 'user spoke' }],
-    ['hand-off-quiet', { on: true }],
-  ]);
-});
-
-test('a hand-off phrase with no request in flight is played after three seconds, and a sign-off while quiet still ends the session', async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const records = () => (globalThis.telemetryBatches ?? []).flat().filter(({ kind, name }) => kind === 'session' && name === 'hand-off-quiet').map(({ detail }) => JSON.parse(detail));
-  hear('Check the printer. Quiet, Corvus.');
-  say('Okay.');
-  await wait(3100);
-  say('Staying quiet.');
-  hear('And the backup? Fly, Corvus.');
-  delegateTurn('item_backup');
-  say('My labor here is ended.');
-  await until(() => records().length >= 4);
-  await wait(100);
-  document.body.dataset.result = JSON.stringify({ records: records(), spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text), awake: document.querySelector('#puppet').getAttribute('aria-pressed') });
-});
-`, { virtualTime: true });
-  assert.ok(result, stderr);
-  assert.deepEqual(result.records, [
-    { on: true },
-    { on: false, reason: 'no request', unheard_chars: 5 },
-    { on: true },
-    { on: false, reason: 'sign-off', unheard_chars: 0 },
-  ]);
-  assert.deepEqual(result.spoken, ['Staying quiet.', 'My labor here is ended.']);
-});
-
-test('the quiet after the hand-off phrase outlasts its three seconds when the page hands the request off itself, including a second question ending with the name', async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const records = () => (globalThis.telemetryBatches ?? []).flat().filter(({ kind, name }) => kind === 'session' && name === 'hand-off-quiet').map(({ detail }) => JSON.parse(detail));
-  hear('Check the printer. Fly, Corvus.');
-  say('Okay, staying quiet.');
-  await wait(3100);
-  const relays = globalThis.delegateFrames?.length ?? 0;
-  hear('What time is my flight, Corvus?');
-  say('Your flight leaves at noon.');
-  await wait(3100);
-  await wait(100);
-  document.body.dataset.result = JSON.stringify({ relays, records: records(), spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
-});
-`, { virtualTime: true });
-  assert.ok(result, stderr);
-  assert.equal(result.relays, 1);
-  assert.deepEqual(result.records, [{ on: true }]);
-  assert.deepEqual(result.spoken, []);
+for (const source of ['page', 'model', 'explicit', 'delegation-first']) test(`only relay words play when speech arrives mid-utterance and overlaps a second ${source} wait`, async () => {
+  const result = await runWakePage(`
+    if (${source === 'delegation-first'}) delegateTurn('printer');
+    say('One moment.');
+    hear('Check the printer.');
+    if (${source !== 'delegation-first'}) delegateTurn('printer');
+    await until(() => count('delegate'));
+    globalThis.heldTurns = true;
+    hear('And the backup');
+    say('Sure, I will check.');
+    emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
+    replyFromHub('printer', 'first', ['The printer is idle.']);
+    await until(() => globalThis.hubAcks?.includes('first'));
+    speech('printer', 'first', 'The printer is idle.');
+    endSpeech('printer', 'first');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    const early = captions();
+    hear(' from yesterday?${source === 'explicit' ? ' Fly, Corvus.' : ''}');
+    if (${source === 'model'}) delegateTurn('backup');
+    turnTaps.at(-1).heard({ ended: true, speechEnd: Date.now() });
+    await until(() => count('delegate') === 2);
+    say('The printer is still idle.');
+    await until(() => globalThis.heardFrames?.length);
+    say('Still checking.');
+    emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
+    const second = delegateFrames[1];
+    await playReply(second.id, 'second', 'It finished.');
+    return { early, sent: second.text, captions: captions(), heard: heardFrames.map(frame => frame.said),
+      generated: told(({ channel }) => channel === 'speakable'), acks: hubAckFrames.map(frame => frame.speech) };
+  `);
+  assert.deepEqual(result, { early: '', sent: 'And the backup from yesterday?', captions: 'The printer is idle. It finished.',
+    heard: ['The printer is idle.', 'It finished.'], generated: [], acks: [true, true] });
 });
 
 test('a hand-off waits for the turn to sound ended and the transcript to settle, joining later speech under the newest delegation, or for the quiet', async () => {
@@ -1829,7 +1702,7 @@ window.addEventListener('test-ready', async () => {
   assert.equal(result.tapped, true);
 });
 
-test('while a delegation is pending, each further turn goes to the hub once its speech has been quiet for the hold, and its reply or failure carries a null delegation id', async () => {
+test('while a delegation is pending, each further turn goes to the hub after the hold and replies stay off the model channel', async () => {
   const { result, stderr } = await runPage(`
 globalThis.pageQuiet = true;
 window.addEventListener('test-ready', async () => {
@@ -1865,7 +1738,7 @@ window.addEventListener('test-ready', async () => {
   const door = frames().at(-1).id;
   deliverRelay(new TextEncoder().encode('hub-error\\n' + JSON.stringify({ id: door, message: 'delegation queue is full' })));
   const spoken = () => told(({ channel }) => channel === 'speakable');
-  await until(() => spoken().some(([, , , text]) => text === 'The hub request failed.'));
+  await until(() => document.querySelector('#log').innerText.includes('delegation queue is full'));
   document.body.dataset.result = JSON.stringify({ nothingPending, afterSpeech, beforeTimeout, afterModelDelegation, frames: frames(), told: spoken() });
 });
 `, { virtualTime: true });
@@ -1878,10 +1751,7 @@ window.addEventListener('test-ready', async () => {
     ['item_backup', 'And the backup??'],
     ['page', 'Is the door locked?'],
   ]);
-  assert.deepEqual(result.told, [
-    ['session.context.append', 'speakable', null, 'The printer is idle.'],
-    ['session.context.append', 'speakable', null, 'The hub request failed.'],
-  ]);
+  assert.deepEqual(result.told, []);
 });
 
 test("Live's late delegation of speech the page already handed off joins that hand-off instead of failing", async () => {
@@ -1899,7 +1769,7 @@ window.addEventListener('test-ready', async () => {
   await wait(100);
   replyFromHub(printer, 'printer', ['The printer is idle.']);
   const spoken = () => told(({ channel }) => channel === 'speakable');
-  await until(() => spoken().length);
+  await until(() => globalThis.hubAcks?.includes('printer'));
   document.body.dataset.result = JSON.stringify({ frames: frames(), told: spoken() });
 });
 `, { virtualTime: true });
@@ -1908,30 +1778,7 @@ window.addEventListener('test-ready', async () => {
     ['item_trees', 'Grow the trees.'],
     ['page', 'Also, is the printer busy?'],
   ]);
-  assert.deepEqual(result.told, [['delegation.context.append', 'speakable', 'item_printer', 'The printer is idle.']]);
-});
-
-test("a reply to a turn the model never delegated waits for the model's turn then speaking to end, then goes with the nudge on the developer channel", async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const modelTurn = (type) => emitLive({ type, turn: { id: 'turn_model', role: 'assistant' } });
-  hear('I am curious about the compression experiments.');
-  await wait(3100);
-  modelTurn('turn.created');
-  say('Which ones do you mean?');
-  const id = globalThis.delegateFrames[0].id;
-  replyFromHub(id, 'compression', ['Seventeen runs finished.']);
-  await until(() => globalThis.hubAcks?.includes('compression'));
-  const replies = () => told(({ content }) => ![${JSON.stringify(CLOSING)}, ${JSON.stringify(WOKEN)}].includes(content[0].text));
-  const midTurn = replies();
-  modelTurn('turn.done');
-  document.body.dataset.result = JSON.stringify({ midTurn, after: replies() });
-});
-`, { virtualTime: true });
-  assert.ok(result, stderr);
-  assert.deepEqual(result.midTurn, []);
-  assert.deepEqual(result.after, [['session.context.append', 'speakable', null, 'Seventeen runs finished.'], ['session.context.append', 'developer', null, `${UNDELEGATED_REPLY}\nSeventeen runs finished.`]]);
+  assert.deepEqual(result.told, []);
 });
 
 test("Live's delegation after the page's own hand-off was answered joins it, and the hub's failure is never told", async () => {
@@ -1955,9 +1802,9 @@ window.addEventListener('test-ready', async () => {
 `, { virtualTime: true });
   assert.ok(result, stderr);
   assert.equal(result.delegates, 1);
-  assert.deepEqual(result.told, [['session.context.append', 'speakable', null, 'The printer is idle.']]);
+  assert.deepEqual(result.told, []);
   assert.deepEqual(result.joined, [['item_late', true, true]]);
-  assert.deepEqual(result.spoken, ['The printer is idle.', 'Hello.']);
+  assert.deepEqual(result.spoken, []);
 });
 
 test('a goodbye the model answers without signing off is spent, so a two-word request after it goes to the hub at once', async () => {
@@ -1978,76 +1825,25 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result, { sent: ['Check printer.'], ended: 0 });
 });
 
-test('a sign-off after a closing the page relays plays whole: its words and held audio from the start of its turn', async () => {
+test('relay speech drives mood and delegation drives the hub wait', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
-  const { LivePlayback } = await import('/live-playback.js');
-  const silences = [];
-  const { silence, replay } = LivePlayback.prototype;
-  LivePlayback.prototype.silence = function (on) { silences.push(on ? 'silence' : 'play'); return silence.call(this, on); };
-  LivePlayback.prototype.replay = function () { silences.push('replay'); return replay.call(this); };
-  const modelTurn = (type) => emitLive({ type, turn: { id: 'turn_model', role: 'assistant' } });
-  hear("I'm heading to bed now.");
-  modelTurn('turn.created');
-  say('Sleep well, I will pass that on.');
-  modelTurn('turn.done');
-  modelTurn('turn.created');
-  say('My labor');
-  say(' here is ended.');
-  await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'false');
-  document.body.dataset.result = JSON.stringify({ silences, spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
-});
-`);
-  assert.ok(result, stderr);
-  assert.deepEqual(result.silences, ['silence', 'replay']);
-  assert.deepEqual(result.spoken, ['My labor here is ended.']);
-});
-
-test('a hub reply appends each part as speakable context, scoped to a delegation only when it answers one', async () => {
-  const { result: replies, stderr } = await runPage(`
-window.addEventListener('test-ready', async () => {
-  hear('How many jobs need attention?');
-  delegateTurn('item_mix');
-  await until(() => globalThis.delegateFrames?.length);
-  const replies = {};
-  for (const [id, commentary] of [['item_mix', ['Two jobs need attention.', 'Both are on the display.']], ['share_1', ['The link is the release notes.']]]) {
-    const before = sentLiveEvents.length;
-    replyFromHub(id, id, commentary);
-    await until(() => globalThis.hubAcks?.includes(id));
-    replies[id] = told().slice(before);
-    say(commentary[0]);
-  }
-  document.body.dataset.result = JSON.stringify(replies);
-});
-`);
-  assert.ok(replies, stderr);
-  assert.deepEqual(replies, {
-    item_mix: [
-      ['delegation.context.append', 'speakable', 'item_mix', 'Two jobs need attention.'],
-      ['delegation.context.append', 'speakable', 'item_mix', 'Both are on the display.'],
-    ],
-    share_1: [['session.context.append', 'speakable', null, 'The link is the release notes.'], ['session.context.append', 'developer', null, `${UNDELEGATED_REPLY}\nThe link is the release notes.`]],
-  });
-});
-
-test('output transcript drives mood and delegation drives the hub wait', async () => {
-  const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', () => {
-  say('Sorry, that was my fault.');
   hear('check it');
   delegateTurn('wait_1');
+  await until(() => globalThis.delegateFrames?.length);
+  await playReply('wait_1', 'mood', 'Sorry, that was my fault.');
   until(() => testPuppet.calls.some(([name]) => name === 'mood')).then(() => {
     document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'mood' || name === 'waiting' || name === 'speak').map(([name, value]) => [name, value]));
   });
 });
 `);
-  assert.deepEqual(result, [['speak', 'Sorry, that was my fault.'], ['waiting', true], ['mood', 'apologetic']], stderr);
+  assert.deepEqual(result, [['waiting', true], ['waiting', false], ['speak', 'Sorry,'], ['speak', ' that'], ['speak', ' was'], ['speak', ' my'], ['speak', ' fault.'], ['mood', 'apologetic']], stderr);
 });
 
-test('output transcript can reach a catalog clip action', async () => {
+test('relay speech can reach a catalog clip action', async () => {
   const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', () => {
-  say('Let us applaud that achievement.');
+window.addEventListener('test-ready', async () => {
+  await playReply('action', 'clip', 'Let us applaud that achievement.');
   until(() => testPuppet.calls.some(([name]) => name === 'gesture')).then(() => {
     document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'gesture'));
   });
@@ -2375,7 +2171,7 @@ test('while asleep, anything short of a wake opens no session, asks the hub noth
 
 test('the wake phrase carries earlier turns and a completed-sleep marker into one new session', async () => {
   const result = await runWakePage(`
-    say('The beacon is green.');
+    await playReply('old', 'old', 'The beacon is green.');
     hear('Goodnight, Corvus.');
     signOff();
     await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'false');
@@ -2407,7 +2203,7 @@ test('the wake phrase carries earlier turns and a completed-sleep marker into on
   assert.match(result.context[0].text, /^Context: Archived transcripts of completed conversations, oldest first/);
   const [conversation, ...others] = JSON.parse(result.context[0].text.split('\n').slice(1).join('\n'));
   assert.deepEqual(others, []);
-  assert.deepEqual(conversation.turns, [{ speaker: 'live', text: 'The beacon is green.' }, { speaker: 'user', text: 'Goodnight, Corvus.' }, { speaker: 'live', text: SIGN_OFF }]);
+  assert.deepEqual(conversation.turns, [{ speaker: 'live', text: 'The beacon is green.' }, { speaker: 'user', text: 'Goodnight, Corvus.' }]);
   assert.match(conversation.went_to_sleep, /^about \d+ seconds? ago$/);
   assert.match(result.marker, /^The previous conversation ended and you went to sleep about \d+ seconds? ago\. You have just been woken for a new conversation\. Any earlier goodbye or request to sleep was already completed\./);
   assert.deepEqual(result.wakes, ['0.930']);
@@ -2635,7 +2431,7 @@ test('words heard after the last delegation reach the hub once as the session si
   assert.equal(result.delegates, 1);
   assert.equal(result.ended.length, 1);
   assert.equal(result.ended[0].text, 'Also remember the filament order.');
-  assert.deepEqual(result.ended[0].context, [{ speaker: 'user', text: 'Check the test beacon.' }, { speaker: 'live', text: SIGN_OFF }]);
+  assert.deepEqual(result.ended[0].context, [{ speaker: 'user', text: 'Check the test beacon.' }]);
   assert.ok(Number.isFinite(result.ended[0].duration_ms));
 });
 
@@ -2777,7 +2573,7 @@ test('muting the microphone persists while asleep and into the next session', as
 });
 
 
-test('a muted microphone still sends silent frames, so Live keeps speaking a pushed hub reply', async () => {
+test('a muted microphone keeps sending silence while only relay PCM reaches the speaker', async () => {
   const timelineLive = `
 const level = (frame) => { const samples = new Float32Array(frame.numberOfFrames); frame.copyTo(samples, { planeIndex: 0 }); return samples.reduce((peak, sample) => Math.max(peak, Math.abs(sample)), 0); };
 // The default buffer keeps 10 frames and drops older ones, so a reader starved under load would miss a burst.
@@ -2793,31 +2589,12 @@ navigator.mediaDevices.getUserMedia = async () => {
 const FakeLive = globalThis.RTCPeerConnection;
 globalThis.RTCPeerConnection = class extends FakeLive {
   addTrack(track) {
-    // Speech plays out on an audio clock, as WebRTC's jitter buffer would: the page's MediaStreamSource drops audio written in faster-than-real-time bursts.
-    const voice = new AudioContext(), output = voice.createMediaStreamDestination();
-    let spoken = 0, owed = 0, playout = 0;
     globalThis.sentTrack = track;
     measure(track, sent);
-    const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
-    (async () => {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) return;
-        const { numberOfFrames, sampleRate } = value;
-        value.close();
-        const replies = sentLiveEvents.filter((event) => event.channel === 'speakable').length;
-        if (replies > spoken) { owed += 50 * (replies - spoken); spoken = replies; }
-        if (!owed) continue;
-        owed--;
-        const speech = voice.createBufferSource();
-        speech.buffer = new AudioBuffer({ length: numberOfFrames, sampleRate, numberOfChannels: 1 });
-        speech.buffer.copyToChannel(new Float32Array(numberOfFrames).map((_, index) => 0.5 * Math.sin(index / 4)), 0);
-        speech.connect(output);
-        playout = Math.max(playout, voice.currentTime);
-        speech.start(playout);
-        playout += speech.buffer.duration;
-      }
-    })();
+    const voice = new AudioContext(), output = voice.createMediaStreamDestination();
+    const tone = voice.createOscillator();
+    tone.connect(output);
+    tone.start();
     queueMicrotask(() => this.ontrack?.({ track: output.stream.getAudioTracks()[0], streams: [output.stream] }));
     return super.addTrack(track);
   }
@@ -2836,13 +2613,14 @@ globalThis.RTCPeerConnection = class extends FakeLive {
       measure(sentTrack, muted);
       await until(() => muted.last === 0);
       Object.assign(muted, { frames: 0, peak: 0 });
-      heard.peak = 0;
-      replyFromHub('pushed', 'pushed', ['The beacon is green.']);
+      await until(() => heard.frames > 40);
+      const waitPeak = heard.peak;
+      await playReply('pushed', 'pushed', 'The beacon is green.');
       await until(() => muted.frames > 50 && heard.peak > 0.1);
-      return { open: open > 0.1, muted: document.querySelector('#mic-mute').getAttribute('aria-pressed'), capture: testMicrophoneTrack.readyState, sentFrames: muted.frames > 50, sentPeak: muted.peak, spoken: heard.peak > 0.1, live: document.querySelector('#puppet').getAttribute('aria-pressed') };
+      return { waitPeak, open: open > 0.1, muted: document.querySelector('#mic-mute').getAttribute('aria-pressed'), capture: testMicrophoneTrack.readyState, sentFrames: muted.frames > 50, sentPeak: muted.peak, spoken: heard.peak > 0.1, live: document.querySelector('#puppet').getAttribute('aria-pressed') };
     })()`);
   });
-  assert.deepEqual(result, { open: true, muted: 'true', capture: 'ended', sentFrames: true, sentPeak: 0, spoken: true, live: 'true' });
+  assert.deepEqual(result, { waitPeak: 0, open: true, muted: 'true', capture: 'ended', sentFrames: true, sentPeak: 0, spoken: true, live: 'true' });
 });
 test('a muted microphone runs no wake spotter, not even after a session ends, and unmuting starts one that hears the phrase', async () => {
   const result = await runWakePage(`
@@ -3221,7 +2999,7 @@ test('the words of a request go out as drafts while spoken, and the hand-off sti
 
 test('a woken session receives only the fresh hub reply', async () => {
   const result = await runWakePage(`
-    say('The test beacon is amber.');
+    await playReply('old', 'old', 'The test beacon is amber.');
     signOff();
     await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'false');
     testSpotter.heard({ wake: 0.95 });
@@ -3229,197 +3007,93 @@ test('a woken session receives only the fresh hub reply', async () => {
     hear('Check the test beacon.');
     delegateTurn('fresh');
     await until(() => count('delegate') > 0);
-    replyFromHub('fresh', 'fresh', ['The test beacon is violet.']);
-    await until(() => told().some(([, , id]) => id === 'fresh'));
-    return { sent: delegateFrames.at(-1).text, context: lastOffer.context, appended: told(({ channel, content }) => channel !== 'commentary' && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)})) };
+    await playReply('fresh', 'fresh', 'The test beacon is violet.');
+    await until(() => globalThis.heardFrames?.length === 2);
+    return { sent: delegateFrames.at(-1).text, context: lastOffer.context, appended: told(({ channel, content }) => channel !== 'commentary') };
   `);
   assert.equal(result.sent, 'Check the test beacon.');
   assert.ok(result.context.some((turn) => turn.text.includes('amber')));
-  assert.deepEqual(result.appended, [['session.context.append', 'developer', null, CLOSING], ['session.context.append', 'developer', null, CLOSING], ['delegation.context.append', 'speakable', 'fresh', 'The test beacon is violet.']]);
+  assert.deepEqual(result.appended, Array(2).fill(['session.context.append', 'developer', null, CLOSING]));
 });
 
-test('a first hub reply reaches the model as it arrives, even mid-utterance; each follow-up waits until the model has spoken the reply before it and shows its display only once the model starts speaking it, and barge-in drops the follow-ups still waiting with their displays', async () => {
+test('word offsets drive captions, actions, displays and receipts through gaps and queued replies', async () => {
   const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    const replies = () => told(({ channel }) => channel === 'speakable').map(([, , id, text]) => [id, text]);
-    const shown = () => document.querySelector('#display-items').textContent;
-    hear('Check the test beacon.');
-    delegateTurn('first');
-    await until(() => count('delegate'));
-    globalThis.heldTurns = true;
-    hear(' While that runs, let me tell you');
-    replyFromHub('first', 'ordered_first', ['First part.', 'Second part.'], 5, { first: true });
-    replyFromHub('first', 'ordered_second', ['Slide two.'], 5, { display: { markdown: 'Slide two picture' } });
-    replyFromHub('first', 'ordered_third', ['Slide three.'], 5, { display: { markdown: 'Slide three picture' } });
-    replyFromHub('other', 'ordered_other', ['Other answer.'], 5, { first: true });
-    await until(() => globalThis.hubAcks?.includes('ordered_other'));
-    const held = { replies: replies(), shown: shown().includes('Slide two picture') };
-    hear(' about the garden.');
-    say('First part.');
-    const quiets = quiet.length;
-    quiet.shift()();
-    await until(() => replies().length === 4);
-    const next = { replies: replies().slice(3), shown: shown().includes('Slide two picture') };
-    say('Slide two.');
-    const spoken = shown().includes('Slide two picture');
-    hear('Stop there.');
-    await until(() => sessionEvents('hub-reply-dropped').length);
-    say('Okay.');
-    return { held, quiets, next, spoken, third: shown().includes('Slide three picture'), final: replies().length, dropped: sessionEvents('hub-reply-dropped').map((event) => JSON.parse(event.detail)), acks: hubAcks, log: document.querySelector('#log').innerText.includes('hub reply: First part. Second part. Slide two.') };
+    const actions = () => testPuppet.calls.filter(([name]) => name === 'gesture').map(([, name]) => name);
+    const state = () => [captions(), actions(), document.querySelector('.display-item')?.textContent, globalThis.heardFrames?.length ?? 0];
+    replyFromHub('item', 'a', ['Please applaud.', 'Now.'], 5, { display: { markdown: 'One' } });
+    replyFromHub('item', 'b', ['Done.'], 5, { display: { markdown: 'Two' }, instructions: ['Direction.'] });
+    await until(() => globalThis.hubAcks?.length === 2);
+    const before = state();
+    speech('item', 'a', 'Please applaud.', { length: 1024, step: 2048 });
+    await until(() => captions());
+    await new Promise(resolve => setTimeout(resolve, 200));
+    const gap = state();
+    speech('item', 'a', '', { offset: 1024, length: 3072 });
+    speech('item', 'a', 'Now.', { part: 1, offset: 4096 });
+    endSpeech('item', 'a');
+    speech('item', 'b', 'Done.');
+    endSpeech('item', 'b');
+    const early = told().some(([, , , text]) => text === 'Direction.');
+    await until(() => globalThis.heardFrames?.length === 2 && actions().length);
+    await until(() => (globalThis.uploaded ?? []).some(turn => turn.text.includes('Done.')));
+    return { before, gap, early, after: state(), receipts: heardFrames, last: told().at(-1)[3], stored: uploaded.map(turn => turn.text).join('') };
   `);
-  assert.deepEqual(result, {
-    held: { replies: [['first', 'First part.'], ['first', 'Second part.'], [null, 'Other answer.']], shown: false },
-    quiets: 1,
-    next: { replies: [['first', 'Slide two.']], shown: false },
-    spoken: true,
-    third: false,
-    final: 4,
-    dropped: [{ id: 'first', stamp: 'ordered_third', reason: 'barge-in' }],
-    acks: ['ordered_first', 'ordered_second', 'ordered_third', 'ordered_other'],
-    log: true,
-  });
+  assert.deepEqual(result, { before: ['', [], null, 0], gap: ['Please', [], 'One', 0], early: false,
+    stored: 'Please applaud. Now. Done.', after: ['Please applaud. Now. Done.', ['clap'], 'Two', 2], last: 'Direction.',
+    receipts: [{ id: 'item', stamp: 'a', heard: 'spoken', said: 'Please applaud. Now.' },
+      { id: 'item', stamp: 'b', heard: 'spoken', said: 'Done.' }] });
 });
 
-test('a first reply the model never speaks is reported to the hub as dropped, so the hub can send it again', async () => {
+test('onset pauses the sample clock, confirmed input cancels active and queued speech, stale frames stay silent', async () => {
   const result = await runWakePage(`
-    hear('Is the printer busy?');
-    await new Promise((resolve) => setTimeout(resolve, 3100));
-    const id = delegateFrames[0].id;
-    replyFromHub(id, 'first_stamp', ['The printer is idle.'], 5, { first: true });
-    await until(() => globalThis.hubAcks?.includes('first_stamp'));
-    await new Promise((resolve) => setTimeout(resolve, 21000));
-    return { heard: globalThis.heardFrames, id };
-  `, { virtualTime: true });
-  assert.deepEqual(result.heard, [{ id: result.id, stamp: 'first_stamp', heard: 'dropped', reason: 'no speech' }]);
+    replyFromHub('a', 'one', ['First. Later.']);
+    replyFromHub('b', 'two', ['Queued.'], 5, { display: { markdown: 'Queued' } });
+    speech('a', 'one', 'First. Later.', { step: 14000, length: 16000 });
+    await until(() => captions());
+    turnTaps.at(-1).heard({ onset: 1 });
+    await until(() => sessionEvents('barge-pause').length);
+    await new Promise(resolve => setTimeout(resolve, 750));
+    hear('Stop.');
+    await until(() => globalThis.heardFrames?.length === 2);
+    speech('a', 'one', '', { offset: 16000, length: 12000 });
+    endSpeech('a', 'one');
+    speech('b', 'two', 'Queued.');
+    endSpeech('b', 'two');
+    await playReply('c', 'three', 'Fresh.');
+    return { captions: captions(), receipts: heardFrames, cancelled, displays: document.querySelectorAll('.display-item').length };
+  `);
+  assert.deepEqual(result, { captions: 'First. Fresh.', displays: 0, cancelled: ['one', 'two'], receipts: [
+    { id: 'a', stamp: 'one', heard: 'cut', said: 'First.', reason: 'barge-in' },
+    { id: 'b', stamp: 'two', heard: 'dropped', reason: 'barge-in' },
+    { id: 'c', stamp: 'three', heard: 'spoken', said: 'Fresh.' },
+  ] });
 });
 
-test('each hub reply the model was handed in a turn of its own reports whether it was spoken whole, once its turn ended and playback went quiet, cut after the words whose audio began before a barge-in, or dropped unspoken', async () => {
+test('speech errors and missing frames cannot adopt model speech or block the next reply', async () => {
   const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    let audioAt = 0;
-    Object.defineProperty(document.getElementById('speaker'), 'currentTime', { get: () => audioAt / 1000 });
-    const replies = () => told(({ channel }) => channel === 'speakable').length;
-    hear('Check the test beacon.');
-    delegateTurn('first');
-    await until(() => count('delegate'));
-    replyFromHub('first', 'first_stamp', ['Checking.'], 5, { first: true });
-    replyFromHub('first', 'whole', ['The beacon is amber.']);
-    replyFromHub('first', 'cut', ['The beacon was violet until noon, then it turned silver.']);
-    replyFromHub('first', 'dropped', ['It will be gold tomorrow.']);
-    await until(() => globalThis.hubAcks?.includes('dropped'));
-    say('Checking.', 0, 800);
-    quiet.shift()();
-    await until(() => replies() === 2);
-    emitLive({ type: 'turn.created', turn: { id: 'turn_model', role: 'assistant' } });
-    say('The beacon', 1000, 1600);
-    quiet.shift()();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    const midTurn = replies();
-    say(' is amber.', 1600, 2500);
-    emitLive({ type: 'turn.done', turn: { id: 'turn_model', role: 'assistant' } });
-    await until(() => quiet.length);
-    quiet.shift()();
-    await until(() => replies() === 3);
-    say('The beacon was violet', 3000, 4200);
-    say(' until noon,', 4200, 5000);
-    say(' then it turned silver.', 5000, 6500);
-    audioAt = 4600;
-    hear('Wait.');
+    replyFromHub('a', 'bad', ['Lost.']);
+    say('Lost.');
+    speech('other', 'bad', 'Wrong.');
+    speech('a', 'bad', 'Lost.', { offset: 1 });
+    replyFromHub('b', 'failed', ['Failed.']);
+    endSpeech('b', 'failed', 'error');
+    replyFromHub('d', 'changed', ['Hub.']);
+    speech('d', 'changed', 'Extra.');
+    replyFromHub('c', 'ok', ['Recovered.']);
+    speech('wrong', 'ok', 'Unknown.');
+    speech('c', 'ok', 'Recovered.');
+    endSpeech('c', 'ok');
     await until(() => globalThis.heardFrames?.length === 4);
-    return { midTurn, heard: globalThis.heardFrames };
+    return [captions(), heardFrames.map(frame => frame.heard)];
   `);
-  assert.equal(result.midTurn, 2, 'a pause inside the model\'s turn does not hand it the next follow-up');
-  assert.deepEqual(result.heard, [
-    { id: 'first', stamp: 'first_stamp', heard: 'spoken', said: 'Checking.' },
-    { id: 'first', stamp: 'whole', heard: 'spoken', said: 'The beacon is amber.' },
-    { id: 'first', stamp: 'dropped', heard: 'dropped', reason: 'barge-in' },
-    { id: 'first', stamp: 'cut', heard: 'cut', said: 'The beacon was violet until noon,', reason: 'barge-in' },
-  ]);
-});
-
-test('speech starting over Live pauses what plays, and a barge-in it confirms cuts a follow-up after the words whose audio began before the pause', async () => {
-  const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    const pauses = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    let playback;
-    LivePlayback.prototype.pause = function (level) { pauses.push(level); playback = this; this.pausedChanged(true); };
-    let audioAt = 0;
-    Object.defineProperty(document.getElementById('speaker'), 'currentTime', { get: () => audioAt / 1000 });
-    const replies = () => told(({ channel }) => channel === 'speakable').length;
-    hear('Check the test beacon.');
-    delegateTurn('first');
-    await until(() => count('delegate'));
-    replyFromHub('first', 'first_stamp', ['Checking.'], 5, { first: true });
-    replyFromHub('first', 'cut', ['The beacon was violet until noon, then it turned silver.']);
-    await until(() => globalThis.hubAcks?.includes('cut'));
-    say('Checking.', 0, 800);
-    quiet.shift()();
-    await until(() => replies() === 2);
-    say('The beacon was violet', 1000, 2200);
-    say(' until noon,', 2200, 3000);
-    say(' then it turned silver.', 3000, 4500);
-    audioAt = 2100;
-    turnTaps.at(-1).heard({ onset: 0.2 });
-    audioAt = 3400;
-    hear('Wait.');
-    await until(() => globalThis.heardFrames?.length === 2 && sessionEvents('barge-pause').length);
-    return { pauses, heard: globalThis.heardFrames, events: sessionEvents('barge-pause').length, after: playback.pausedAt };
-  `);
-  assert.deepEqual(result.pauses, [0.2]);
-  assert.equal(result.after, null, 'the barge-in that discarded the pause ends it');
-  assert.equal(result.events, 1);
-  assert.deepEqual(result.heard, [
-    { id: 'first', stamp: 'first_stamp', heard: 'spoken', said: 'Checking.' },
-    { id: 'first', stamp: 'cut', heard: 'cut', said: 'The beacon was violet', reason: 'barge-in' },
-  ]);
-});
-
-test('a hub instruction reaches Live as its own silent developer append only after the reply beside it has been spoken, and an instructions-only reply ends the wait silently', async () => {
-  const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    const told = () => globalThis.told(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)} && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)}));
-    const waiting = () => testPuppet.calls.filter(([name]) => name === 'waiting').map(([, value]) => value).at(-1);
-    hear('Check the test beacon.');
-    delegateTurn('styled');
-    await until(() => count('delegate'));
-    replyFromHub('styled', 'styled_reply', ['The beacon is violet.'], 5, { first: true, instructions: ['While a hub request is pending, hum softly instead of speaking.', 'Keep everything else unchanged.'] });
-    await until(() => globalThis.hubAcks?.includes('styled_reply'));
-    const beside = told();
-    say('The beacon is violet.');
-    await until(() => quiet.length === 2);
-    while (quiet.length) quiet.shift()();
-    await until(() => told().length === 3);
-    const spoken = told().slice(1);
-    hear('Check the printer.');
-    delegateTurn('silent');
-    await until(() => count('delegate') === 2);
-    const pending = waiting();
-    replyFromHub('silent', 'silent_reply', [], 5, { first: true, instructions: ['Answer in one short sentence; keep everything else unchanged.'] });
-    await until(() => told().length === 4);
-    const alone = { told: told().slice(3), pending, waiting: waiting(), speak: testPuppet.calls.filter(([name]) => name === 'speak').length };
-    return { beside, spoken, alone, acks: hubAckFrames };
-  `);
-  const instructions = (text) => ['session.context.append', 'developer', null, text];
-  assert.deepEqual(result, {
-    beside: [['delegation.context.append', 'speakable', 'styled', 'The beacon is violet.']],
-    spoken: [instructions('While a hub request is pending, hum softly instead of speaking.'), instructions('Keep everything else unchanged.')],
-    alone: { told: [instructions('Answer in one short sentence; keep everything else unchanged.')], pending: true, waiting: false, speak: 1 },
-    acks: [{ id: 'styled', stamp: 'styled_reply' }, { id: 'silent', stamp: 'silent_reply' }],
-  });
+  assert.deepEqual(result, ['Recovered.', ['dropped', 'dropped', 'dropped', 'spoken']]);
 });
 
 test('a call past 600 s of audio renews at the next quiet moment and appends nothing to the call it leaves', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  ${renewalClock}
   const first = testChannel;
   const exchange = async (index, seconds) => {
     hear('Hello.');
@@ -3435,7 +3109,7 @@ window.addEventListener('test-ready', async () => {
   document.body.dataset.result = JSON.stringify({
     early,
     offers: offers.map(({ verb, wake }) => ({ verb, wake })),
-    left: (first.sent ?? []).filter(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)} && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)})).map(({ channel, content }) => [channel, content[0].text]),
+    left: (first.sent ?? []).filter(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)}).map(({ channel, content }) => [channel, content[0].text]),
     renewed: testChannel !== first,
   });
 });
@@ -3450,7 +3124,7 @@ window.addEventListener('test-ready', async () => {
 
 test('a restated hub direction is not appended again', async () => {
   const result = await runWakePage(`
-    const told = () => globalThis.told(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)} && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)})).map(([, channel, , text]) => [channel, text]);
+    const told = () => globalThis.told(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)}).map(([, channel, , text]) => [channel, text]);
     for (const id of ['a', 'b']) replyFromHub(id, id, [], 5, { instructions: ['Hum.'] });
     replyFromHub('c', 'c', [], 5, { instructions: ['Whistle.'] });
     await until(() => globalThis.hubAcks?.includes('c'));
@@ -3460,55 +3134,13 @@ test('a restated hub direction is not appended again', async () => {
   assert.deepEqual(result, [['developer', 'Hum.'], ['developer', 'Whistle.']]);
 });
 
-test('pending hub instructions wait for every hub reply appended before them to be spoken, and hold back a first reply that would otherwise jump the queue', async () => {
+test('a missing stream times out and releases standing instructions without model speech', async () => {
   const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    const told = () => globalThis.told(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)} && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)})).map(([, channel, , text]) => [channel, text]);
-    const settle = async () => { await until(() => quiet.length); while (quiet.length) quiet.shift()(); await nextTask(); };
-    replyFromHub('early', 'early', [], 5, { instructions: ['Old direction.'] });
-    await until(() => told().length === 1);
-    replyFromHub('a', 'a', ['Reply A.'], 5, { instructions: ['New direction.'] });
-    await until(() => told().length === 2);
-    replyFromHub('b', 'b', ['Reply B.'], 5, { first: true });
-    await until(() => globalThis.hubAcks?.includes('b'));
-    const held = told();
-    say('Reply A.');
-    await settle();
-    const afterA = told();
-    say('Reply B.');
-    await settle();
-    return { held, afterA, afterB: told() };
-  `);
-  const early = [['developer', 'Old direction.'], ['speakable', 'Reply A.']];
-  assert.deepEqual(result, {
-    held: early,
-    afterA: [...early, ['speakable', 'Reply B.']],
-    afterB: [...early, ['speakable', 'Reply B.'], ['developer', 'New direction.']],
-  });
-});
-
-test('hub instructions wait while their reply stays unspoken past the hub turn timeout, and follow the model speaking it', async () => {
-  const result = await runWakePage(`
-    const { LivePlayback } = await import('/live-playback.js');
-    const quiet = [];
-    LivePlayback.prototype.quiet = () => new Promise((resolve) => quiet.push(resolve));
-    const told = () => globalThis.told(({ channel, content }) => channel !== 'commentary' && content[0].text !== ${JSON.stringify(CLOSING)} && !content[0].text.startsWith(${JSON.stringify(UNDELEGATED_REPLY)})).map(([, channel, , text]) => [channel, text]);
-    replyFromHub('late', 'late', ['Reply.'], 5, { instructions: ['Direction.'] });
-    await until(() => told().length === 1);
-    await new Promise((resolve) => setTimeout(resolve, 21000));
-    const timedOut = told();
-    say('Reply.');
-    await until(() => quiet.length);
-    while (quiet.length) quiet.shift()();
-    await until(() => told().length === 2);
-    return { timedOut, spoken: told() };
+    replyFromHub('a', 'missing', ['Reply.'], 5, { instructions: ['Direction.'] });
+    await until(() => globalThis.heardFrames?.length);
+    return [heardFrames[0], told().at(-1)[3], cancelled];
   `, { virtualTime: true });
-  assert.deepEqual(result, {
-    timedOut: [['speakable', 'Reply.']],
-    spoken: [['speakable', 'Reply.'], ['developer', 'Direction.']],
-  });
+  assert.deepEqual(result, [{ id: 'a', stamp: 'missing', heard: 'dropped', reason: 'speech timeout' }, 'Direction.', ['missing']]);
 });
 
 test('a spoken hub reply that reaches an asleep page is acknowledged as unspoken', async () => {
@@ -3572,7 +3204,7 @@ test('leaving the app keeps the delegation log and whether Live was awake throug
     const offers = () => evaluate(`count('offer')`);
     const memory = () => evaluate(`JSON.parse(lastOffer.context[0].text.split('\\n').slice(1).join('\\n')).flatMap((conversation) => conversation.turns.map((turn) => turn.text))`);
     await until(`document.body?.dataset.startTest === 'puppet'`);
-    await evaluate(`hear('Good morning, Corvus.'); say('Morning, the beacon is green.'); 0`);
+    await evaluate(`hear('Good morning, Corvus.'); playReply('morning', 'morning', 'Morning, the beacon is green.')`);
     const awake = await state();
     events.length = 0;
     await hide();
@@ -3619,7 +3251,7 @@ test('leaving the app keeps the delegation log and whether Live was awake throug
     const killedInView = { ...(await state()), restores: await restores(), offers: await offers() };
     return { awake, frozen, reopened, asleep, slept, wokenHidden, sleptInView, reloadedInView, killedInView };
   });
-  const log = /^MODEL HEARD\nheard: Good morning, Corvus\.\nMODEL ALONE\nspoke: Morning, the beacon is green\.\nMODEL HEARD\nheard: And the tower\?/;
+  const log = /^MODEL HEARD\nheard: Good morning, Corvus\.\nHUB SPEECH\nspoke: Morning, the beacon is green\.\nMODEL HEARD\nheard: And the tower\?/;
   const withoutUsage = (text) => text.replaceAll(/\nsession: [^\n]*/g, '');
   assert.equal(result.awake.pressed, 'true');
   assert.deepEqual(result.frozen, { ...result.awake, lifecycle: ['hidden', 'freeze', 'resume', 'visible'], navigated: [] });

@@ -424,10 +424,6 @@ export class ConversationTrace {
     this.pendingTurns = [];
     this.pendingEntries = new Set();
     this.heardAt = 0;
-    this.nextSpeechSource = 'model alone';
-    this.activeSpeechSource = null;
-    this.lastOutputEnd = null;
-    this.forceNewSpeech = false;
     this.sleeps = sleeps;
     this.window = null;
     this.sessionFrom = entries.length;
@@ -438,11 +434,10 @@ export class ConversationTrace {
     for (let size = 0; start && (size += JSON.stringify(this.entries[start - 1]).length) <= limit;) start--;
     return { entries: this.entries.slice(start), sleeps: this.sleeps.filter(({ index }) => index >= start).map(({ index, at }) => ({ index: index - start, at })) };
   }
-  heard(delta, now = Date.now(), startMs = null) {
-    if (this.activeSpeechSource === 'model after hub reply' && Number.isFinite(startMs) && Number.isFinite(this.lastOutputEnd) && startMs >= this.lastOutputEnd) this.activeSpeechSource = null;
+  heard(delta, now = Date.now()) {
     if (!this.pendingTurns.length) this.heardAt = now;
     let entry = this.entries.at(-1);
-    if (entry?.kind !== 'heard' || this.atSleep()) {
+    if (!this.pendingEntries.has(entry) || this.atSleep()) {
       entry = { kind: 'heard', text: '' };
       this.entries.push(entry);
       this.pendingEntries.add(entry);
@@ -490,7 +485,7 @@ export class ConversationTrace {
     return withoutTrailingPhrase(sent, HAND_OFF_PHRASE) !== sent;
   }
   spendClosing() {
-    const spent = this.entries.at(-1)?.kind === 'spoken' && closes(heardText(this.pendingTurns));
+    const spent = closes(heardText(this.pendingTurns));
     if (spent) this.clearPending();
     return spent;
   }
@@ -527,9 +522,6 @@ export class ConversationTrace {
     if (!entry) return false;
     entry.reply = [entry.timing === null ? '' : entry.reply, ...commentary].filter(Boolean).join(' ');
     entry.timing ??= timing;
-    this.nextSpeechSource = 'model after hub reply';
-    this.activeSpeechSource = null;
-    this.forceNewSpeech = true;
     this.onChange(this.entries);
     return true;
   }
@@ -550,27 +542,20 @@ export class ConversationTrace {
       }
     }
     this.clearPending();
-    this.activeSpeechSource = null;
-    this.nextSpeechSource = 'model alone';
     this.onChange(this.entries);
   }
-  spoke(delta, startMs = null, endMs = null) {
+  spoke(delta, first = false) {
     let entry = this.entries.at(-1);
-    if (entry?.kind !== 'spoken' || this.forceNewSpeech || this.atSleep()) {
-      this.activeSpeechSource ??= this.nextSpeechSource;
-      entry = { kind: 'spoken', source: this.activeSpeechSource, text: '' };
+    if (entry?.kind !== 'spoken' || first || this.atSleep()) {
+      entry = { kind: 'spoken', source: 'hub speech', text: '' };
       this.entries.push(entry);
-      this.nextSpeechSource = 'model alone';
-      this.forceNewSpeech = false;
     }
     entry.text += delta;
-    if (Number.isFinite(endMs)) this.lastOutputEnd = Math.max(this.lastOutputEnd ?? endMs, endMs);
     this.onChange(this.entries);
     return entry;
   }
 }
 
-// Whether speech followed a hub reply handed to the model, as events and times without its words.
 export class ReplyWatch {
   constructor({ record, limitMs, now = () => Date.now(), later = (...args) => globalThis.setTimeout(...args), cancel = (timer) => globalThis.clearTimeout(timer) }) {
     Object.assign(this, { record, limitMs, now, later, cancel, pending: null });
@@ -596,13 +581,8 @@ export class ReplyWatch {
   }
 }
 
-// What the listener heard of a hub follow-up handed to the model: `said` is its spoken transcript as { text, start_ms, end_ms }, and an `ending` without a reason is the quiet after it was spoken. A cut at a known audio time keeps only the words whose audio began before it.
-export function heardReceipt({ id, stamp }, said, { reason, at_ms: at = null, speaking = false } = {}) {
-  const text = (parts) => boundedValue(parts.map((part) => part.text).join('').trim(), 8192);
-  if (!said.length) return { id, stamp, heard: 'dropped', reason: reason ?? 'no speech' };
-  if (!reason) return { id, stamp, heard: 'spoken', said: text(said) };
-  const known = (ms) => Number.isFinite(ms) && Number.isFinite(at);
-  if (!speaking && said.every(({ end_ms }) => !known(end_ms) || end_ms <= at)) return { id, stamp, heard: 'spoken', said: text(said) };
-  const before = text(said.filter(({ start_ms }) => !known(start_ms) || start_ms < at));
-  return before ? { id, stamp, heard: 'cut', said: before, reason } : { id, stamp, heard: 'dropped', reason };
+export function heardReceipt({ id, stamp }, words, reason) {
+  if (!words.length) return { id, stamp, heard: 'dropped', reason: reason ?? 'no speech' };
+  const said = boundedValue(words.join(' '), 8192);
+  return reason ? { id, stamp, heard: 'cut', said, reason } : { id, stamp, heard: 'spoken', said };
 }

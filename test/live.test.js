@@ -236,13 +236,13 @@ test('an ended session keeps its last spoken turn apart from the next session gr
   trace.slept();
   trace.spoke('Hello again.');
   assert.deepEqual(trace.context().slice(-2), [{ speaker: 'live', text: 'The beacon is amber.' }, { speaker: 'live', text: 'Hello again.' }]);
-  assert.equal(trace.entries.at(-1).source, 'model alone');
+  assert.equal(trace.entries.at(-1).source, 'hub speech');
   trace.heard('status again');
   trace.delegated('item_unspoken');
   trace.hub('item_unspoken', ['The beacon is violet.'], 5);
   trace.slept();
   trace.spoke('Hello once more.');
-  assert.equal(trace.entries.at(-1).source, 'model alone');
+  assert.equal(trace.entries.at(-1).source, 'hub speech');
 });
 
 test('a trace snapshot drops its oldest turns past the limit and restores with the same memory', () => {
@@ -333,10 +333,10 @@ test('timeline preserves every heard and spoken fragment around delegation', () 
   assert.equal(delegation.duration_ms, 400);
   assert.deepEqual(trace.entries, [
     { kind: 'heard', text: 'check the ' },
-    { kind: 'spoken', source: 'model alone', text: 'One moment.' },
+    { kind: 'spoken', source: 'hub speech', text: 'One moment.' },
     { kind: 'heard', text: 'deployment' },
     { kind: 'delegation', id: 'item_1', sent: 'check the\ndeployment', context: [{ speaker: 'live', text: 'One moment.' }], reply: 'running', timing: 870, duration_ms: 400 },
-    { kind: 'spoken', source: 'model after hub reply', text: 'It is running.' },
+    { kind: 'spoken', source: 'hub speech', text: 'It is running.' },
   ]);
 });
 
@@ -349,7 +349,7 @@ test('direct response remains visible and later delegation cannot lose pending s
   assert.equal(entry.sent, 'first question\nyes, do that');
   assert.deepEqual(entry.context, [{ speaker: 'live', text: 'Direct answer.' }]);
   assert.equal(trace.entries[1].kind, 'spoken');
-  assert.equal(trace.entries[1].source, 'model alone');
+  assert.equal(trace.entries[1].source, 'hub speech');
   assert.equal(trace.entries[1].text, 'Direct answer.');
 });
 
@@ -394,18 +394,14 @@ test('speech received after a hub reply keeps chronological attribution when inp
   trace.spoke('It is ', 100, 200);
   trace.heard('sorry', 0, 150);
   trace.spoke('running.', 200, 300);
-  assert.deepEqual(trace.entries.filter((entry) => entry.kind === 'spoken').map((entry) => entry.source), ['model after hub reply', 'model after hub reply']);
+  assert.deepEqual(trace.entries.filter((entry) => entry.kind === 'spoken').map((entry) => entry.source), ['hub speech', 'hub speech']);
 });
 
-test('speech after a later user turn is tagged model alone', () => {
+test('adjacent replies have separate transcript entries', () => {
   const trace = new ConversationTrace();
-  trace.heard('status');
-  trace.delegated('item_later');
-  trace.hub('item_later', ['running'], 10);
-  trace.spoke('Running.', 100, 200);
-  trace.heard('thanks', 0, 300);
-  trace.spoke('You are welcome.', 320, 400);
-  assert.equal(trace.entries.at(-1).source, 'model alone');
+  trace.spoke('Running.', true);
+  trace.spoke('Done.', true);
+  assert.deepEqual(trace.entries.map(entry => entry.text), ['Running.', 'Done.']);
 });
 
 test('hub results remain on their delegation when later speech occurs', () => {
@@ -590,13 +586,9 @@ test('the newest turn is the latest the user said since the last delegation, so 
   assert.equal(trace.newestTurn(), '');
 });
 
-test('a follow-up receipt is spoken after the quiet, cut to the words whose audio began before the cut, or dropped when none was heard', () => {
+test('receipts contain only the words that reached playback', () => {
   const reply = { id: 'item', stamp: 's' };
-  const said = [{ text: 'The beacon', start_ms: 0, end_ms: 600 }, { text: ' is violet,', start_ms: 600, end_ms: 1400 }, { text: ' then silver.', start_ms: 1400, end_ms: 2400 }];
-  assert.deepEqual(heardReceipt(reply, said, {}), { id: 'item', stamp: 's', heard: 'spoken', said: 'The beacon is violet, then silver.' });
-  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 1000 }), { id: 'item', stamp: 's', heard: 'cut', said: 'The beacon is violet,', reason: 'barge-in' });
-  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 2500 }), { id: 'item', stamp: 's', heard: 'spoken', said: 'The beacon is violet, then silver.' }, 'its audio had ended before the user spoke');
-  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 2500, speaking: true }).heard, 'cut', 'the model was still speaking it');
-  assert.deepEqual(heardReceipt(reply, said, { reason: 'barge-in', at_ms: 0 }), { id: 'item', stamp: 's', heard: 'dropped', reason: 'barge-in' });
-  assert.deepEqual(heardReceipt(reply, [], { reason: 'no speech' }), { id: 'item', stamp: 's', heard: 'dropped', reason: 'no speech' });
+  assert.deepEqual(heardReceipt(reply, ['The', 'beacon.']), { ...reply, heard: 'spoken', said: 'The beacon.' });
+  assert.deepEqual(heardReceipt(reply, ['The'], 'barge-in'), { ...reply, heard: 'cut', said: 'The', reason: 'barge-in' });
+  assert.deepEqual(heardReceipt(reply, [], 'barge-in'), { ...reply, heard: 'dropped', reason: 'barge-in' });
 });

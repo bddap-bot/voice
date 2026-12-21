@@ -3,30 +3,28 @@ export class LivePlayback {
   constructor(onError, speaker = null, onPause = () => {}) {
     this.onError = onError;
     this.onPause = onPause;
-    this.pausedAt = null;
     this.speaker = speaker;
     this.quietWaiters = [];
     this.closed = false;
   }
-  async attach(stream) {
-    const context = this.context = new AudioContext();
+  async attach() {
+    const context = this.context = new AudioContext({ sampleRate: 22050 });
     audioDiagnostics()?.context(context, 'playback-context');
     await context.audioWorklet.addModule(new URL('./playback-worklet.js', import.meta.url));
     if (this.closed) return null;
-    this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], channelCount: 1, channelCountMode: 'explicit' });
+    this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], numberOfInputs: 0 });
     this.node.port.onmessage = ({ data }) => {
       if (data.error) this.onError(new Error(data.error));
-      if ('paused' in data) this.pausedChanged(data.paused);
+      if ('paused' in data) this.onPause(data.paused);
+      if (this.reply && data.stamp === this.reply.stamp) {
+        const reply = this.reply;
+        if (data.done) this.reply = null;
+        reply.played(data);
+      }
       if (data.quiet) for (const resolve of this.quietWaiters.splice(0)) resolve();
     };
-    this.sink = new Audio();
-    this.sink.muted = true;
-    this.sink.srcObject = stream;
-    await this.sink.play();
-    if (this.closed) return null;
-    this.source = context.createMediaStreamSource(stream);
     const destination = context.createMediaStreamDestination();
-    this.source.connect(this.node).connect(destination);
+    this.node.connect(destination);
     this.outputStream = destination.stream;
     this.lifecycle = new AbortController();
     const options = { signal: this.lifecycle.signal };
@@ -41,7 +39,6 @@ export class LivePlayback {
     // Resume each stage together: awaiting resume first can lose user activation.
     const pending = [];
     if (this.context.state !== 'running') pending.push(this.context.resume());
-    if (this.sink?.paused) pending.push(this.sink.play());
     if (this.speaker?.srcObject?.id === this.outputStream.id && this.speaker.paused) pending.push(this.speaker.play());
     Promise.all(pending).catch((error) => {
       // A browser may require a gesture after an interruption. Keep the session
@@ -49,27 +46,32 @@ export class LivePlayback {
       if (!this.closed && error.name !== 'NotAllowedError' && error.name !== 'AbortError') this.onError(error);
     });
   }
+  push(reply, { pcm, words, rate, offset, part }) {
+    if (rate !== this.context.sampleRate || offset !== reply.samples || !Array.isArray(words) ||
+        (words.length ? offset !== reply.wordEnd : part !== reply.expected[reply.next - 1]?.part)) throw new Error('Invalid speech sequence');
+    const bytes = Uint8Array.from(atob(pcm), c => c.charCodeAt(0));
+    const samples = new Int16Array(bytes.buffer);
+    if (!samples.length) throw new Error('Empty speech frame');
+    for (const { word, start, end } of words) {
+      const expected = reply.expected[reply.next++];
+      if (!expected || expected.part !== part || expected.word !== word || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
+          start < Math.max(offset, reply.wordEnd) || end <= start) throw new Error('Invalid word timing');
+      reply.wordEnd = end;
+    }
+    reply.samples += samples.length;
+    if (reply.samples > reply.wordEnd) throw new Error('Missing word timing');
+    this.reply = reply;
+    this.node.port.postMessage({ type: 'speech', stamp: reply.stamp, samples, words }, [bytes.buffer]);
+  }
+  finish() {
+    this.node.port.postMessage({ type: 'finish' });
+  }
   interrupt() {
-    this.pausedAt = null;
+    this.reply = null;
     this.node?.port.postMessage({ type: 'clear' });
   }
-  pausedChanged(paused) {
-    this.pausedAt = paused && this.speaker ? this.speaker.currentTime * 1000 : null;
-    this.onPause(paused);
-  }
-  // Live's transcript of speech over its own comes over a second after it starts, so speech starting at `level` (RMS) pauses Live's at once; `interrupt` discards what was paused, otherwise it plays on from where it stopped.
   pause(level) {
     this.node?.port.postMessage({ type: 'pause', level });
-  }
-  silence(on) {
-    if (on) this.pausedAt = null;
-    this.node?.port.postMessage({ type: 'silence', on });
-  }
-  replay() {
-    this.node?.port.postMessage({ type: 'replay' });
-  }
-  turnStarted() {
-    this.node?.port.postMessage({ type: 'turn-started' });
   }
   quiet(ms = 2000) {
     if (!this.node || this.closed) return Promise.resolve();
@@ -82,8 +84,6 @@ export class LivePlayback {
     this.closed = true;
     for (const resolve of this.quietWaiters.splice(0)) resolve();
     this.lifecycle?.abort();
-    if (this.sink) { this.sink.pause(); this.sink.srcObject = null; }
-    this.source?.disconnect();
     this.node?.disconnect();
     await this.context?.close().catch(() => {});
   }

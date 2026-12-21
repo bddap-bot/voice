@@ -53,6 +53,14 @@ export async function send_only(bytes) {
   else if (value === 'wake-model') push(enc.encode('wake-model-none'));
   else if (value.startsWith('offer\\n')) { const offer=JSON.parse(value.slice(6)); push(enc.encode('answer\\n'+JSON.stringify({offer_id:offer.id,sdp:'answer',context_turns:20}))); }
   else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('hub\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
+  else if (value.startsWith('hub-ack\\n')) {
+    const { id, stamp, speech } = JSON.parse(value.slice(8));
+    if (!speech) throw new Error('fixture missing speech request');
+    const words = 'The fixture is complete.'.split(' ').map((word, i) => ({ word, start: i * 256, end: (i + 1) * 256 }));
+    push(enc.encode('speech\\n' + JSON.stringify({ id, stamp, rate: 22050, part: 0, offset: 0, words, pcm: btoa('\\0'.repeat(2048)) })));
+    push(enc.encode('speech-end\\n' + JSON.stringify({ id, stamp, status: 'complete' })));
+  }
+  else if (value.startsWith('hub-heard\\n')) globalThis.__smokeReceipt = JSON.parse(value.slice(10));
   else if (value.startsWith('telemetry\\n')) { const batch=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('telemetry-ack\\n'+JSON.stringify({batch_id:batch.batch_id}))); }
 }`;
 
@@ -231,7 +239,7 @@ async function runViewport(viewport, executable, server) {
     const quietLive = () => cdp.evaluate(`new Promise((resolve) => { const deadline = Date.now() + 30000; const check = () => { if (Date.now() - __smokeLiveChannels.at(-1).spokeAt > 2000 || Date.now() > deadline) return resolve(); setTimeout(check, 100); }; check(); })`);
     for(let second=0;second<duration;second++){
       waitingFor = `sample ${second}`;
-      if(second===1){await cdp.evaluate(`${transitions[0]}`);if(mode==='public')await cdp.evaluate(`(async()=>{while(!globalThis.__smokeChannel){if(document.querySelector('#status').classList.contains('err'))throw new Error('fixture session did not open: '+document.querySelector('#status').textContent);await new Promise(done=>setTimeout(done,10))}const emit=(event)=>__smokeChannel.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(event)}));emit({type:'output_transcript.added',item:{id:'fixture_out',type:'output_transcript',text:'I will inspect the fixture.'},start_ms:0,end_ms:20});emit({type:'input_transcript.added',item:{id:'fixture_in',type:'input_transcript',text:'Check the fixture stream.'}});emit({type:'delegation.created',item:{id:'fixture',type:'delegation',content:[{type:'input_text',text:'Check the fixture stream.'}],handoff_id:'fixture_handoff',target:'client'}});while(!__smokeChannel.sent.some(event=>event.channel==='speakable'))await new Promise(resolve=>setTimeout(resolve,10))})()`)}
+      if(second===1){await cdp.evaluate(`${transitions[0]}`);if(mode==='public')await cdp.evaluate(`(async()=>{while(!globalThis.__smokeChannel){if(document.querySelector('#status').classList.contains('err'))throw new Error('fixture session did not open: '+document.querySelector('#status').textContent);await new Promise(done=>setTimeout(done,10))}const emit=(event)=>__smokeChannel.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(event)}));emit({type:'output_transcript.added',item:{id:'fixture_out',type:'output_transcript',text:'I will inspect the fixture.'},start_ms:0,end_ms:20});emit({type:'input_transcript.added',item:{id:'fixture_in',type:'input_transcript',text:'Check the fixture stream.'}});emit({type:'delegation.created',item:{id:'fixture',type:'delegation',content:[{type:'input_text',text:'Check the fixture stream.'}],handoff_id:'fixture_handoff',target:'client'}});while(!globalThis.__smokeReceipt)await new Promise(resolve=>setTimeout(resolve,10));if (__smokeReceipt.said !== "The fixture is complete.") throw new Error("wrong speech receipt")})()`)}
       if (development && second === 2) {
         await cdp.evaluate(`new Promise((resolve, reject) => { const check = () => { if (document.querySelector('#puppet').getAttribute('aria-pressed') === 'true') return resolve(); if (document.querySelector('#status').classList.contains('err')) return reject(new Error(document.querySelector('#status').textContent + ' heard ' + JSON.stringify(globalThis.__smokeHeard ?? []))); setTimeout(check, 100); }; check(); })`);
         liveSessionOpened = true;

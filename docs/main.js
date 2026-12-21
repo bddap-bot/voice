@@ -1,6 +1,6 @@
 import { Microphone } from './microphone.js';
 import wbgInit, { init as wasmInit, connect, send_only, recv } from './relay/botq_dash_wasm.js';
-import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, phraseKey, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
+import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
 import { PuppetChannel } from './puppet-client.js';
 import { TranscriptActionDriver, webGpuAdapter } from './puppet-drivers.js';
 import { StageTrace, traceStages } from './stage-trace.js';
@@ -8,7 +8,7 @@ import { LivePlayback } from './live-playback.js';
 import { audioDiagnostics } from './audio-diagnostics.js';
 audioDiagnostics();
 import { PuppetRuntime } from './puppet.js';
-import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, UNDELEGATED_REPLY, WAKE_PHRASE, WOKEN } from './identity.js';
+import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE, WOKEN } from './identity.js';
 import { loadHead, startWakeSpotter } from './wake.js';
 import { MODEL, learnVoice, prepareSpeaker, startSpeakerGate } from './speaker.js';
 import { HandOffHold, listenForTurns, prepareTurn } from './turn.js';
@@ -70,10 +70,6 @@ let listeningModel;
 let inactivity;
 let renewal;
 let requestEnd;
-let callQuiet = null;
-let modelTurnOpen = false;
-// Appended mid-turn, this model takes a reply into the turn it is speaking and never says it.
-let undelegated = null;
 const startSpotter = globalThis.__voiceStartSpotter ?? startWakeSpotter;
 const speaker = globalThis.__voiceSpeaker ?? { learnVoice, prepareSpeaker, startSpeakerGate };
 const turns = globalThis.__voiceTurn ?? { listenForTurns, prepareTurn };
@@ -96,12 +92,9 @@ function applyTranscriptAction(action, timing) {
 }
 const actionDriver = new TranscriptActionDriver(applyTranscriptAction);
 const hubWaiting = new Set();
-const joined = new Map();
 let lastHandOff;
 let lastDraft;
 const hubReplies = [];
-let cuedDisplay = null;
-let hubTurn = null;
 let stageTrace;
 const traces = new EventBatcher((spans) => sendFrame(`spans\n${JSON.stringify({ spans })}`));
 const puppetChannel = new PuppetChannel(sendFrame, caches, () => token?.endpoint_id ?? '', config.transferTimeout);
@@ -396,6 +389,7 @@ async function listen(mine) {
       }
       const body = at < 0 ? '' : dec.decode(raw.subarray(at + 1));
       if (verb === 'hub') receiveHub(raw).catch(recordPageError);
+      else if (verb === 'speech' || verb === 'speech-end') receiveSpeech(JSON.parse(body), verb === 'speech-end');
       else if (verb === 'answer') {
         const answer = JSON.parse(body);
         if (isOfferFor(answerWaiter, answer)) answerWaiter.resolve(answer);
@@ -898,7 +892,7 @@ function stayAwake() {
   renewal = setTimeout(renew, RENEW_QUIET_MS);
 }
 function renewable(current) {
-  return conversation === current && !starting && !callQuiet && !current.sleeping && !current.replyUnspoken && !undelegated && !current.settling && !current.pendingStanding && !hubTurn && !hubReplies.length && !hubWaiting.size && !hold.held;
+  return conversation === current && !starting && !current.sleeping && !current.pendingStanding && !hubReplies.length && !hubWaiting.size && !hold.held;
 }
 async function renew() {
   const current = conversation;
@@ -1004,44 +998,31 @@ function onLiveEvent(message, source) {
     return;
   }
   const owner = source === starting?.channel ? starting : conversation?.audioOwner;
-  if (event.type === 'session.started') modelTurnOpen = false;
-  if (event.turn?.role === 'assistant' && ['turn.created', 'turn.done'].includes(event.type)) {
-    modelTurnOpen = event.type === 'turn.created';
-    if (modelTurnOpen) {
-      owner?.playback?.turnStarted();
-      if (callQuiet) callQuiet.turnText = '';
-    }
-    if (!modelTurnOpen && callQuiet?.ending) endCallQuiet(callQuiet.ending);
-    if (!modelTurnOpen) {
-      if (!hold.held && !conversation?.sleeping && trace.spendClosing()) clearTimeout(requestEnd);
-      nudgeReply();
-      hubTurn?.turnDone();
-    }
-  }
+  if (event.type === 'turn.done' && event.turn?.role === 'assistant' && !hold.held && !conversation?.sleeping && trace.spendClosing()) clearTimeout(requestEnd);
   if (event.type === 'delegation.created') delegate(event.item?.id, owner);
   else if (event.type === 'input_transcript.added') {
     const delta = event.item?.text ?? '';
-    const cutAt = owner?.playback?.pausedAt ?? speakerMs();
-    owner?.playback?.interrupt();
-    if (hubTurn?.started) interruptHubReplies('barge-in', cutAt);
+    const playing = hubReplies[0];
+    if (playing?.samples && /[\p{L}\p{N}]/u.test(delta)) interruptHubReplies('barge-in');
     recordSession('input_utterance', delta);
     stageTrace?.inputTranscript();
     stayAwake();
-    trace.heard(delta, Date.now(), event.start_ms);
+    trace.heard(delta);
     clearTimeout(requestEnd);
     // A request already held goes at once; otherwise the model has three seconds to delegate it under its own id.
     if (trace.endsRequest() && !conversation?.sleeping) requestEnd = setTimeout(() => handOff(hold.take() ?? `turn_${crypto.randomUUID()}`), hold.held ? 0 : UNANSWERED_MS);
     conversation?.transcript?.add('user', delta);
     if (!conversation?.sleeping) sendDraft();
     if (/[\p{L}\p{N}]/u.test(delta)) {
-      replyWatch.missed('user spoke');
-      if (undelegated) undelegated.prompted = false;
       hold.heard();
-      if (conversation?.sleeping) endCallQuiet('user spoke');
-      else relayTurn(owner);
+      if (!conversation?.sleeping) relayTurn(owner);
     }
   }
-  else if (event.type === 'output_transcript.added') presentTranscript({ delta: event.item?.text ?? '', start_ms: event.start_ms, end_ms: event.end_ms });
+  else if (event.type === 'output_transcript.added' && conversation) {
+    const said = conversation.said + (event.item?.text ?? '');
+    conversation.said = said.slice(-4 * SIGN_OFF.length);
+    if (includesPhrase(said, SIGN_OFF)) fallAsleep();
+  }
   else if (event.type === 'session.usage.updated') {
     usageSeconds = Number(event.usage?.audio_duration_ms ?? usageSeconds * 1000) / 1000;
     const limit = usageLimit(event);
@@ -1067,87 +1048,37 @@ function liveClosed(payload) {
 function relayTurn(owner) {
   if (hold.held && trace.endsRequest()) return;
   const request = trace.beforeNameCall();
-  if (request !== null && (request || hold.held || hubWaiting.size)) return quietAfter(owner);
+  if (request !== null && (request || hold.held || hubWaiting.size)) return;
   // A closing arrives in pieces, so it is judged on everything said since the last hand-off; it drops a hand-off only the page holds.
   if (closes(trace.pending().sent)) {
-    if (hold.held && !owner?.delegations.has(hold.held.id)) hold.clear();
+    if (hold.held && !owner?.delegations.has(hold.held.id)) {
+      hold.clear();
+      if (!hubReplies[0]?.samples) playHubReplies();
+    }
   } else if (hold.held) {
     // More words of the same utterance leave a reply delivered mid-utterance playable.
     return;
   } else if (forHub(trace.newestTurn(), hubWaiting.size ? 1 : undefined)) {
     hold.due(`turn_${crypto.randomUUID()}`, false);
   }
-  if (hold.held || hubWaiting.size) quietAfter(owner);
-  else endCallQuiet('user spoke');
 }
-function quietAfter(owner) {
-  if (callQuiet) {
-    callQuiet.ending = null;
-    return;
-  }
-  if (!owner?.playback) return;
-  const quiet = callQuiet = { owner, unheard: 0, turnText: '', ending: null };
-  quiet.timer = setTimeout(() => { if (callQuiet === quiet && !quiet.ending && !hold.held && !hubWaiting.size && !trace.endsRequest()) endCallQuiet('no request'); }, UNANSWERED_MS);
-  owner.playback.silence(true);
-  recordSession('hand-off-quiet', JSON.stringify({ on: true }));
-}
-function releaseCallQuiet(reason) {
-  if (callQuiet && modelTurnOpen) callQuiet.ending = reason;
-  else endCallQuiet(reason);
-}
-function endCallQuiet(reason) {
-  if (!callQuiet) return;
-  const { owner, unheard, timer } = callQuiet;
-  callQuiet = null;
-  clearTimeout(timer);
-  if (reason === 'sign-off') owner.playback?.replay();
-  else owner.playback?.silence(false);
-  recordSession('hand-off-quiet', JSON.stringify({ on: false, reason, unheard_chars: unheard }));
-}
-function presentTranscript(event) {
-    stayAwake();
-    const delta = event.delta ?? '';
-    const said = (conversation?.said ?? '') + delta;
-    if (conversation) conversation.said = said.slice(-4 * SIGN_OFF.length);
-    const signedOff = includesPhrase(said, SIGN_OFF);
-    conversation?.transcript?.add('model', delta);
-    const heldWords = signedOff && callQuiet && phraseKey(callQuiet.turnText + delta) === phraseKey(SIGN_OFF) ? callQuiet.turnText : null;
-    if (heldWords !== null) endCallQuiet('sign-off');
-    if (callQuiet) {
-      callQuiet.unheard += [...delta].length;
-      callQuiet.turnText += delta;
-      if (signedOff) fallAsleep();
-      return;
-    }
-    const played = heldWords === null ? event : { delta: heldWords + delta, end_ms: event.end_ms };
-    const text = played.delta;
-    showCuedDisplay();
-    // Speech while a reply waits for the model's turn to end is not speech of that reply.
-    if (undelegated?.id !== hubTurn?.id) hubTurn?.spoke({ text, start_ms: played.start_ms, end_ms: played.end_ms });
+
+function presentWord(reply, word) {
+  stayAwake();
+  if (!reply.said.length) {
+    reply.show?.();
+    reply.show = null;
     replyWatch.spoke();
-    const audioNow = speakerMs();
-    const delay = Math.max(0, (played.start_ms ?? audioNow) - audioNow);
-    stageTrace?.outputTranscript(delay);
-    const playAt = performance.now() + delay;
-    actionDriver.push(text, playAt);
-    trace.spoke(text, played.start_ms, played.end_ms);
-    puppetRuntime?.speak(text, playAt);
-    if (conversation) conversation.replyUnspoken = false;
-    if (conversation?.pendingStanding && !conversation.settling) {
-      const current = conversation;
-      current.settling = true;
-      current.audioOwner.playback.quiet(HUB_TURN_QUIET_MS).then(() => { current.settling = false; applyStanding(); });
-    }
-    if (signedOff) fallAsleep();
-}
-function nudgeReply() {
-  const reply = undelegated;
-  const owner = conversation?.audioOwner;
-  undelegated = null;
-  if (!reply || !owner) return;
-  replyWatch.handed(reply.id);
-  reply.parts.forEach((content) => tell(owner, 'speakable', content));
-  if (reply.prompted) tell(owner, 'developer', [UNDELEGATED_REPLY, ...reply.parts].join('\n'));
+    stageTrace?.outputTranscript();
+  }
+  const text = conversation.spoken ? ' ' + word : word;
+  conversation.spoken = true;
+  reply.said.push(word);
+  const playAt = performance.now();
+  conversation.transcript.add('model', text);
+  trace.spoke(reply.said.length === 1 ? word : text, reply.said.length === 1);
+  actionDriver.push(text, playAt);
+  puppetRuntime?.speak(text, playAt);
 }
 function tell(owner, channel, content, delegationItemId = null) {
   if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content, delegationItemId)));
@@ -1162,22 +1093,19 @@ function sendDraft() {
 function delegate(id, owner) {
   if (!owner || typeof id !== 'string') return;
   owner.delegations.add(id);
-  if (!hold.held && !hubTurn?.started) quietAfter(owner);
   if (trace.endsRequest()) handOff(id);
   else hold.due(id, true);
 }
 function handOff(id) {
   hold.clear();
+  if (!hubReplies[0]?.samples) playHubReplies();
   lastDraft = undefined;
   clearTimeout(requestEnd);
   if (!trace.pending().sent && lastHandOff !== undefined) {
-    if ([starting, conversation?.audioOwner].some((owner) => owner?.delegations.has(id))) joined.set(lastHandOff, id);
-    if (!hubWaiting.size) releaseCallQuiet('no request');
     return recordSession('delegation-joined', JSON.stringify({ id, joined: lastHandOff, answered: !hubWaiting.has(lastHandOff) }));
   }
   const turn = trace.delegated(id);
   hubWaiting.add(id);
-  if (!hubTurn) quietAfter(starting ?? conversation?.audioOwner);
   puppetRuntime?.waiting(true);
   const traceparent = stageTrace?.delegationCreated(id);
   if (!turn.sent) return hubFailed(id, 'no transcript before the delegation');
@@ -1189,17 +1117,12 @@ function hubFailed(id, message) {
   finishHubWait(id);
   trace.failed(id, message);
   stageTrace?.hubReplied(id, String(message).slice(0, 256) || 'failed');
-  const voiced = joined.get(id) ?? id;
-  const owner = starting?.delegations.has(voiced) ? starting : conversation?.audioOwner;
-  if (!hubWaiting.size && !hold.held) releaseCallQuiet('hub failed');
-  tell(owner, 'speakable', 'The hub request failed.', owner?.delegations.has(voiced) ? voiced : null);
 }
 function fallAsleep() {
   const current = conversation;
   if (!current || current.sleeping) return;
   current.sleeping = true;
   hold.clear();
-  undelegated = null;
   recordSession('sleep', 'sign-off');
   current.audioOwner.playback.quiet().then(() => { if (conversation === current) stopConversation(); });
 }
@@ -1212,93 +1135,69 @@ async function receiveHub(raw) {
   let boundary = start;
   while (boundary < raw.length && raw[boundary] !== 10) boundary++;
   const result = JSON.parse(dec.decode(raw.slice(start, boundary)));
-  const reply = { result, image: boundary < raw.length ? raw.slice(boundary + 1) : null };
-  const unspoken = result.commentary.length && (!conversation || conversation.sleeping) ? 'Live is asleep' : undefined;
-  // Acknowledged before it is played, so the broker knows the reply before any report of what was heard of it.
-  const acknowledged = sendFrame(`hub-ack\n${JSON.stringify({ id: result.id, stamp: result.stamp, unspoken })}`);
-  if (result.first && hubTurn && !result.instructions.length && !conversation?.pendingStanding) presentHubReply(reply);
-  else {
-    hubReplies.push(reply);
-    playHubReplies().catch(recordPageError);
+  const { id, stamp, commentary, instructions, display } = result;
+  const image = boundary < raw.length ? raw.slice(boundary + 1) : null;
+  const show = display && (() => showDisplay(display, image));
+  const unspoken = commentary.length && (!conversation || conversation.sleeping) ? 'Live is asleep' : undefined;
+  const speech = Boolean(commentary.length && !unspoken);
+  const acknowledged = sendFrame(`hub-ack\n${JSON.stringify({ id, stamp, unspoken, speech: speech || undefined })}`);
+  if (commentary.length || instructions.length) {
+    finishHubWait(id);
+    trace.hub(id, commentary, result.timing_ms);
+    stageTrace?.hubReplied(id);
   }
-  if (result.instructions.length) standBy(result.instructions);
+  if (speech) {
+    const reply = {
+      result, stamp, show, frames: [], samples: 0, wordEnd: 0, said: [], next: 0,
+      expected: commentary.flatMap((text, part) => (text.match(/\S+/gu) ?? []).map(word => ({ word, part }))),
+      played({ word, done }) {
+        if (hubReplies[0] !== reply) return;
+        if (done) finishSpeech();
+        else presentWord(reply, word);
+      },
+    };
+    hubReplies.push(reply);
+    if (hubReplies.length === 1) playHubReplies();
+  } else show?.();
+  if (instructions.length) standBy(instructions);
   await acknowledged;
 }
-function showCuedDisplay() {
-  const show = cuedDisplay;
-  cuedDisplay = null;
-  show?.();
+function receiveSpeech(frame, end) {
+  const reply = hubReplies.find(item => item.stamp === frame.stamp && item.result.id === frame.id);
+  if (!reply || reply.status) return;
+  if (end) reply.status = frame.status || 'error';
+  else reply.frames.push(frame);
+  if (reply === hubReplies[0]) playHubReplies();
 }
-function presentHubReply({ result, image }) {
-  const current = conversation;
-  const spoken = result.commentary.length && current && !current.sleeping;
-  if (result.display) {
-    const show = () => showDisplay(result.display, image);
-    if (spoken) cuedDisplay = show;
-    else show();
-  }
-  if (!result.commentary.length && !result.instructions.length) return null;
-  finishHubWait(result.id);
-  trace.hub(result.id, result.commentary, result.timing_ms);
-  stageTrace?.hubReplied(result.id);
-  if (spoken || (!hubWaiting.size && !hold.held)) releaseCallQuiet('hub reply');
-  if (!spoken) return null;
-  const owner = current.audioOwner;
-  const voiced = joined.get(result.id) ?? result.id;
-  const delegation = owner.delegations.has(voiced) ? voiced : null;
-  current.replyUnspoken = true;
-  if (delegation !== null) {
-    replyWatch.handed(result.id);
-    result.commentary.forEach((content) => tell(owner, 'speakable', content, delegation));
-  }
-  else {
-    undelegated = { id: undelegated?.id ?? result.id, parts: [...(undelegated?.parts ?? []), ...result.commentary], prompted: true };
-    if (!modelTurnOpen) nudgeReply();
-  }
-  return owner;
-}
-async function playHubReplies() {
-  if (hubTurn || conversation?.renewing) return;
+function playHubReplies() {
+  if (conversation?.renewing) return;
+  const reply = hubReplies[0];
+  if (!reply) return applyStanding();
+  if (!reply.samples && hold.held) return;
+  const playback = conversation.audioOwner.playback;
+  if (!reply.timer) replyWatch.handed(reply.result.id);
+  clearTimeout(reply.timer);
+  if (reply.status && reply.status !== 'complete') return finishSpeech(reply.status);
   try {
-    while (hubReplies.length) {
-      let owner;
-      const reply = hubReplies.shift();
-      const said = [];
-      const turn = new Promise((resolve) => {
-        const timer = setTimeout(() => { showCuedDisplay(); resolve({ reason: 'no speech' }); }, HUB_TURN_START_MS);
-        hubTurn = {
-          id: reply.result.id,
-          started: false,
-          spoke(part) {
-            said.push(part);
-            if (this.started) return;
-            this.started = true;
-            clearTimeout(timer);
-            this.settle();
-          },
-          // The model can pause longer than the quiet mid-reply, so the reply ends once its turn has too.
-          settle() { owner.playback.quiet(HUB_TURN_QUIET_MS).then(() => { if (modelTurnOpen) this.unsettled = true; else resolve({}); }); },
-          turnDone() {
-            if (!this.unsettled) return;
-            this.unsettled = false;
-            this.settle();
-          },
-          end(ending) { clearTimeout(timer); resolve(ending); },
-        };
-      });
-      try { owner = presentHubReply(reply); }
-      catch (error) { recordPageError(error); }
-      if (owner) reportHeard(reply.result, said, await turn);
-      else {
-        hubTurn.end();
-        reportHeard(reply.result, [], { reason: 'not played' });
-      }
-    }
-  } finally {
-    hubTurn = null;
-    if (!conversation?.sleeping && (hubWaiting.size || hold.held)) quietAfter(conversation?.audioOwner);
+    for (const frame of reply.frames.splice(0)) playback.push(reply, frame);
+  } catch (error) {
+    return finishSpeech(error.message);
   }
-  applyStanding();
+  if (!reply.status) {
+    reply.timer = setTimeout(() => finishSpeech('speech timeout'), HUB_TURN_START_MS);
+  } else if (!reply.samples || reply.wordEnd !== reply.samples || reply.next !== reply.expected.length) {
+    finishSpeech('incomplete speech');
+  } else playback.finish();
+}
+function finishSpeech(reason) {
+  const reply = hubReplies.shift();
+  if (reason) {
+    conversation.audioOwner.playback.interrupt();
+    actionDriver.reset();
+    reply.show?.();
+  } else actionDriver.push('.');
+  reportHeard(reply, reason);
+  playHubReplies();
 }
 function standBy(instructions) {
   if (!conversation || conversation.sleeping || sameInstructions(instructions, conversation.pendingStanding ?? conversation.standing)) return;
@@ -1308,35 +1207,33 @@ function standBy(instructions) {
 const sameInstructions = (a, b) => a.length === b.length && a.every((text, index) => text === b[index]);
 function applyStanding() {
   const current = conversation;
-  if (!current?.pendingStanding || current.sleeping || current.renewing || current.replyUnspoken || current.settling || hubTurn || hubReplies.length) return;
+  if (!current?.pendingStanding || current.sleeping || current.renewing || hubReplies.length) return;
   const instructions = current.pendingStanding;
   current.pendingStanding = null;
   current.standing = instructions;
   instructions.forEach((content) => tell(current.audioOwner, 'developer', content));
 }
-function interruptHubReplies(reason, at_ms = speakerMs()) {
-  for (const { result } of hubReplies.splice(0)) {
-    recordSession('hub-reply-dropped', JSON.stringify({ id: result.id, stamp: result.stamp, reason }));
-    reportHeard(result, [], { reason });
+function interruptHubReplies(reason) {
+  conversation?.audioOwner.playback.interrupt();
+  actionDriver.reset();
+  for (const reply of hubReplies.splice(0)) reportHeard(reply, reason);
+  applyStanding();
+}
+function reportHeard({ result, said, timer }, reason) {
+  clearTimeout(timer);
+  if (reason) {
+    replyWatch.missed(reason);
+    sendFrame(`speech-cancel\n${JSON.stringify({ stamp: result.stamp })}`).catch(recordPageError);
   }
-  hubTurn?.end({ reason, at_ms, speaking: modelTurnOpen });
+  sendFrame(`hub-heard\n${JSON.stringify(heardReceipt(result, said, reason))}`).catch(recordPageError);
 }
-function reportHeard(result, said, ending) {
-  if (!result.commentary.length) return;
-  sendFrame(`hub-heard\n${JSON.stringify(heardReceipt(result, said, ending))}`).catch(recordPageError);
-}
-const speakerMs = () => $('speaker').currentTime * 1000;
 function paintOff() {
   syncSpotter();
   hubWaiting.clear();
-  joined.clear();
   lastHandOff = undefined;
   hold.clear();
-  undelegated = null;
   clearTimeout(requestEnd);
   interruptHubReplies('conversation ended');
-  cuedDisplay = null;
-  actionDriver.reset();
   clearTimeout(inactivity);
   clearTimeout(renewal);
   puppetRuntime?.waiting(false);
@@ -1406,19 +1303,6 @@ async function startConversation(redialed = false, renewing = null) {
     started.catch(() => {});
     attempt.channel.addEventListener('close', () => { if (attempt.channel === conversation?.channel) callDropped('data channel closed'); });
     attempt.channel.addEventListener('message', (event) => onLiveEvent(event, attempt.channel));
-    attempt.pc.ontrack = async (event) => {
-      try {
-      attempt.outputStream = await attempt.playback.attach(event.streams[0] ?? new MediaStream([event.track]));
-      if (!attempt.outputStream || attempt.cancelled) return;
-      $('speaker').srcObject = attempt.outputStream;
-      puppetRuntime?.attachAudio(attempt.outputStream, attempt).catch((error) => setStatus(`mouth unavailable: ${error.message}`, 'err'));
-      if (conversation?.audioOwner === attempt) startRecorders(attempt, conversation.id);
-      } catch (error) {
-        if (attempt.cancelled || (starting !== attempt && conversation?.audioOwner !== attempt)) return;
-        recordPageError(error);
-        stopConversation('Live playback failed');
-      }
-    };
     await applyVoiceFilter(attempt);
     if (attempt.cancelled) return;
     const sent = attempt.gate?.stream ?? attempt.stream;
@@ -1445,6 +1329,10 @@ async function startConversation(redialed = false, renewing = null) {
     await attempt.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     await started;
     if (attempt.cancelled) return;
+    attempt.outputStream = await attempt.playback.attach();
+    if (!attempt.outputStream || attempt.cancelled) return;
+    $('speaker').srcObject = attempt.outputStream;
+    puppetRuntime?.attachAudio(attempt.outputStream, attempt).catch((error) => setStatus(`mouth unavailable: ${error.message}`, 'err'));
     trace.opened(offered.context?.length ?? 0);
     const transcript = new TranscriptBatcher(attempt.offerId, persistenceUploads, { onTurn: (side, at) => telemetry.add({ kind: 'transcript', session_id: attempt.offerId, name: side, at }) });
     tell(attempt, 'developer', CLOSING);
@@ -1457,7 +1345,7 @@ async function startConversation(redialed = false, renewing = null) {
       recorderFlush = Promise.all([recorderFlush, release(previous)]).then(() => {});
       startRecorders(attempt, attempt.offerId);
       recordSession('open', 'renewed', attempt.offerId);
-      playHubReplies().catch(recordPageError);
+      playHubReplies();
       return;
     }
     tell(attempt, 'commentary', WOKEN);
@@ -1507,7 +1395,6 @@ function stopConversation(reason = '') {
   const current = conversation;
   if (!current) return;
   replyWatch.missed('session ended');
-  endCallQuiet('session ended');
   conversation = null;
   recorderFlush = Promise.all([recorderFlush, release(current.audioOwner)]).then(() => {});
   recordSession('close', reason, current.id);

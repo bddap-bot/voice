@@ -107,3 +107,96 @@ The puppet starts dormant, drawing nothing, with no session, until the user's re
 Where SteamVR runs on a standalone AArch64 SteamOS headset, the same host is built for it: `nix-build vr/default.nix -A bundle` produces a directory to copy anywhere on the headset. It holds the host, linked against the system's own loader and libraries (the build fails if it needs a library beyond libc, libm, libgcc_s and libstdc++, or a glibc newer than 2.39), the speaker model, a launcher, and `voice-vr.vrmanifest` with a relative `binary_path_linux_arm`, the key SteamVR reads on AArch64 Linux. Register the manifest with `vrcmd --appmanifest <bundle>/voice-vr.vrmanifest` from SteamVR's `bin/linuxarm64`, and put the credential in `~/.config/voice-vr/token`.
 
 The host logs to stderr. With `OTEL_EXPORTER_OTLP_ENDPOINT` set it also exports those logs and its spans over OTLP/HTTP as service `voice-vr`, with `host.name` the machine's hostname unless `OTEL_RESOURCE_ATTRIBUTES` names one: a `session` span for each time it is awake, and `frame` spans, each covering one awake frame through its wait for the next, of which every frame longer than 20 ms and one other each second are kept. The launcher reads `$XDG_CONFIG_HOME/voice-vr/environment`, shell assignments, before starting the host, so such variables reach a host SteamVR starts. A panic is logged as an error and written to `$XDG_STATE_HOME/voice-vr/crashes/`, as is the host's death by any signal but an interrupt or termination, by the launcher; each start logs the reports left there as errors and deletes them once the exporter has accepted them.
+
+## Streaming a hub answer
+
+Use **Piper en_US-ljspeech-medium** for local English replies and keep it loaded.
+This stock US voice kept the wording in both runs and started faster than
+Live once warm. Cold starts were slower. The trade-off is a more formal
+reading cadence and occasional misplaced stress.
+[Bryce Beattie lists the model as public domain](https://brycebeattie.com/files/tts/).
+The [model card](https://huggingface.co/rhasspy/piper-voices/blob/496a42ec36e99a5b544de784a102fbbb35b9967d/en/en_US/ljspeech/medium/MODEL_CARD)
+also identifies the public-domain LJ Speech recordings. The ONNX file tested has
+SHA-256 `6f52a751e2349abe7a76735eb09dc1875298c77ea2342ffd2fef79ff81b87f22`.
+The separate Piper 1.8.0 runtime is GPL-3.0-or-later.
+
+The stub hub returned these exact strings to each renderer.
+
+> The test beacon is violet.
+
+> Violet is the current color of the test beacon. At noon, the crew will read the log and check the backup battery. The last reading was twelve point five volts. Please record the result before you close the gate.
+
+Times in seconds run from stub delivery to first audible word or first
+complete PCM sentence, with one trial per cell. The first word is the word
+actually played, even when Live changed it. We estimated its onset from the
+start of the first speaker window above 0.01 RMS, checking the opening
+against recorded PCM. Each window spans 896 samples at 44.1 kHz (20.3 ms).
+The four playback clocks ran at 99.97% of wall time over four seconds
+before the requests. Treat small differences cautiously.
+
+| Answer | Live first word | Piper first sentence ready | Piper first word |
+|---|---|---:|---|
+| Short, cold | The · 1.29 | 2.11 | The · 2.32 |
+| Short, warm | The · 1.62 | 0.16 | The · 0.45 |
+| Long, cold | The · 1.47 | 1.83 | Violet · 2.05 |
+| Long, warm | It’s · 1.82 | 0.29 | Violet · 0.64 |
+
+The warm long answer began playing before Piper finished synthesis at
+1.28 s. Independent listening and a local faster-whisper 1.2.1 small.en
+pass on the speaker recordings agreed on all eight opening words.
+After normalizing case, punctuation and the number 12.5, the recognized
+words matched the script on all four complete Piper turns. Live read both short answers
+as written. Its long answers began
+“The test beacon is violet” and “It’s violet”. Both changed the closing
+instruction, once to “Record the result before closing the gate” and once
+to “and the result should be recorded before the gate is closed” in the Live transcript.
+
+Pronunciation deserves a separate check from word identity. On the first
+pair Live sounded conversational, though the onset of “twelve” was unclear.
+Piper’s short “The” was faint and the initial consonants of “violet” and
+“volts” sounded closer to b and f on that pass. The long opening “Violet” was clear.
+Piper sounded more like a reader, with distinct pauses and pitch resets
+between sentences. It stressed the first syllable of “record” in “Please record”.
+Its US English phonemizer selected /ˈɹɛkɚd/ there and correctly selected
+/ɹiːd/ in “will read”. Keep this verb pair as a pronunciation check.
+
+For interruption, the synthetic “Wait” began 0.95–1.03 s into audible
+speech. Times run from microphone onset to the end of the last speaker
+window above threshold. The first stop is shown separately if sound returned
+after more than 600 ms of quiet. The rig monitored at least four seconds
+from microphone onset.
+
+| Renderer and call | First stop | Last sound | What played |
+|---|---:|---:|---|
+| Live 1 | 794 ms | 794 ms | Finished “The beacon is still violet.” No pause command, so this may be a natural ending. |
+| Live 2 | 473 ms | 1,952 ms | Cut during the second sentence. A brief syllable returned after the clear. |
+| Piper 1 | 446 ms | 446 ms | Cut in the first sentence. |
+| Piper 2 | 1,435 ms | 1,435 ms | Speech continued past the pause request at 365 ms until roughly the clear at 1,437 ms. |
+
+A pause request alone cannot prove that sound stopped. Keep metering the
+speaker when testing cancellation. The two trials per path give no stable
+ranking for interruption.
+
+**Method.** On revision `6b0ed0f2`, four fresh headless Chromium calls ran
+serially on reserved Ryzen 9 3900X cores, alternating Live and Piper.
+The first pair took short then long, the second long then short. Each call
+ended with another long answer interrupted by “Wait, hold on a second.”
+An eSpeak NG US English microphone at 145 words/minute asked “Ask the hub for
+the current test beacon status.” The development relay used the existing
+subscription. The page rig intercepted requests, drafts and end notices,
+kept them away from the real hub and waited 3.2 seconds after each hand-off.
+
+Cold means the first hub answer in a fresh
+call. Live already had a WebRTC connection and had greeted the caller.
+Piper started a fresh process at delivery, including Python imports and
+model load with files on disk. Warm means the next answer in the same call.
+The service's internal cache state is unknown. These measurements exclude
+call setup, hub computation and physical speaker latency.
+
+Live used the page's reply path. For Piper the probe disconnected the remote
+audio source and scheduled each 22,050 Hz mono sentence as it arrived from
+a local two-thread ONNX session, with 160 ms between sentences. Both paths
+used the page playback worklet, turn detector and speaker meter. The probe
+stopped scheduled sources on the page's clear command and ignored further
+chunks. This measures local playback potential. A network hop for synthesized
+audio and server-side cancellation remain unmeasured.

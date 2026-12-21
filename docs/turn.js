@@ -116,6 +116,7 @@ export class HandOffHold {
     return id;
   }
   clear() {
+    this.heardAt = null;
     this.held = null;
     this.cancel(this.timer);
     this.timer = null;
@@ -136,7 +137,7 @@ export class HandOffHold {
     const heard = this.heardAt ?? held.since;
     const lag = this.speechEnd !== null && this.lags.length ? this.speechEnd + Math.max(...this.lags) + TURN.marginMs : null;
     const settled = heard + TURN.settleMs;
-    const at = !this.finished ? heard + TURN.quietMs : lag === null || heard > lag ? settled : Math.min(lag, settled);
+    const at = !this.finished || this.heardAt === null ? heard + TURN.quietMs : lag === null || heard > lag ? settled : Math.min(lag, settled);
     this.timer = this.later(() => {
       this.measure();
       this.log('released', { id: held.id, ended: this.finished, lagged: at === lag });

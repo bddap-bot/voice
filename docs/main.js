@@ -1162,7 +1162,7 @@ function sendDraft() {
 function delegate(id, owner) {
   if (!owner || typeof id !== 'string') return;
   owner.delegations.add(id);
-  if (!hubTurn && trace.pending().sent) quietAfter(owner);
+  if (!hold.held && !hubTurn?.started) quietAfter(owner);
   if (trace.endsRequest()) handOff(id);
   else hold.due(id, true);
 }
@@ -1172,6 +1172,7 @@ function handOff(id) {
   clearTimeout(requestEnd);
   if (!trace.pending().sent && lastHandOff !== undefined) {
     if ([starting, conversation?.audioOwner].some((owner) => owner?.delegations.has(id))) joined.set(lastHandOff, id);
+    if (!hubWaiting.size) releaseCallQuiet('no request');
     return recordSession('delegation-joined', JSON.stringify({ id, joined: lastHandOff, answered: !hubWaiting.has(lastHandOff) }));
   }
   const turn = trace.delegated(id);

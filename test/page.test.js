@@ -1616,14 +1616,41 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result, ['The printer', ' is idle.'], stderr);
 });
 
-test('a relay stays silent through delegation and a second pending request, but plays the hub reply', async () => {
+test('a new delegation before its transcript cannot speak for an earlier unanswered turn', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  globalThis.heldTurns = true;
+  hear('Check the printer.');
+  delegateTurn('printer');
+  await until(() => globalThis.delegateFrames?.length);
+  replyFromHub('printer', 'first', ['The printer is idle.']);
+  await until(() => globalThis.hubAcks?.includes('first'));
+  delegateTurn('backup');
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  say('One moment.');
+  hear('And the backup?');
+  say('Checking now.');
+  await until(() => globalThis.delegateFrames.length === 2);
+  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak'));
+});
+`, { virtualTime: true });
+  assert.deepEqual(result, [], stderr);
+});
+
+for (const first of ['transcript', 'delegation']) test(`a relay stays silent with ${first} first and a second pending request, but plays the hub reply`, async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   const { LivePlayback } = await import('/live-playback.js');
   const switches = [];
-  LivePlayback.prototype.silence = (on) => switches.push(on);
+  const silence = LivePlayback.prototype.silence;
+  LivePlayback.prototype.silence = function (on) { switches.push(on); return silence.call(this, on); };
+  if (${first === 'delegation'}) delegateTurn('printer');
   hear('Check the printer.');
-  delegateTurn('printer');
+  if (${first === 'transcript'}) delegateTurn('printer');
+  const beforeDispatch = [...switches];
+  emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
+  say('Checking now.');
+  emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
   await until(() => globalThis.delegateFrames?.length);
   say('Sure.');
   hear('And the backup?');
@@ -1636,10 +1663,11 @@ window.addEventListener('test-ready', async () => {
   say('The printer is idle.');
   await nextTask();
   say('Still checking.');
-  document.body.dataset.result = JSON.stringify({ pending, switches, spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
+  document.body.dataset.result = JSON.stringify({ beforeDispatch, pending, switches, spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
 });
 `, { virtualTime: true });
   assert.ok(result, stderr);
+  assert.deepEqual(result.beforeDispatch, [true]);
   assert.deepEqual(result.pending, [true]);
   assert.deepEqual(result.switches, [true, false, true]);
   assert.deepEqual(result.spoken, ['The printer is idle.']);
@@ -1917,15 +1945,19 @@ window.addEventListener('test-ready', async () => {
   replyFromHub(printer, 'printer', ['The printer is idle.']);
   await until(() => globalThis.hubAcks?.includes('printer'));
   say('The printer is idle.');
+  await nextTask();
   delegateTurn('item_late');
-  await wait(3100);
-  document.body.dataset.result = JSON.stringify({ delegates: globalThis.delegateFrames.length, told: told(({ channel }) => channel === 'speakable'), joined: records().map(({ id, joined, answered }) => [id, joined === printer, answered]) });
+  await until(() => records().length);
+  say('Hello.');
+  const spoken = testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text);
+  document.body.dataset.result = JSON.stringify({ spoken, delegates: globalThis.delegateFrames.length, told: told(({ channel }) => channel === 'speakable'), joined: records().map(({ id, joined, answered }) => [id, joined === printer, answered]) });
 });
 `, { virtualTime: true });
   assert.ok(result, stderr);
   assert.equal(result.delegates, 1);
   assert.deepEqual(result.told, [['session.context.append', 'speakable', null, 'The printer is idle.']]);
   assert.deepEqual(result.joined, [['item_late', true, true]]);
+  assert.deepEqual(result.spoken, ['The printer is idle.', 'Hello.']);
 });
 
 test('a goodbye the model answers without signing off is spent, so a two-word request after it goes to the hub at once', async () => {

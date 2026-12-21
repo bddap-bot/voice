@@ -160,3 +160,15 @@ test('once a turn\'s lag has been measured, an ended turn goes that long and the
   f.wait(1);
   assert.deepEqual(f.sent.length, 5, 'a long measured lag never waits past the settle');
 });
+
+test('a delegation without words cannot inherit the preceding turn’s deadline', () => {
+  const f = fixture();
+  f.hold.lags = [TURN.settleMs + 800];
+  f.hold.heard();
+  f.hold.due('first', true);
+  f.hold.ended(true, f.now);
+  f.wait(TURN.settleMs + 800 + TURN.marginMs - 1);
+  f.hold.due('second', true);
+  f.wait(20);
+  assert.deepEqual(f.sent, ['first']);
+});

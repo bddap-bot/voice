@@ -353,7 +353,7 @@ impl Hub {
 
     pub fn delegated(&mut self, id: &str, trace: &mut Trace, now: Instant) {
         self.owned.insert(id.to_owned());
-        if self.turn.is_none() && !trace.pending(now).text.is_empty() {
+        if self.held.is_none() && !matches!(self.turn, Some(Turn::Speaking)) {
             self.quiet_after(now);
         }
         if trace.ends_request() {
@@ -399,6 +399,7 @@ impl Hub {
     }
 
     fn hand_off(&mut self, id: &str, trace: &mut Trace, now: Instant) {
+        self.heard_at = None;
         self.held = None;
         self.draft.clear();
         self.request_end = None;
@@ -407,6 +408,9 @@ impl Hub {
             tracing::info!("{id} joins {sent}, answered or not: no speech since it went");
             if self.owned.contains(id) {
                 self.joined.insert(sent, id.to_owned());
+            }
+            if self.waiting.is_empty() {
+                self.release_call_quiet("no request");
             }
             return;
         }
@@ -809,7 +813,7 @@ impl Hub {
         let heard = self.heard_at.unwrap_or(held.since);
         let settled = heard + settle();
         let lagged = self.speech_end.zip(self.lags.iter().max()).map(|(end, lag)| end + *lag + crate::turn::margin()).filter(|at| heard <= *at && *at < settled);
-        let at = if !self.finished { heard + crate::turn::quiet() } else { lagged.unwrap_or(settled) };
+        let at = if !self.finished || self.heard_at.is_none() { heard + crate::turn::quiet() } else { lagged.unwrap_or(settled) };
         if now >= at {
             let id = held.id.clone();
             self.measure();
@@ -1330,6 +1334,50 @@ mod tests {
             assert!(f.hub.silenced());
             assert_eq!(f.frames("hub-heard")[0]["said"], "The printer is idle.");
         }
+    }
+
+    #[test]
+    fn a_delegation_before_the_first_word_mutes_playback_before_dispatch() {
+        let mut f = Fixture { waits: false, ..Fixture::new() };
+        f.delegate("printer");
+        assert!(f.hub.silenced());
+        f.hear("Check the printer.");
+        f.speak("Checking now.");
+        assert!(f.frames("delegate").is_empty());
+        f.wait(quiet(), false);
+        assert!(f.hub.silenced());
+        assert_eq!(f.frames("delegate")[0]["context"], json!([]));
+        f.delegate("duplicate");
+        f.wait(quiet(), false);
+        assert!(f.hub.silenced());
+        f.reply(reply("printer", "first", &["The printer is idle."]));
+        assert!(!f.hub.silenced());
+        f.speak("The printer is idle.");
+        f.wait(TURN_QUIET, true);
+        assert_eq!(f.frames("hub-heard")[0]["said"], "The printer is idle.");
+        f.delegate("late");
+        f.wait(quiet(), false);
+        assert_eq!(f.frames("delegate").len(), 1);
+        assert!(!f.hub.silenced());
+    }
+
+    #[test]
+    fn a_delegation_before_its_transcript_cannot_speak_for_an_earlier_turn() {
+        let mut f = Fixture::new();
+        f.hear("Check the printer.");
+        f.delegate("printer");
+        f.reply(reply("printer", "first", &["The printer is idle."]));
+        f.waits = false;
+        f.delegate("backup");
+        f.wait(Duration::from_millis(20), false);
+        assert!(f.hub.silenced());
+        f.speak("One moment.");
+        f.hear("And the backup?");
+        assert!(f.hub.silenced());
+        f.speak("Checking now.");
+        f.wait(quiet(), false);
+        assert!(f.hub.silenced());
+        assert_eq!(f.frames("delegate").len(), 2);
     }
 
     #[test]

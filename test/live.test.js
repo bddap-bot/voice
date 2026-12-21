@@ -481,20 +481,18 @@ test('woken-session memory stays within the wire limit by dropping the oldest tu
 
 const content = (text) => [{ type: 'input_text', text }];
 
-test('session context appends on the speakable, commentary and developer channels', () => {
-  for (const channel of ['speakable', 'commentary', 'developer']) assert.deepEqual(contextEvent(channel, 'Hello.'), { type: 'session.context.append', channel, content: content('Hello.') });
+test('session context appends on the commentary and developer channels', () => {
+  for (const channel of ['commentary', 'developer']) assert.deepEqual(contextEvent(channel, 'Hello.'), { type: 'session.context.append', channel, content: content('Hello.') });
   assert.throws(() => contextEvent('instructions', 'Hello.'), /refused Live client event "session.context.append"/);
 });
 
-test('a delegation context append is speakable and names its delegation item', () => {
-  assert.deepEqual(contextEvent('speakable', 'Four jobs.', 'item_1'), { type: 'delegation.context.append', delegation_item_id: 'item_1', channel: 'speakable', content: content('Four jobs.') });
-  for (const channel of ['commentary', 'developer']) assert.throws(() => contextEvent(channel, 'Four jobs.', 'item_1'), /refused/);
-  assert.throws(() => contextEvent('speakable', 'Four jobs.', ''), /refused/);
-  assert.throws(() => checkedClientEvent({ type: 'delegation.context.append', delegation_item_id: 7, channel: 'speakable', content: content('Four jobs.') }), /refused/);
+test('the page cannot ask Live to speak a reply', () => {
+  assert.throws(() => contextEvent('speakable', 'Four jobs.'), /refused/);
+  assert.throws(() => checkedClientEvent({ type: 'delegation.context.append', delegation_item_id: 'item_1', channel: 'speakable', content: content('Four jobs.') }), /refused/);
 });
 
 test('one invalid client event would close the call, so the allowlist refuses it before it is sent', () => {
-  const valid = { type: 'session.context.append', channel: 'speakable', content: content('Hello.') };
+  const valid = { type: 'session.context.append', channel: 'developer', content: content('Hello.') };
   assert.equal(checkedClientEvent(valid), valid);
   for (const type of ['session.instructions.append', 'session.commentary.append', 'response.create', 'session.update']) assert.throws(() => checkedClientEvent({ ...valid, type }), new RegExp(`refused Live client event "${type}"`));
   for (const event of [
@@ -512,7 +510,7 @@ test('one invalid client event would close the call, so the allowlist refuses it
     { ...valid, content: [{ type: 'input_text', text: 'Hello.', extra: true }] },
     { ...valid, content: [{ type: 'input_text', text: 7 }] },
   ]) assert.throws(() => checkedClientEvent(event), /refused Live client event/, JSON.stringify(event));
-  assert.throws(() => contextEvent('speakable', ''), /refused/);
+  assert.throws(() => contextEvent('developer', ''), /refused/);
 });
 
 test('a usage limit is reported only when the server sets one', () => {

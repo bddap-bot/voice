@@ -38,9 +38,9 @@ impl Drop for AudioGap {
 
 pub const RATE: u32 = 48_000;
 const SILENT: f32 = 0.001;
-/// The page's jitter delay before playback starts.
+/// Keep enough speech queued for viseme lookahead during streaming.
 const DELAY: usize = (RATE as usize * 15) / 100;
-const CAPACITY: usize = RATE as usize * 180;
+pub const CAPACITY: usize = RATE as usize * 180;
 /// The page's per-frame easing of the mouth toward its target.
 const MOUTH_EASING: f32 = 0.65;
 /// The page's analyser window for the mouth.
@@ -48,20 +48,15 @@ const WINDOW: usize = 256;
 /// Server-side buffering: small, so the mouth moves with what is heard.
 const LATENCY_MS: u32 = 40;
 
-/// The page's `PlaybackBuffer`: a jitter delay, catching up across silence, and a run of silence that says speech has ended.
-/// Packets arrive only while the far side sends, so time pulled with nothing queued also counts as silence, and the tail plays out once packets stop.
 pub struct PlaybackBuffer {
     samples: VecDeque<f32>,
     silent_run: usize,
     since_push: usize,
     level: f32,
-    silenced: bool,
     paused: usize,
     since_sound: usize,
     energy: f32,
     loudest: f32,
-    /// Silenced audio of the model's current turn, so a sign-off heard while silenced plays from its first word.
-    held: VecDeque<f32>,
     visemes: crate::viseme::Visemes,
     /// How many queued samples, from the next to play, the visemes have already been given.
     heard_ahead: usize,
@@ -69,7 +64,7 @@ pub struct PlaybackBuffer {
 
 impl Default for PlaybackBuffer {
     fn default() -> Self {
-        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, silenced: false, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, held: VecDeque::new(), visemes: Default::default(), heard_ahead: 0 }
+        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, visemes: Default::default(), heard_ahead: 0 }
     }
 }
 
@@ -80,44 +75,16 @@ fn samples(duration: std::time::Duration) -> f32 {
 
 impl PlaybackBuffer {
     pub fn push(&mut self, input: &[f32]) {
-        if self.silenced {
-            self.silent_run += input.len();
-            self.held.extend(input);
-            let over = self.held.len().saturating_sub(CAPACITY / 2);
-            self.held.drain(..over);
-            return;
-        }
-        self.queue(input.iter().copied());
-    }
-
-    fn queue(&mut self, input: impl IntoIterator<Item = f32>) {
-        for sample in input {
-            if self.samples.len() == CAPACITY {
-                self.samples.pop_front();
-                self.heard_ahead = self.heard_ahead.saturating_sub(1);
-            }
+        for &sample in input {
             self.samples.push_back(sample);
             self.silent_run = if sample.abs() > SILENT { 0 } else { self.silent_run + 1 };
         }
         self.since_push = 0;
     }
 
-    /// Audio held from an earlier model turn is not the new one's.
-    pub fn turn_started(&mut self) {
-        self.held.clear();
-    }
-
-    /// Ends a silence by playing what it held of the current turn.
-    pub fn replay(&mut self) {
-        if self.silenced {
-            self.silenced = false;
-            let held = std::mem::take(&mut self.held);
-            self.queue(held);
-        }
-    }
-
     pub fn clear(&mut self) {
         self.samples.clear();
+        self.level = 0.0;
         self.paused = 0;
         self.visemes = Default::default();
         self.heard_ahead = 0;
@@ -131,17 +98,6 @@ impl PlaybackBuffer {
         }
         self.paused = samples(pause()) as usize;
         true
-    }
-
-    /// The page's `silence`: while on, incoming audio is held unplayed with what was queued dropped, and counts as quiet.
-    pub fn silence(&mut self, on: bool) {
-        if on && !self.silenced {
-            self.clear();
-        }
-        if on != self.silenced {
-            self.held.clear();
-        }
-        self.silenced = on;
     }
 
     /// True once `samples` of silence have run and nothing louder is still queued.
@@ -166,10 +122,6 @@ impl PlaybackBuffer {
             return;
         }
         let delay = if self.since_push >= DELAY { 0 } else { DELAY };
-        while self.samples.len() > delay + output.len() && self.samples.iter().take(output.len()).all(|sample| sample.abs() <= SILENT) {
-            self.samples.drain(..output.len());
-            self.heard_ahead = self.heard_ahead.saturating_sub(output.len());
-        }
         let mut written = 0;
         while written < output.len() && self.samples.len() > delay {
             output[written] = self.samples.pop_front().unwrap();
@@ -382,13 +334,14 @@ mod tests {
     }
 
     #[test]
-    fn silence_beyond_the_delay_is_skipped_to_catch_up() {
+    fn silence_is_part_of_the_word_clock() {
         let mut buffer = PlaybackBuffer::default();
         buffer.push(&vec![0.0; 4 * DELAY]);
         buffer.push(&tone(DELAY + 256));
-        let mut output = vec![0.0; 128];
+        let mut output = [1.0; 128];
         buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample != 0.0), "the leading silence was dropped");
+        assert_eq!(output, [0.0; 128]);
+        assert_eq!(buffer.queued(), 5 * DELAY + 128);
     }
 
     #[test]
@@ -465,41 +418,6 @@ mod tests {
             assert!(pulled < 3 * RATE as usize);
         }
         assert!(pulled >= RATE as usize, "silent packets still arriving: {pulled}");
-    }
-
-    #[test]
-    fn silenced_incoming_audio_is_dropped_with_what_was_queued_and_counts_as_quiet_until_playback_resumes() {
-        let mut buffer = PlaybackBuffer::default();
-        let mut output = vec![0.0; 256];
-        buffer.push(&vec![0.5; DELAY + 1024]);
-        buffer.silence(true);
-        buffer.push(&vec![0.5; 512]);
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.0));
-        assert!(buffer.quiet(512));
-        buffer.silence(false);
-        buffer.push(&vec![0.5; DELAY + 512]);
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.5));
-    }
-
-    #[test]
-    fn silenced_audio_of_the_current_turn_plays_on_a_replay_and_is_dropped_by_a_plain_release() {
-        let mut buffer = PlaybackBuffer::default();
-        let mut output = vec![0.0; 256];
-        buffer.silence(true);
-        buffer.push(&vec![0.25; 512]);
-        buffer.turn_started();
-        buffer.push(&vec![0.5; DELAY + 512]);
-        buffer.replay();
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.5), "the turn's held audio plays, the earlier turn's does not");
-        buffer.clear();
-        buffer.silence(true);
-        buffer.push(&vec![0.5; DELAY + 512]);
-        buffer.silence(false);
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.0));
     }
 
     #[test]

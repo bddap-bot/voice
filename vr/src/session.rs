@@ -14,7 +14,7 @@ use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc
 use crate::audio::{Audio, AudioGap, PlaybackBuffer, RATE};
 use crate::conversation::Wake;
 use crate::identity::identity;
-use crate::hub::{self, Command, Tell};
+use crate::hub::{Command, Tell};
 use crate::relay::{message, split, Relay, Token};
 use crate::speaker::{Ear, Hearing};
 use crate::turn::Tap;
@@ -37,9 +37,9 @@ pub enum Event {
     Waiting(String),
     Open { window: usize, seeded: usize },
     Heard(String),
-    Spoke(String),
-    /// A model turn started (`true`) or ended.
-    ModelTurn(bool),
+    ModelText(String),
+    ModelDone,
+    Speech(Vec<u8>, bool),
     Delegated(String),
     Hub(Vec<u8>),
     HubError { id: String, message: String },
@@ -53,7 +53,7 @@ pub struct Session {
     muted: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     commands: mpsc::Sender<Command>,
-    played: Arc<Mutex<PlaybackBuffer>>,
+    pub played: Arc<Mutex<PlaybackBuffer>>,
 }
 
 impl Session {
@@ -95,23 +95,10 @@ impl Session {
         self.played.lock().unwrap().viseme()
     }
 
-    pub fn silence(&self, on: bool) {
-        self.played.lock().unwrap().silence(on);
-    }
-
-    /// Live's transcript of speech over its own comes over a second after it starts, so speech starting at `level` (RMS) pauses Live's at once; the transcript discards what was paused, otherwise it plays on.
     pub fn pause(&self, level: f32) {
         if self.played.lock().unwrap().pause(level) {
             tracing::info!("barge-pause");
         }
-    }
-
-    pub fn turn_started(&self) {
-        self.played.lock().unwrap().turn_started();
-    }
-
-    pub fn replay(&self) {
-        self.played.lock().unwrap().replay();
     }
 
     pub fn listen_for_quiet(&self) {
@@ -257,6 +244,7 @@ impl Link {
             let mine = value["offer_id"].as_str().or(value["id"].as_str()) == Some(id);
             match verb {
                 "answer" if mine => return answer_fields(&value),
+                "speech" | "speech-end" => { let _ = self.events.send(Event::Speech(body.to_vec(), verb == "speech-end")); }
                 "hub" => { let _ = self.events.send(Event::Hub(body.to_vec())); }
                 "hub-error" => self.hub_error(body),
                 "offer-error" if mine => return Err(format!("offer: {}", message(body))),
@@ -276,7 +264,6 @@ impl Link {
     #[allow(clippy::too_many_arguments)]
     fn converse(&self, rtc: &mut Rtc, socket: &UdpSocket, relay: &mut Relay, frames: &mpsc::Receiver<Result<Vec<u8>, String>>, audio: &mut Audio, mid: Mid, channel: ChannelId, capturing: &mut bool, id: &str, window: usize, seeded: usize, renewing: bool, setup_started: Instant, previous: &mut Option<(Rtc, UdpSocket)>) -> Result<Wake, String> {
         let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip).map_err(|error| format!("opus encoder: {error}"))?;
-        let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono).map_err(|error| format!("opus decoder: {error}"))?;
         let local = socket.local_addr().map_err(|error| error.to_string())?;
         let started = Instant::now();
         let mut open = false;
@@ -284,7 +271,6 @@ impl Link {
         let mut next_tick = Instant::now();
         let mut rtp_time: u64 = fastrand::u32(..) as u64;
         let mut packet = vec![0u8; 4000];
-        let mut decoded = vec![0f32; 5760];
         let mut buffer = vec![0u8; 2000];
         let mut ear = Ear::new(self.hearing.clone(), id.to_owned());
         let mut limit_reported = false;
@@ -307,34 +293,26 @@ impl Link {
                             captured.clear();
                         }
                         RtcEvent::IceConnectionStateChange(IceConnectionState::Disconnected) => return Err("the connection dropped".into()),
-                        RtcEvent::MediaData(data) => match decoder.decode_float(&data.data, &mut decoded, false) {
-                            Ok(samples) => self.played.lock().unwrap().push(&decoded[..samples]),
-                            Err(error) => tracing::warn!("opus decode: {error}"),
-                        },
                         RtcEvent::ChannelData(data) if data.id == channel => {
                             let Ok(event) = serde_json::from_slice::<Value>(&data.data) else { continue };
                             match event["type"].as_str().unwrap_or("") {
                                 "session.started" if !open => {
                                     open = true;
                                     let mut channel = rtc.channel(channel).ok_or("the event channel closed")?;
-                                    channel.write(false, Tell::Session(hub::Channel::Developer, identity().closing.clone()).event().to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
-                                    if !renewing {
-                                        channel.write(false, Tell::Session(hub::Channel::Commentary, identity().woken.clone()).event().to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
-                                    }
+                                    channel.write(false, Tell(identity().closing.clone()).event().to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
                                     if previous.take().is_some() {
                                         tracing::info!("call {id} started without a greeting; the previous call retired");
                                     }
                                     let _ = self.events.send(Event::Open { window, seeded });
                                 }
                                 "input_transcript.added" => {
-                                    self.played.lock().unwrap().clear();
                                     let _ = self.events.send(Event::Heard(event["item"]["text"].as_str().unwrap_or("").to_owned()));
                                 }
-                                "turn.created" | "turn.done" if event["turn"]["role"] == "assistant" => {
-                                    let _ = self.events.send(Event::ModelTurn(event["type"] == "turn.created"));
+                                "turn.done" if event["turn"]["role"] == "assistant" => {
+                                    let _ = self.events.send(Event::ModelDone);
                                 }
                                 "output_transcript.added" => {
-                                    let _ = self.events.send(Event::Spoke(event["item"]["text"].as_str().unwrap_or("").to_owned()));
+                                    let _ = self.events.send(Event::ModelText(event["item"]["text"].as_str().unwrap_or("").to_owned()));
                                 }
                                 "delegation.created" => {
                                     if let Some(id) = event["item"]["id"].as_str() {
@@ -381,6 +359,9 @@ impl Link {
                     Err(mpsc::TryRecvError::Disconnected) => return Err("the relay closed".into()),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Ok(Ok(frame)) => match split(&frame) {
+                        (verb @ ("speech" | "speech-end"), body) => {
+                            let _ = self.events.send(Event::Speech(body.to_vec(), verb == "speech-end"));
+                        }
                         ("hub", body) => {
                             let _ = self.events.send(Event::Hub(body.to_vec()));
                         }

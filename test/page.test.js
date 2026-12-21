@@ -3,7 +3,7 @@ import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
-import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE, WOKEN } from '../docs/identity.js';
+import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
 import { WIDTH, WINDOW } from '../docs/wake.js';
 import { MODEL } from '../docs/speaker.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
@@ -1306,7 +1306,7 @@ window.addEventListener('test-ready', async () => {
   document.body.dataset.result = JSON.stringify({ sent: globalThis.sentShare?.metadata?.text, status: document.querySelector('#status').textContent, notices: told(({ channel }) => channel === 'commentary') });
 });
 `);
-  assert.deepEqual(result, { sent: 'https://example.test/a?q=one', status: 'sent', notices: [['session.context.append', 'commentary', null, WOKEN], ['session.context.append', 'commentary', null, 'A link arrived.']] }, stderr);
+  assert.deepEqual(result, { sent: 'https://example.test/a?q=one', status: 'sent', notices: [['session.context.append', 'commentary', null, 'A link arrived.']] }, stderr);
 });
 
 test('a rejected submission immediately restores its controls and reports the reason', async () => {
@@ -2241,7 +2241,7 @@ test('the wake phrase carries earlier turns and a completed-sleep marker into on
   assert.match(result.marker, /^The previous conversation ended and you went to sleep about \d+ seconds? ago\. You have just been woken for a new conversation\. Any earlier goodbye or request to sleep was already completed\./);
   assert.deepEqual(result.wakes, ['0.930']);
   assert.deepEqual(result.puppet, [['asleep', false], ['pose', 'stand'], ['pose', 'listen']]);
-  assert.deepEqual(result.live, [['session.context.append', 'developer', null, CLOSING], ['session.context.append', 'commentary', null, WOKEN]]);
+  assert.deepEqual(result.live, [['session.context.append', 'developer', null, CLOSING]]);
 });
 
 for (const [label, endScript] of [['the sign-off', 'signOff()'], ['a tap', "document.querySelector('#puppet').click()"]]) test(`a tap as soon as ${label} seats the puppet opens a fresh session that hears the microphone`, async () => {
@@ -2410,7 +2410,7 @@ test('the model speaking the sign-off ends the session once speech goes quiet an
       rewoken: await (async () => { testSpotter.heard({ wake: 0.9 }); await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'true'); return true; })(),
     };
   `);
-  assert.deepEqual(result, { speaking: 'true', sleeps: ['sign-off'], delegates: 0, live: [['session.context.append', 'developer', null, CLOSING], ['session.context.append', 'commentary', null, WOKEN]], puppet: ['asleep', true], microphone: { enabled: true, button: false }, rewoken: true });
+  assert.deepEqual(result, { speaking: 'true', sleeps: ['sign-off'], delegates: 0, live: [['session.context.append', 'developer', null, CLOSING]], puppet: ['asleep', true], microphone: { enabled: true, button: false }, rewoken: true });
 });
 
 test('a goodbye from the user or a partial sign-off keeps the session open', async () => {

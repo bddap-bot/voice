@@ -23,7 +23,7 @@ export function modelToolFields(value) {
   return result;
 }
 
-const CONTEXT_CHANNELS = ['speakable', 'commentary', 'developer'];
+const CONTEXT_CHANNELS = ['commentary', 'developer'];
 const sameKeys = (value, keys) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 const isContent = (content) => Array.isArray(content) && content.length === 1 && sameKeys(content[0], ['type', 'text']) && content[0].type === 'input_text' && typeof content[0].text === 'string' && content[0].text.trim() !== '';
 
@@ -31,15 +31,14 @@ const isContent = (content) => Array.isArray(content) && content.length === 1 &&
 export function checkedClientEvent(event) {
   const valid = event && typeof event === 'object' && (
     event.type === 'session.context.append' && sameKeys(event, ['type', 'channel', 'content']) && CONTEXT_CHANNELS.includes(event.channel) && isContent(event.content)
-    || event.type === 'delegation.context.append' && sameKeys(event, ['type', 'delegation_item_id', 'channel', 'content']) && typeof event.delegation_item_id === 'string' && event.delegation_item_id !== '' && event.channel === 'speakable' && isContent(event.content)
   );
   if (!valid) throw new Error(`refused Live client event ${JSON.stringify(event?.type ?? null)}`);
   return event;
 }
 
-export function contextEvent(channel, text, delegationItemId = null) {
+export function contextEvent(channel, text) {
   const content = [{ type: 'input_text', text }];
-  return checkedClientEvent(delegationItemId === null ? { type: 'session.context.append', channel, content } : { type: 'delegation.context.append', delegation_item_id: delegationItemId, channel, content });
+  return checkedClientEvent({ type: 'session.context.append', channel, content });
 }
 
 export function usageLimit(event) {

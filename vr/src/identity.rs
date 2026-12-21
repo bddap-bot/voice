@@ -15,9 +15,7 @@ pub struct Identity {
     pub inactivity: Duration,
     pub instructions: String,
     pub closing: String,
-    pub woken: String,
     pub renewed: String,
-    pub undelegated_reply: String,
     pub vr_wake_phrase: String,
     /// Turns Live answers itself, as word sequences, and the sounds no request is made of.
     pub pleasantries: Vec<Vec<String>>,
@@ -65,9 +63,7 @@ pub fn identity() -> &'static Identity {
         Identity {
             instructions: text("IDENTITY", &names),
             closing: text("CLOSING", &names),
-            woken: text("WOKEN", &names),
             renewed: text("RENEWED", &names),
-            undelegated_reply: text("UNDELEGATED_REPLY", &names),
             vr_wake_phrase: text("VR_WAKE_PHRASE", &names),
             inactivity: Duration::from_millis(milliseconds("INACTIVITY_MS")),
             call_sounds: std::iter::once(without_trailing_phrase(&hand_off_phrase, &name)).chain(sounds.split(", ")).map(phrase_key).collect(),
@@ -194,7 +190,6 @@ mod tests {
         assert!(SOURCE.contains(&format!("export const SIGN_OFF = '{}';", identity.sign_off)));
         assert_eq!(identity.inactivity, Duration::from_secs(600));
         assert!(identity.closing.contains(&format!("\"{}\"", identity.sign_off)));
-        assert!(identity.woken.starts_with("Context: ") && !identity.woken.contains("${"));
     }
 
     #[test]

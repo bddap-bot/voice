@@ -8,7 +8,7 @@ import { LivePlayback } from './live-playback.js';
 import { audioDiagnostics } from './audio-diagnostics.js';
 audioDiagnostics();
 import { PuppetRuntime } from './puppet.js';
-import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE, WOKEN } from './identity.js';
+import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from './identity.js';
 import { loadHead, startWakeSpotter } from './wake.js';
 import { MODEL, learnVoice, prepareSpeaker, startSpeakerGate } from './speaker.js';
 import { HandOffHold, listenForTurns, prepareTurn } from './turn.js';
@@ -1080,8 +1080,8 @@ function presentWord(reply, word) {
   actionDriver.push(text, playAt);
   puppetRuntime?.speak(text, playAt);
 }
-function tell(owner, channel, content, delegationItemId = null) {
-  if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content, delegationItemId)));
+function tell(owner, channel, content) {
+  if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content)));
 }
 // Only the hand-off makes the words a request; a draft lets the server start the reads it will need.
 function sendDraft() {
@@ -1348,7 +1348,6 @@ async function startConversation(redialed = false, renewing = null) {
       playHubReplies();
       return;
     }
-    tell(attempt, 'commentary', WOKEN);
     const clock = new SessionClock({ onTick: (seconds) => { $('elapsed').textContent = formatElapsed(seconds); } });
     conversation = { pc: attempt.pc, channel: attempt.channel, clock, id: attempt.offerId, audioOwner: attempt, said: '', standing: [], transcript };
     startRecorders(attempt, attempt.offerId);

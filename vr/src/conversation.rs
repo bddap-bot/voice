@@ -155,7 +155,7 @@ impl Trace {
 
     /// The page's `ConversationTrace.spendClosing`.
     pub fn spend_closing(&mut self) -> bool {
-        let spent = self.turns.last().is_some_and(|turn| turn.speaker == Speaker::Live) && closes(&self.heard_text(self.pending_from));
+        let spent = closes(&self.heard_text(self.pending_from));
         if spent {
             self.clear_pending();
         }

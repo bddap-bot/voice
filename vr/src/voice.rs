@@ -178,14 +178,16 @@ impl Voice {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
         let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone());
-        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub: Hub::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
+        let mut hub = Hub::default();
+        hub.played = session.played.clone();
+        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub, notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
     /// Ends the session and releases the microphone; an opened session hands the hub what it never heard and becomes memory for the next.
     pub fn dismiss(&mut self, reason: &str) {
         self.actions.reset();
         if let Some(mut ended) = self.awake.take().filter(|ended| ended.opened) {
-            ended.hub.ended(&self.trace, Instant::now());
+            ended.hub.ended(&mut self.trace, Instant::now());
             let frames = ended.hub.drain();
             if !frames.is_empty() {
                 let (token, cache) = (self.token.clone(), self.cache.clone());
@@ -268,37 +270,18 @@ impl Voice {
                 }
                 session::Event::Heard(delta) => {
                     tracing::info!("heard {delta:?}");
-                    self.trace.heard(&delta, Instant::now());
-                    awake.hub.heard(&delta, &self.trace, Instant::now());
+                    awake.hub.heard(&delta, &mut self.trace, Instant::now());
                     awake.activity = Instant::now();
                 }
-                session::Event::ModelTurn(open) => {
-                    if open {
-                        awake.session.turn_started();
-                    }
-                    awake.hub.model_turn(open, &mut self.trace, Instant::now());
-                }
-                session::Event::Spoke(delta) => {
-                    awake.activity = Instant::now();
+                session::Event::ModelDone => awake.hub.model_done(&mut self.trace),
+                session::Event::Speech(body, end) => awake.hub.speech(&body, end),
+                session::Event::ModelText(delta) => {
                     awake.said.push_str(&delta);
                     let keep = 4 * sign_off.len();
                     if let Some((cut, _)) = awake.said.char_indices().find(|&(at, _)| awake.said.len() - at <= keep) {
                         awake.said.drain(..cut);
                     }
                     let signed_off = includes_phrase(&awake.said, sign_off);
-                    let mut delta = delta;
-                    if let Some(held) = signed_off.then(|| awake.hub.release_sign_off(&delta)).flatten() {
-                        awake.session.replay();
-                        delta = held + &delta;
-                    }
-                    if awake.hub.unheard(&delta) {
-                        tracing::info!("unplayed {} characters", delta.chars().count());
-                    } else {
-                        tracing::info!("spoke {delta:?}");
-                        self.actions.spoke(&delta);
-                        self.trace.spoke(&delta);
-                        awake.hub.spoke(&delta, Instant::now());
-                    }
                     if signed_off && !awake.hub.sleeping() {
                         tracing::info!("sign-off heard");
                         awake.hub.sleep();
@@ -306,7 +289,7 @@ impl Voice {
                     }
                 }
                 session::Event::Delegated(id) => awake.hub.delegated(&id, &mut self.trace, Instant::now()),
-                session::Event::Hub(body) => awake.hub.reply(&body, &mut self.trace, Instant::now()),
+                session::Event::Hub(body) => awake.hub.reply(&body, &mut self.trace),
                 session::Event::HubError { id, message } => awake.hub.failed(&id, &message, &mut self.trace),
                 session::Event::AudioSeconds(seconds) => awake.audio_seconds = seconds,
                 session::Event::Closed(reason) if !awake.opened => {
@@ -321,7 +304,9 @@ impl Voice {
                         tracing::info!("reopening the session with the conversation");
                         awake.hub.renewing = true;
                         awake.reopened = Some(Instant::now());
+                        awake.hub.interrupt(&mut self.trace, "connection closed");
                         awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone());
+                        awake.hub.played = awake.session.played.clone();
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }
@@ -329,11 +314,15 @@ impl Voice {
                 }
             }
         }
-        awake.session.silence(awake.hub.silenced());
-        if awake.hub.take_listen() {
-            awake.session.listen_for_quiet();
+        awake.hub.step(&mut self.trace, Instant::now());
+        for action in awake.hub.actions.drain(..) {
+            if let Some(text) = action {
+                awake.activity = Instant::now();
+                self.actions.spoke(&text);
+            } else {
+                self.actions.reset();
+            }
         }
-        awake.hub.step(&mut self.trace, Instant::now(), awake.session.quiet(hub::TURN_QUIET));
         for command in awake.hub.drain() {
             awake.session.send(command);
         }

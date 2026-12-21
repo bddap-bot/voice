@@ -177,9 +177,8 @@ impl Voice {
     pub fn summon(&mut self) {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
-        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone());
-        let mut hub = Hub::default();
-        hub.played = session.played.clone();
+        let hub = Hub::default();
+        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.played.clone());
         self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub, notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
@@ -274,7 +273,7 @@ impl Voice {
                     awake.activity = Instant::now();
                 }
                 session::Event::ModelDone => awake.hub.model_done(&mut self.trace),
-                session::Event::Speech(body, end) => awake.hub.speech(&body, end),
+                session::Event::Speech(body, end) => awake.hub.speech(&body, end, &mut self.trace, Instant::now()),
                 session::Event::ModelText(delta) => {
                     awake.said.push_str(&delta);
                     let keep = 4 * sign_off.len();
@@ -305,8 +304,7 @@ impl Voice {
                         awake.hub.renewing = true;
                         awake.reopened = Some(Instant::now());
                         awake.hub.interrupt(&mut self.trace, "connection closed");
-                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone());
-                        awake.hub.played = awake.session.played.clone();
+                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.played.clone());
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }
@@ -323,27 +321,26 @@ impl Voice {
                 self.actions.reset();
             }
         }
-        for command in awake.hub.drain() {
-            awake.session.send(command);
-        }
         if ended.is_none() && awake.hub.sleeping() && awake.session.quiet(SIGN_OFF_QUIET) {
             ended = Some("signed off".into());
         }
         if ended.is_none() && awake.opened && awake.activity.elapsed() >= identity().inactivity {
             ended = Some("inactivity".into());
         }
-        if ended.is_none() && awake.opened && awake.hub.renewable()
+        if let Some(reason) = ended {
+            return self.dismiss(&reason);
+        }
+        for command in awake.hub.drain() {
+            awake.session.send(command);
+        }
+        if awake.opened && awake.hub.renewable()
             && renewal_due(&self.trace, awake.audio_seconds, awake.activity.elapsed(), awake.session.quiet(hub::TURN_QUIET))
         {
             awake.hub.renewing = true;
             awake.session.send(hub::Command::Renew(self.trace.continuation()));
         }
-        if let Some(reason) = ended {
-            self.dismiss(&reason);
-        }
     }
 
-    /// The next action the page's driver decided on Live's speech, when it is due.
     pub fn take_action(&mut self) -> Option<Action> {
         self.actions.take(Instant::now())
     }

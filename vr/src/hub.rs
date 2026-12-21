@@ -1,15 +1,15 @@
 use std::collections::{HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use std::sync::{Arc, Mutex};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
-use crate::audio::{PlaybackBuffer, CAPACITY, RATE};
 use serde_json::{json, Value};
 
+use crate::audio::{PlaybackBuffer, CAPACITY, RATE};
 use crate::conversation::Trace;
 use crate::identity::{closes, for_hub};
-use crate::turn::{quiet, settle};
+use crate::turn::settle;
 
 const UNANSWERED: Duration = Duration::from_secs(3);
 const TURN_START: Duration = Duration::from_secs(20);
@@ -167,7 +167,7 @@ impl Speech {
         }
     }
 
-    fn receive(&mut self, frame: Value, end: bool) {
+    fn receive(&mut self, frame: Value, end: bool, available: usize) {
         if self.status.is_some() {
             return;
         }
@@ -179,12 +179,12 @@ impl Speech {
                 Some("cancelled") => Err("cancelled"),
                 _ => Err("error"),
             });
-        } else if let Err(error) = serde_json::from_value(frame).map_err(|_| "invalid packet").and_then(|packet| self.push(packet)) {
+        } else if let Err(error) = serde_json::from_value(frame).map_err(|_| "invalid packet").and_then(|packet| self.push(packet, available)) {
             self.status = Some(Err(error));
         }
     }
 
-    fn push(&mut self, packet: Packet) -> Result<(), &'static str> {
+    fn push(&mut self, packet: Packet, available: usize) -> Result<(), &'static str> {
         if packet.rate != SPEECH_RATE || packet.offset != self.received ||
             (if packet.words.is_empty() { self.part != Some(packet.part) } else { self.word_end != self.received }) {
             return Err("invalid speech sequence");
@@ -203,7 +203,7 @@ impl Speech {
         if bytes.is_empty() || bytes.len() % 2 != 0 || total > self.word_end {
             return Err("invalid speech length");
         }
-        if output_samples(total) - self.submitted > CAPACITY {
+        if output_samples(total) - output_samples(self.received) > available {
             return Err("speech buffer overflow");
         }
         // Interpolate on the reply clock so splitting a phrase across packets never changes its samples.
@@ -278,6 +278,7 @@ pub struct Hub {
 struct Held {
     id: String,
     since: Instant,
+    delegated: bool,
 }
 
 fn has_word(text: &str) -> bool {
@@ -303,24 +304,17 @@ impl Hub {
     }
 
     pub fn delegated(&mut self, id: &str, trace: &mut Trace, now: Instant) {
-        self.owned.insert(id.to_owned());
         if trace.ends_request() {
             self.hand_off(id, trace, now);
         } else {
-            self.due(id.to_owned(), now);
+            self.due(id.to_owned(), now, true);
         }
     }
 
     /// A hand-off is due: it waits for the turn to end, and a later one joins a hand-off already held, under Live's newest id.
-    fn due(&mut self, id: String, now: Instant) {
-        match &mut self.held {
-            Some(held) => {
-                if self.owned.contains(&id) {
-                    held.id = id;
-                }
-            }
-            None => self.held = Some(Held { id, since: now }),
-        }
+    fn due(&mut self, id: String, now: Instant, delegated: bool) {
+        let since = self.held.as_ref().map_or(now, |held| held.since);
+        self.held = Some(Held { id, since, delegated });
     }
 
     /// The page's `HandOffHold.measure`.
@@ -413,13 +407,13 @@ impl Hub {
             return;
         }
         if closes(&trace.pending(now).text) {
-            if self.held.as_ref().is_some_and(|held| !self.owned.contains(&held.id)) {
+            if self.held.as_ref().is_some_and(|held| !held.delegated) {
                 self.held = None;
             }
         } else if self.held.is_some() {
             return;
         } else if for_hub(trace.newest_turn(), (!self.waiting.is_empty()).then_some(1)) {
-            self.due(format!("turn_{}", stamp()), now);
+            self.due(format!("turn_{}", stamp()), now, false);
         }
     }
 
@@ -449,6 +443,9 @@ impl Hub {
             Ok(reply) => reply,
             Err(error) => return tracing::warn!("hub reply unreadable: {error}"),
         };
+        if self.replies.iter().any(|queued| queued.stamp == reply.stamp) {
+            return;
+        }
         let display = reply.display.take().map(|shown| shown.with(parts.next().unwrap_or_default()));
         let mut ack = json!({ "id": reply.id, "stamp": reply.stamp });
         if !reply.commentary.is_empty() || !reply.instructions.is_empty() {
@@ -473,10 +470,12 @@ impl Hub {
         self.apply_standing();
     }
 
-    pub fn speech(&mut self, body: &[u8], end: bool) {
+    pub fn speech(&mut self, body: &[u8], end: bool, trace: &mut Trace, now: Instant) {
         let Ok(frame) = serde_json::from_slice::<Value>(body) else { return };
+        let buffered = self.played.lock().unwrap().queued() + self.replies.iter().map(|reply| reply.pending.len()).sum::<usize>();
         if let Some(reply) = self.replies.iter_mut().find(|r| frame["id"] == r.id && frame["stamp"] == r.stamp) {
-            reply.receive(frame, end);
+            reply.receive(frame, end, CAPACITY.saturating_sub(buffered));
+            self.play(trace, now);
         }
     }
 
@@ -492,7 +491,6 @@ impl Hub {
 
     pub fn opened(&mut self) {
         self.renewing = false;
-        self.owned.clear();
     }
 
     pub fn renewable(&self) -> bool {
@@ -561,13 +559,9 @@ impl Hub {
             }
             if !reply.pending.is_empty() && !matches!(reply.status, Some(Err(_))) {
                 let mut playback = self.played.lock().unwrap();
-                if playback.queued() + reply.pending.len() > CAPACITY {
-                    reply.status = Some(Err("speech buffer overflow"));
-                } else {
-                    playback.push(&reply.pending);
-                    reply.submitted += reply.pending.len();
-                    reply.pending.clear();
-                }
+                playback.push(&reply.pending);
+                reply.submitted += reply.pending.len();
+                reply.pending.clear();
             }
             let error = reply.status.and_then(Result::err);
             if self.progress(trace, error.is_some()) {
@@ -613,6 +607,7 @@ impl Hub {
 mod tests {
     use super::*;
     use crate::calls::State;
+    use crate::turn::quiet;
 
     /// A window unlike the broker's, so nothing passes on a number of its own.
     const WINDOW: usize = 8;
@@ -653,10 +648,10 @@ mod tests {
                 json!({ "word": word, "start": start, "end": start + 2205 })
             }).collect();
             let pcm = STANDARD.encode([0, 64].repeat(words.len() * 2205));
-            self.hub.speech(json!({ "id": id, "stamp": stamp, "part": part, "rate": SPEECH_RATE, "offset": offset, "pcm": pcm, "words": words }).to_string().as_bytes(), false);
+            self.hub.speech(json!({ "id": id, "stamp": stamp, "part": part, "rate": SPEECH_RATE, "offset": offset, "pcm": pcm, "words": words }).to_string().as_bytes(), false, &mut self.trace, self.now);
         }
         fn finish(&mut self, id: &str, stamp: &str) {
-            self.hub.speech(json!({ "id": id, "stamp": stamp, "status": "complete" }).to_string().as_bytes(), true);
+            self.hub.speech(json!({ "id": id, "stamp": stamp, "status": "complete" }).to_string().as_bytes(), true, &mut self.trace, self.now);
             self.wait(Duration::ZERO);
         }
         fn stream(&mut self, text: &str) {
@@ -716,9 +711,9 @@ mod tests {
         f.hear("That'll be");
         assert!(f.hub.held.is_some(), "two words are a request until the closing arrives");
         f.hear(" all");
-        assert!(!f.hub.held.is_some());
+        assert!(f.hub.held.is_none());
         f.hear(" for now.");
-        assert!(!f.hub.held.is_some(), "the rest of a closing after the model began its sign-off");
+        assert!(f.hub.held.is_none(), "the rest of a closing after the model began its sign-off");
         f.wait(quiet());
         assert!(f.frames("delegate").is_empty(), "the page's own hand-off of a closing is dropped");
     }
@@ -1234,6 +1229,43 @@ mod tests {
     }
 
     #[test]
+    fn interruption_in_the_same_batch_as_the_first_packet_cancels_before_playback() {
+        let mut f = Fixture::new();
+        f.reply(reply("a", "a", &["It finished."]));
+        f.reply(reply("a", "a", &["It finished."]));
+        f.packet("a", "a", 0, 0, "It finished.");
+        f.hear("Wait.");
+        assert_eq!(f.frames("speech-cancel"), [json!({"stamp":"a"})]);
+        assert_eq!(f.frames("hub-heard")[0]["heard"], "dropped");
+        assert_eq!(f.pull(9600), vec![0.0; 9600]);
+    }
+
+    #[test]
+    fn splitting_pcm_preserves_the_waveform_and_word_clock() {
+        let render = |split| {
+            let mut f = Fixture::new();
+            f.reply(reply("a", "a", &["Hello."]));
+            let input = [0i16, 8192, -8192, 16384, -16384, 4096];
+            for (index, chunk) in input.chunks(split).enumerate() {
+                let words = if index == 0 { json!([{"word":"Hello.","start":0,"end":6}]) } else { json!([]) };
+                let pcm = STANDARD.encode(chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect::<Vec<_>>());
+                let frame = json!({"id":"a","stamp":"a","part":0,"rate":SPEECH_RATE,"offset":index*split,"words":words,"pcm":pcm});
+                f.hub.speech(frame.to_string().as_bytes(), false, &mut f.trace, f.now);
+            }
+            f.finish("a", "a");
+            f.pull(9600);
+            assert_eq!(f.hub.played.lock().unwrap().queued(), 13);
+            let output = f.pull(13);
+            assert_eq!(f.frames("hub-heard")[0]["said"], "Hello.");
+            output
+        };
+        let whole = render(6);
+        assert!(whole[2] > 0.0 && whole[2] < 0.25);
+        assert!(whole.iter().any(|sample| *sample < -0.3));
+        assert_eq!(whole, render(2));
+    }
+
+    #[test]
     fn wrong_identity_wrong_words_and_missing_speech_cannot_block_a_successor() {
         let mut f = Fixture::new();
         f.reply(reply("a", "a", &["It finished."]));
@@ -1242,13 +1274,13 @@ mod tests {
         f.wait(Duration::ZERO);
         f.wait(TURN_START);
         assert_eq!(f.frames("hub-heard")[0]["reason"], "speech timeout");
-        for (stamp, part, offset, text) in [("bad", 0, 0, "It still finished."), ("part", 1, 0, "It finished."), ("gap", 0, 1, "It finished.")] {
+        for (stamp, part, offset, text) in [("bad", 0, 0, "It changed."), ("part", 1, 0, "It finished."), ("gap", 0, 1, "It finished.")] {
             f.reply(reply("a", stamp, &["It finished."]));
             f.packet("a", stamp, part, offset, text);
             f.finish("a", stamp);
             assert_eq!(f.frames("hub-heard").last().unwrap()["heard"], "dropped");
         }
-        assert!(f.hub.actions.is_empty());
+        assert!(f.hub.actions.iter().all(Option::is_none));
         f.reply(reply("b", "ok", &["It finished."]));
         f.play("It finished.");
         assert_eq!(f.frames("hub-heard").last().unwrap()["said"], "It finished.");

@@ -92,7 +92,7 @@ pub fn page_wake_phrase() -> String {
     text("WAKE_PHRASE", &[("NAME", &text("NAME", &[]))])
 }
 
-fn phrase_key(text: &str) -> String {
+pub fn phrase_key(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 

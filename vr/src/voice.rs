@@ -287,18 +287,18 @@ impl Voice {
                     }
                     let signed_off = includes_phrase(&awake.said, sign_off);
                     let mut delta = delta;
-                    if let Some(held) = signed_off.then(|| awake.hub.release_sign_off()).flatten() {
+                    if let Some(held) = signed_off.then(|| awake.hub.release_sign_off(&delta)).flatten() {
                         awake.session.replay();
                         delta = held + &delta;
                     }
                     if awake.hub.unheard(&delta) {
                         tracing::info!("unplayed {} characters", delta.chars().count());
-                        continue;
+                    } else {
+                        tracing::info!("spoke {delta:?}");
+                        self.actions.spoke(&delta);
+                        self.trace.spoke(&delta);
+                        awake.hub.spoke(&delta, Instant::now());
                     }
-                    tracing::info!("spoke {delta:?}");
-                    self.actions.spoke(&delta);
-                    self.trace.spoke(&delta);
-                    awake.hub.spoke(&delta, Instant::now());
                     if signed_off && !awake.hub.sleeping() {
                         tracing::info!("sign-off heard");
                         awake.hub.sleep();

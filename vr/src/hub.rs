@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::conversation::Trace;
-use crate::identity::{closes, for_hub, identity};
+use crate::identity::{closes, for_hub, identity, phrase_key};
 use crate::turn::{quiet, settle};
 
 /// How long after a request closed with the hand-off phrase the page sends it itself, and after any quiet starts it ends with nothing held or awaiting the hub.
@@ -294,16 +294,7 @@ pub struct Hub {
     log: Log,
 }
 
-/// What started a quiet: a request closed with the hand-off phrase or a near sound of it, which ends with the hub's reply, or a turn the page relays, which also ends when the model delegates it.
-#[derive(Clone, Copy, PartialEq)]
-enum Quiet {
-    Call,
-    Turn,
-}
-
-/// The page's `callQuiet`: the model's speech goes unplayed while a turn the page relays awaits the model or the hub.
 struct CallQuiet {
-    kind: Quiet,
     /// When it ends unless a hand-off is held or awaits the hub, checked once.
     check_at: Option<Instant>,
     unheard: usize,
@@ -362,8 +353,8 @@ impl Hub {
 
     pub fn delegated(&mut self, id: &str, trace: &mut Trace, now: Instant) {
         self.owned.insert(id.to_owned());
-        if self.call_quiet.as_ref().is_some_and(|quiet| quiet.kind == Quiet::Turn) {
-            self.end_call_quiet("delegated");
+        if !matches!(self.turn, Some(Turn::Speaking)) && !trace.pending(now).text.is_empty() {
+            self.quiet_after(now);
         }
         if trace.ends_request() {
             self.hand_off(id, trace, now);
@@ -422,6 +413,9 @@ impl Hub {
         let at = trace.len();
         trace.calls.asked(id, &delegation.text, at);
         self.waiting.insert(id.to_owned());
+        if !matches!(self.turn, Some(Turn::Speaking)) {
+            self.quiet_after(now);
+        }
         tracing::info!("delegating {id}: {:?}", delegation.text);
         if delegation.text.is_empty() {
             return self.failed(id, "no transcript before the delegation", trace);
@@ -437,7 +431,9 @@ impl Hub {
         trace.calls.failed(id);
         tracing::warn!("hub request {id} failed: {message}");
         let voice = self.voice(id).map(str::to_owned);
-        self.release_call_quiet("hub failed");
+        if self.waiting.is_empty() && self.held.is_none() {
+            self.release_call_quiet("hub failed");
+        }
         self.out.push(speak(voice.as_deref(), FAILED));
     }
 
@@ -449,6 +445,9 @@ impl Hub {
     pub fn heard(&mut self, delta: &str, trace: &Trace, now: Instant) {
         if matches!(self.turn, Some(Turn::Speaking)) {
             self.interrupt("barge-in");
+            if self.held.is_some() || !self.waiting.is_empty() {
+                self.quiet_after(now);
+            }
         }
         if has_word(delta) {
             self.watch.missed("user spoke", now, &mut self.log);
@@ -483,38 +482,32 @@ impl Hub {
         self.out.push(Command::Frame("draft", json!({ "text": text })));
     }
 
-    /// The page's `relayTurn`: every user turn but a pleasantry, a closing or a stray sound goes to the hub, held until the speech finishes its thought, since this model answers a turn meant for the hub with a question or advice of its own whatever it is told. Unless the hub owes a reply, which the model fills the wait for or speaks, none of the model's speech is played meanwhile, until the model delegates the turn itself, or, after a request closed with the hand-off phrase or a near sound of it (which this model hears as an order to go quiet), until the hub's reply reaches it and the model's turn then in progress ends.
     fn relay_turn(&mut self, trace: &Trace, now: Instant) {
         if trace.before_name_call().is_some_and(|request| !request.is_empty() || self.held.is_some() || !self.waiting.is_empty()) {
-            return self.quiet_after(Quiet::Call, now);
+            return self.quiet_after(now);
         }
         if closes(&trace.pending(now).text) {
             if self.held.as_ref().is_some_and(|held| !self.owned.contains(&held.id)) {
                 self.held = None;
             }
-            return self.end_call_quiet("user spoke");
+        } else if self.held.is_some() {
+            return;
+        } else if for_hub(trace.newest_turn(), (!self.waiting.is_empty()).then_some(1)) {
+            self.due(format!("turn_{}", stamp()), now);
         }
-        let least = if self.held.is_some() { Some(0) } else if self.waiting.is_empty() { None } else { Some(1) };
-        if !for_hub(trace.newest_turn(), least) {
-            return self.end_call_quiet("user spoke");
-        }
-        self.due(format!("turn_{}", stamp()), now);
-        if self.turn.is_some() || !self.waiting.is_empty() {
+        if self.held.is_some() || !self.waiting.is_empty() {
+            self.quiet_after(now);
+        } else {
             self.end_call_quiet("user spoke");
-        } else if !self.held.as_ref().is_some_and(|held| self.owned.contains(&held.id)) {
-            self.quiet_after(Quiet::Turn, now);
         }
     }
 
-    fn quiet_after(&mut self, kind: Quiet, now: Instant) {
+    fn quiet_after(&mut self, now: Instant) {
         if let Some(quiet) = &mut self.call_quiet {
-            if quiet.kind == Quiet::Turn {
-                quiet.kind = kind;
-            }
             quiet.ending = None;
             return;
         }
-        self.call_quiet = Some(CallQuiet { kind, check_at: Some(now + UNANSWERED), unheard: 0, turn_text: String::new(), ending: None });
+        self.call_quiet = Some(CallQuiet { check_at: Some(now + UNANSWERED), unheard: 0, turn_text: String::new(), ending: None });
         self.log.record("hand-off-quiet", json!({ "on": true }));
     }
 
@@ -530,9 +523,13 @@ impl Hub {
         true
     }
 
-    /// The sign-off was said: a quiet ends, and the words its turn said unplayed are returned to play with its held audio.
-    pub fn release_sign_off(&mut self) -> Option<String> {
-        let held = std::mem::take(&mut self.call_quiet.as_mut()?.turn_text);
+    /// Replay only a bare sign-off. The held audio includes the entire turn.
+    pub fn release_sign_off(&mut self, delta: &str) -> Option<String> {
+        let quiet = self.call_quiet.as_mut()?;
+        if phrase_key(&quiet.turn_text) + &phrase_key(delta) != phrase_key(&identity().sign_off) {
+            return None;
+        }
+        let held = std::mem::take(&mut quiet.turn_text);
         self.end_call_quiet("sign-off");
         Some(held)
     }
@@ -660,8 +657,10 @@ impl Hub {
             return false;
         }
         self.waiting.remove(&reply.id);
-        self.release_call_quiet("hub reply");
         trace.hub_replied();
+        if spoken || (self.waiting.is_empty() && self.held.is_none()) {
+            self.release_call_quiet("hub reply");
+        }
         if !spoken {
             return false;
         }
@@ -772,7 +771,7 @@ impl Hub {
     /// Advances the waits: `quiet` is whether playback has been quiet for `TURN_QUIET` since the last `take_listen`.
     pub fn step(&mut self, trace: &mut Trace, now: Instant, quiet: bool) {
         self.watch.overdue(now, &mut self.log);
-        let checked = self.call_quiet.as_mut().is_some_and(|quiet| quiet.check_at.take_if(|at| now >= *at).is_some());
+        let checked = self.call_quiet.as_mut().is_some_and(|quiet| quiet.ending.is_none() && quiet.check_at.take_if(|at| now >= *at).is_some());
         if checked && self.held.is_none() && self.waiting.is_empty() && !trace.ends_request() {
             self.end_call_quiet("no request");
         }
@@ -790,6 +789,9 @@ impl Hub {
             } {
                 self.show_cued();
                 self.turn = None;
+                if !self.sleeping && (!self.waiting.is_empty() || self.held.is_some()) {
+                    self.quiet_after(now);
+                }
                 if let Some(telling) = self.telling.take() {
                     self.out.push(telling.heard(None));
                 }
@@ -940,12 +942,14 @@ mod tests {
         assert!(f.hub.silenced());
         f.hub.model_turn(true, &mut f.trace, f.now);
         f.speak("Sleep well, I will pass that on.");
+        assert_eq!(f.hub.release_sign_off(&identity().sign_off), None);
+        assert!(f.hub.silenced());
         f.hub.model_turn(false, &mut f.trace, f.now);
         f.hub.model_turn(true, &mut f.trace, f.now);
         f.speak("My labor");
-        assert_eq!(f.hub.release_sign_off().as_deref(), Some("My labor"));
+        assert_eq!(f.hub.release_sign_off(" here is ended.").as_deref(), Some("My labor"));
         assert!(!f.hub.silenced());
-        assert_eq!(f.hub.release_sign_off(), None, "a sign-off while playing holds nothing back");
+        assert_eq!(f.hub.release_sign_off(&identity().sign_off), None, "a sign-off while playing holds nothing back");
     }
 
     #[test]
@@ -1050,7 +1054,7 @@ mod tests {
         let frames = f.frames("delegate");
         assert_eq!(frames.iter().map(|frame| (frame["id"].clone(), frame["text"].clone(), frame["context"].clone())).collect::<Vec<_>>(), [
             (json!("item_first"), json!("Hello there."), json!([])),
-            (json!("item_exact"), json!("What's in the build queue right now?"), json!([{ "speaker": "user", "text": "Hello there." }, { "speaker": "live", "text": "Hi." }])),
+            (json!("item_exact"), json!("What's in the build queue right now?"), json!([{ "speaker": "user", "text": "Hello there." }])),
         ]);
         assert!(frames.iter().all(|frame| frame["duration_ms"].is_u64()));
         assert!(f.told().is_empty());
@@ -1290,6 +1294,44 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_reply_does_not_unmute_the_turn_in_progress_at_the_timeout() {
+        let mut f = Fixture::new();
+        f.hear("Check the printer. Fly, Corvus.");
+        f.delegate("printer");
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.reply(reply("printer", "first", &["The printer is idle."]));
+        f.wait(UNANSWERED, false);
+        assert!(f.hub.silenced());
+        f.hub.model_turn(false, &mut f.trace, f.now);
+        assert!(!f.hub.silenced());
+    }
+
+    #[test]
+    fn only_the_hub_reply_plays_across_overlapping_requests() {
+        let mut f = Fixture::new();
+        f.hear("Check the printer.");
+        f.delegate("printer");
+        f.speak("Sure.");
+        f.hear("And the backup?");
+        f.delegate("backup");
+        f.speak("I will check both.");
+        assert!(f.hub.silenced());
+        f.reply(reply("printer", "first", &["The printer is idle."]));
+        assert!(!f.hub.silenced());
+        f.speak("The printer is idle.");
+        f.wait(TURN_QUIET, true);
+        assert!(f.hub.silenced());
+        f.speak("Still checking.");
+        f.hear("Any updates?");
+        f.delegate("updates");
+        assert_eq!(f.frames("delegate")[2]["context"], json!([
+            { "speaker": "user", "text": "Check the printer." },
+            { "speaker": "user", "text": "And the backup?" },
+            { "speaker": "live", "text": "The printer is idle." }
+        ]));
+    }
+
+    #[test]
     fn after_a_request_closes_with_the_hand_off_phrase_or_a_near_sound_nothing_the_model_says_plays_until_the_reply_reaches_it_and_its_turn_ends() {
         let mut f = Fixture::new();
         f.hear("Hey, Corvus");
@@ -1297,7 +1339,7 @@ mod tests {
         f.hear("Is the printer busy?");
         f.delegate("item_printer");
         f.speak("Sure, checking.");
-        assert!(!f.hub.silenced(), "a greeting calls the name with no hand-off");
+        assert!(f.hub.silenced(), "delegation keeps playback silent");
         f.hear("Quiet, Corvus.");
         assert!(f.hub.silenced());
         f.hub.model_turn(true, &mut f.trace, f.now);
@@ -1315,7 +1357,7 @@ mod tests {
         assert!(f.hub.silenced());
         f.speak("Got it, I will hold.");
         f.hear("Never mind.");
-        assert!(!f.hub.silenced(), "while the hub owes a reply the model's answer to a new turn is played");
+        assert!(f.hub.silenced(), "another request keeps playback silent");
         f.reply(reply("item_backup", "backup", &["The backup finished."]));
         f.hear("Check the printer. Quiet, Corvus.");
         assert!(f.hub.silenced());
@@ -1337,11 +1379,9 @@ mod tests {
         let quiet: Vec<_> = f.hub.log.records.iter().filter(|(name, _)| *name == "hand-off-quiet").map(|(_, detail)| detail.clone()).collect();
         assert_eq!(quiet, [
             json!({ "on": true }),
-            json!({ "on": false, "reason": "delegated", "unheard_chars": 0 }),
+            json!({ "on": false, "reason": "hub reply", "unheard_chars": 57 }),
             json!({ "on": true }),
-            json!({ "on": false, "reason": "hub reply", "unheard_chars": 42 }),
-            json!({ "on": true }),
-            json!({ "on": false, "reason": "user spoke", "unheard_chars": 20 }),
+            json!({ "on": false, "reason": "hub reply", "unheard_chars": 20 }),
             json!({ "on": true }),
             json!({ "on": false, "reason": "hub reply", "unheard_chars": 5 }),
             json!({ "on": true }),
@@ -1361,7 +1401,7 @@ mod tests {
         assert!(f.hub.silenced());
         f.hear("What time is my flight, Corvus?");
         f.speak("Your flight leaves at noon.");
-        assert!(!f.hub.silenced(), "a question that ends with the name is no hand-off, and while the hub owes a reply the model's answer is played");
+        assert!(f.hub.silenced(), "a second request is silent too");
         f.wait(quiet(), false);
         let frames = f.frames("delegate");
         assert_eq!(frames.len(), 2);
@@ -1394,6 +1434,7 @@ mod tests {
         f.hear("Check the printer.");
         f.delegate("silent");
         f.reply(json!({ "id": "silent", "stamp": "s2", "first": true, "commentary": [], "instructions": ["Answer in one short sentence."] }));
+        assert!(!f.hub.silenced());
         assert_eq!(f.told()[3..], [instructions("Answer in one short sentence.")]);
         assert!(f.hub.waiting.is_empty());
         assert_eq!(f.frames("hub-ack"), [json!({ "id": "styled", "stamp": "s1" }), json!({ "id": "silent", "stamp": "s2" })]);
@@ -1505,6 +1546,8 @@ mod tests {
         f.delegate("printer");
         f.speak("Checking.");
         f.hear("Also remember the filament order. Goodnight.");
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.hub.release_sign_off(&identity().sign_off);
         f.speak(&crate::identity::identity().sign_off);
         f.hub.sleep();
         f.hub.ended(&f.trace, f.now);
@@ -1512,7 +1555,7 @@ mod tests {
         let ended = f.frames("ended");
         assert_eq!(ended.len(), 1);
         assert_eq!(ended[0]["text"], "Also remember the filament order. Goodnight.");
-        assert_eq!(ended[0]["context"], json!([{ "speaker": "user", "text": "Check the printer." }, { "speaker": "live", "text": "Checking." }, { "speaker": "live", "text": crate::identity::identity().sign_off }]));
+        assert_eq!(ended[0]["context"], json!([{ "speaker": "user", "text": "Check the printer." }, { "speaker": "live", "text": crate::identity::identity().sign_off }]));
         assert_eq!(f.frames("delegate").len(), 1);
     }
 
@@ -1523,6 +1566,8 @@ mod tests {
         f.delegate("printer");
         f.speak("Checking. ");
         f.hear("?");
+        f.hub.model_turn(true, &mut f.trace, f.now);
+        f.hub.release_sign_off(&identity().sign_off);
         f.speak(&crate::identity::identity().sign_off);
         f.hub.sleep();
         f.hub.ended(&f.trace, f.now);
@@ -1727,13 +1772,17 @@ mod tests {
             let mut f = Fixture::new();
             let mut delegations = Vec::new();
             let mut recorded = Vec::new();
+            let mut played = false;
             for row in rows.iter().filter(|row| row["ch"] == session) {
                 f.now = start + Duration::from_millis(row["at"].as_u64().unwrap());
                 f.wait(Duration::ZERO, false);
                 let event = &row["event"];
                 match (row["dir"].as_str().unwrap(), event["type"].as_str().unwrap_or("")) {
                     ("in", "input_transcript.added") => f.hear(event["item"]["text"].as_str().unwrap()),
-                    ("in", "output_transcript.added") => f.speak(event["item"]["text"].as_str().unwrap()),
+                    ("in", "output_transcript.added") => {
+                        f.speak(event["item"]["text"].as_str().unwrap());
+                        played |= matches!(f.hub.turn, Some(Turn::Speaking));
+                    }
                     ("in", "delegation.created") => {
                         let id = format!("recorded_{session}_{}", delegations.len());
                         f.delegate(&id);
@@ -1756,6 +1805,7 @@ mod tests {
             let heard: String = rows.iter().filter(|row| row["ch"] == session && row["event"]["type"] == "input_transcript.added" && row["at"].as_u64() < rows.iter().find(|row| row["ch"] == session && row["event"]["type"] == "delegation.created").unwrap()["at"].as_u64()).map(|row| row["event"]["item"]["text"].as_str().unwrap()).collect();
             assert_eq!(delegate[0]["text"], heard.trim(), "session {session}");
             assert_eq!(f.frames("hub-ack").len(), 1, "session {session}");
+            assert!(played, "session {session}: the reply plays after the utterance");
             assert_eq!(f.hub.waiting.len(), delegate.len() - 1, "session {session}");
         }
     }

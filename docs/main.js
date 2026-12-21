@@ -1,6 +1,6 @@
 import { Microphone } from './microphone.js';
 import wbgInit, { init as wasmInit, connect, send_only, recv } from './relay/botq_dash_wasm.js';
-import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
+import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, phraseKey, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
 import { PuppetChannel } from './puppet-client.js';
 import { TranscriptActionDriver, webGpuAdapter } from './puppet-drivers.js';
 import { StageTrace, traceStages } from './stage-trace.js';
@@ -1064,26 +1064,29 @@ function liveClosed(payload) {
     cancelStarting();
   }
 }
-// The page relays every user turn but a pleasantry, a closing or a stray sound, held until the speech finishes its thought: this model answers a turn meant for the hub with a question or advice of its own, whatever it is told. Unless the hub owes a reply, which the model fills the wait for or speaks, none of the model's speech is played meanwhile, until the model delegates the turn itself, or, after a request closed with the hand-off phrase or a near sound of it (which this model hears as an order to go quiet, and says so), until the hub's reply reaches it and the model's turn then in progress ends.
 function relayTurn(owner) {
   const request = trace.beforeNameCall();
-  if (request !== null && (request || hold.held || hubWaiting.size)) return quietAfter(owner, 'call');
+  if (request !== null && (request || hold.held || hubWaiting.size)) return quietAfter(owner);
   // A closing arrives in pieces, so it is judged on everything said since the last hand-off; it drops a hand-off only the page holds.
   if (closes(trace.pending().sent)) {
     if (hold.held && !owner?.delegations.has(hold.held.id)) hold.clear();
-    return endCallQuiet('user spoke');
+  } else if (hold.held) {
+    // More words of the same utterance leave a reply delivered mid-utterance playable.
+    return;
+  } else if (forHub(trace.newestTurn(), hubWaiting.size ? 1 : undefined)) {
+    hold.due(`turn_${crypto.randomUUID()}`, false);
   }
-  // A turn joining a held hand-off needs no words of its own; while the hub owes a reply, one word is a turn.
-  if (!forHub(trace.newestTurn(), hold.held ? 0 : hubWaiting.size ? 1 : undefined)) return endCallQuiet('user spoke');
-  hold.due(`turn_${crypto.randomUUID()}`, false);
-  if (hubTurn || hubWaiting.size) endCallQuiet('user spoke');
-  else if (!owner?.delegations.has(hold.held?.id)) quietAfter(owner, 'turn');
+  if (hold.held || hubWaiting.size) quietAfter(owner);
+  else endCallQuiet('user spoke');
 }
-function quietAfter(owner, kind) {
-  if (callQuiet) return Object.assign(callQuiet, { kind: callQuiet.kind === 'call' ? 'call' : kind, ending: null });
+function quietAfter(owner) {
+  if (callQuiet) {
+    callQuiet.ending = null;
+    return;
+  }
   if (!owner?.playback) return;
-  const quiet = callQuiet = { owner, kind, unheard: 0, turnText: '', ending: null };
-  quiet.timer = setTimeout(() => { if (callQuiet === quiet && !hold.held && !hubWaiting.size && !trace.endsRequest()) endCallQuiet('no request'); }, UNANSWERED_MS);
+  const quiet = callQuiet = { owner, unheard: 0, turnText: '', ending: null };
+  quiet.timer = setTimeout(() => { if (callQuiet === quiet && !quiet.ending && !hold.held && !hubWaiting.size && !trace.endsRequest()) endCallQuiet('no request'); }, UNANSWERED_MS);
   owner.playback.silence(true);
   recordSession('hand-off-quiet', JSON.stringify({ on: true }));
 }
@@ -1107,11 +1110,12 @@ function presentTranscript(event) {
     if (conversation) conversation.said = said.slice(-4 * SIGN_OFF.length);
     const signedOff = includesPhrase(said, SIGN_OFF);
     conversation?.transcript?.add('model', delta);
-    const heldWords = signedOff && callQuiet ? callQuiet.turnText : null;
+    const heldWords = signedOff && callQuiet && phraseKey(callQuiet.turnText + delta) === phraseKey(SIGN_OFF) ? callQuiet.turnText : null;
     if (heldWords !== null) endCallQuiet('sign-off');
     if (callQuiet) {
       callQuiet.unheard += [...delta].length;
       callQuiet.turnText += delta;
+      if (signedOff) fallAsleep();
       return;
     }
     const played = heldWords === null ? event : { delta: heldWords + delta, end_ms: event.end_ms };
@@ -1157,7 +1161,7 @@ function sendDraft() {
 function delegate(id, owner) {
   if (!owner || typeof id !== 'string') return;
   owner.delegations.add(id);
-  if (callQuiet?.kind === 'turn') endCallQuiet('delegated');
+  if (!hubTurn?.started && trace.pending().sent) quietAfter(owner);
   if (trace.endsRequest()) handOff(id);
   else hold.due(id, true);
 }
@@ -1171,6 +1175,7 @@ function handOff(id) {
   }
   const turn = trace.delegated(id);
   hubWaiting.add(id);
+  if (!hubTurn?.started) quietAfter(starting ?? conversation?.audioOwner);
   puppetRuntime?.waiting(true);
   const traceparent = stageTrace?.delegationCreated(id);
   if (!turn.sent) return hubFailed(id, 'no transcript before the delegation');
@@ -1184,7 +1189,7 @@ function hubFailed(id, message) {
   stageTrace?.hubReplied(id, String(message).slice(0, 256) || 'failed');
   const voiced = joined.get(id) ?? id;
   const owner = starting?.delegations.has(voiced) ? starting : conversation?.audioOwner;
-  releaseCallQuiet('hub failed');
+  if (!hubWaiting.size && !hold.held) releaseCallQuiet('hub failed');
   tell(owner, 'speakable', 'The hub request failed.', owner?.delegations.has(voiced) ? voiced : null);
 }
 function fallAsleep() {
@@ -1232,9 +1237,9 @@ function presentHubReply({ result, image }) {
   }
   if (!result.commentary.length && !result.instructions.length) return null;
   finishHubWait(result.id);
-  releaseCallQuiet('hub reply');
   trace.hub(result.id, result.commentary, result.timing_ms);
   stageTrace?.hubReplied(result.id);
+  if (spoken || (!hubWaiting.size && !hold.held)) releaseCallQuiet('hub reply');
   if (!spoken) return null;
   const owner = current.audioOwner;
   const voiced = joined.get(result.id) ?? result.id;
@@ -1287,7 +1292,10 @@ async function playHubReplies() {
         reportHeard(reply.result, [], { reason: 'not played' });
       }
     }
-  } finally { hubTurn = null; }
+  } finally {
+    hubTurn = null;
+    if (!conversation?.sleeping && (hubWaiting.size || hold.held)) quietAfter(conversation?.audioOwner);
+  }
   applyStanding();
 }
 function standBy(instructions) {

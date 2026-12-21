@@ -47,7 +47,7 @@ export function usageLimit(event) {
   return limit && (limit.status != null || limit.reset_seconds != null) ? { status: limit.status ?? null, reset_seconds: limit.reset_seconds ?? null } : null;
 }
 
-const phraseKey = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+export const phraseKey = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
 
 export function includesPhrase(text, phrase) {
   return phraseKey(text).includes(phraseKey(phrase));

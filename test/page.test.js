@@ -1424,7 +1424,7 @@ window.addEventListener('test-ready', async () => {
   assert.ok(frames, stderr);
   assert.deepEqual(frames.map(({ id, text, context }) => ({ id, text, context })), [
     { id: 'item_first', text: 'Hello there.', context: [] },
-    { id: 'item_exact', text: "What's in the build queue right now?", context: [{ speaker: 'user', text: 'Hello there.' }, { speaker: 'live', text: 'Hi.' }] },
+    { id: 'item_exact', text: "What's in the build queue right now?", context: [{ speaker: 'user', text: 'Hello there.' }] },
   ]);
   assert.ok(frames.every((frame) => Number.isFinite(frame.duration_ms) && /^00-[0-9a-f]{32}-[0-9a-f]{16}-01$/.test(frame.traceparent)));
 });
@@ -1570,6 +1570,78 @@ window.addEventListener('test-ready', async () => {
   ]);
 });
 
+test('a fast reply waits out the current model turn even past the hand-off timeout', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  const modelTurn = (type) => emitLive({ type, turn: { role: 'assistant' } });
+  hear('Check the printer. Fly, Corvus.');
+  delegateTurn('printer');
+  modelTurn('turn.created');
+  replyFromHub('printer', 'first', ['The printer is idle.']);
+  await until(() => globalThis.hubAcks?.includes('first'));
+  await new Promise((resolve) => setTimeout(resolve, 3100));
+  say('I will check.');
+  modelTurn('turn.done');
+  say('The printer is idle.');
+  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text));
+});
+`, { virtualTime: true });
+  assert.deepEqual(result, ['The printer is idle.'], stderr);
+});
+
+test('a reply delivered mid-utterance plays, but the next relay mutes the model again', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  hear('Check the printer.');
+  delegateTurn('printer');
+  await until(() => globalThis.delegateFrames?.length);
+  globalThis.heldTurns = true;
+  hear('And the backup');
+  replyFromHub('printer', 'first', ['The printer is idle.']);
+  await until(() => globalThis.hubAcks?.includes('first'));
+  hear(' from yesterday?');
+  emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
+  say('The printer');
+  await until(() => globalThis.delegateFrames.length === 2);
+  say(' is idle.');
+  emitLive({ type: 'turn.done', turn: { role: 'assistant' } });
+  await nextTask();
+  say('I will check.');
+  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text));
+});
+`, { virtualTime: true });
+  assert.deepEqual(result, ['The printer', ' is idle.'], stderr);
+});
+
+test('a relay stays silent through delegation and a second pending request, but plays the hub reply', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  const { LivePlayback } = await import('/live-playback.js');
+  const switches = [];
+  LivePlayback.prototype.silence = (on) => switches.push(on);
+  hear('Check the printer.');
+  delegateTurn('printer');
+  await until(() => globalThis.delegateFrames?.length);
+  say('Sure.');
+  hear('And the backup?');
+  delegateTurn('backup');
+  await until(() => globalThis.delegateFrames.length === 2);
+  say('I will check both.');
+  const pending = [...switches];
+  replyFromHub('printer', 'first', ['The printer is idle.']);
+  await until(() => globalThis.hubAcks?.includes('first'));
+  say('The printer is idle.');
+  await nextTask();
+  say('Still checking.');
+  document.body.dataset.result = JSON.stringify({ pending, switches, spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
+});
+`, { virtualTime: true });
+  assert.ok(result, stderr);
+  assert.deepEqual(result.pending, [true]);
+  assert.deepEqual(result.switches, [true, false, true]);
+  assert.deepEqual(result.spoken, ['The printer is idle.']);
+});
+
 test('after a request closes with the hand-off phrase or a near sound, nothing the model says plays until the hub reply reaches it and its turn then speaking ends, and each reply is logged as spoken or not, without words', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
@@ -1605,28 +1677,28 @@ window.addEventListener('test-ready', async () => {
   say('Okay.');
   replyFromHub('item_backup', 'backup', ['The backup finished.']);
   await until(() => globalThis.hubAcks?.includes('backup'));
+  await until(() => globalThis.delegateFrames?.length === 3);
   hear('Thanks.');
-  await until(() => records().length >= 10);
+  await until(() => records().length >= 9);
   document.body.dataset.result = JSON.stringify({ greeting, replyMidTurn, thanks, silences, records: records(), spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text), sent: globalThis.delegateFrames.map(({ text }) => text), log: document.querySelector('#log').innerText });
 });
 `);
   assert.ok(result, stderr);
-  assert.deepEqual([result.greeting, result.replyMidTurn, result.thanks, result.silences], [[true, false], [true, false, true], [true, false, true, false], [true, false, true, false, true, false]]);
-  assert.deepEqual(result.spoken, ['Hello.', 'Sure, checking.', 'The printer is idle.', 'Okay.']);
+  assert.deepEqual([result.greeting, result.replyMidTurn, result.thanks, result.silences], [[true], [true], [true, false], [true, false, true, false, true]]);
+  assert.deepEqual(result.spoken, ['Hello.', 'The printer is idle.']);
   assert.doesNotMatch(result.log, /staying quiet|I will hold/);
   assert.match(result.sent[1], /And the backup\?$/);
   assert.equal(result.sent[2], 'Never mind.', 'speech while a request is pending is relayed too');
   const after = ({ after_ms, ...rest }) => (assert.ok(Number.isInteger(after_ms) && after_ms >= 0), rest);
   assert.deepEqual(result.records.map(([name, detail]) => [name, 'after_ms' in detail ? after(detail) : detail]), [
     ['hand-off-quiet', { on: true }],
-    ['hand-off-quiet', { on: false, reason: 'delegated', unheard_chars: 0 }],
-    ['hand-off-quiet', { on: true }],
     ['hub-reply-handed', { id: 'item_printer' }],
-    ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 42 }],
+    ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 57 }],
     ['hub-reply-spoken', { id: 'item_printer' }],
     ['hand-off-quiet', { on: true }],
-    ['hand-off-quiet', { on: false, reason: 'user spoke', unheard_chars: 20 }],
+    ['hand-off-quiet', { on: false, reason: 'hub reply', unheard_chars: 25 }],
     ['hub-reply-handed', { id: 'item_backup' }],
+    ['hand-off-quiet', { on: true }],
     ['hub-reply-unspoken', { id: 'item_backup', reason: 'user spoke' }],
   ]);
 });
@@ -1658,7 +1730,7 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result.spoken, ['Staying quiet.', 'My labor here is ended.']);
 });
 
-test('the quiet after the hand-off phrase outlasts its three seconds when the page hands the request off itself, and a question ending with the name is played', async () => {
+test('the quiet after the hand-off phrase outlasts its three seconds when the page hands the request off itself, including a second question ending with the name', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -1669,15 +1741,15 @@ window.addEventListener('test-ready', async () => {
   const relays = globalThis.delegateFrames?.length ?? 0;
   hear('What time is my flight, Corvus?');
   say('Your flight leaves at noon.');
-  await until(() => records().length >= 2);
+  await wait(3100);
   await wait(100);
   document.body.dataset.result = JSON.stringify({ relays, records: records(), spoken: testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text) });
 });
 `, { virtualTime: true });
   assert.ok(result, stderr);
   assert.equal(result.relays, 1);
-  assert.deepEqual(result.records, [{ on: true }, { on: false, reason: 'user spoke', unheard_chars: 20 }]);
-  assert.deepEqual(result.spoken, ['Your flight leaves at noon.']);
+  assert.deepEqual(result.records, [{ on: true }]);
+  assert.deepEqual(result.spoken, []);
 });
 
 test('a hand-off waits for the turn to sound ended and the transcript to settle, joining later speech under the newest delegation, or for the quiet', async () => {
@@ -2520,6 +2592,7 @@ test('words heard after the last delegation reach the hub once as the session si
     await until(() => count('delegate'));
     say('Checking.');
     hear('Also remember the filament order.');
+    emitLive({ type: 'turn.created', turn: { role: 'assistant' } });
     signOff();
     await until(() => globalThis.endedFrames?.length);
     return { ended: endedFrames, delegates: count('delegate') };
@@ -2527,7 +2600,7 @@ test('words heard after the last delegation reach the hub once as the session si
   assert.equal(result.delegates, 1);
   assert.equal(result.ended.length, 1);
   assert.equal(result.ended[0].text, 'Also remember the filament order.');
-  assert.deepEqual(result.ended[0].context, [{ speaker: 'user', text: 'Check the test beacon.' }, { speaker: 'live', text: 'Checking.' }, { speaker: 'live', text: SIGN_OFF }]);
+  assert.deepEqual(result.ended[0].context, [{ speaker: 'user', text: 'Check the test beacon.' }, { speaker: 'live', text: SIGN_OFF }]);
   assert.ok(Number.isFinite(result.ended[0].duration_ms));
 });
 
@@ -3140,6 +3213,7 @@ test('a first hub reply reaches the model as it arrives, even mid-utterance; eac
     hear('Check the test beacon.');
     delegateTurn('first');
     await until(() => count('delegate'));
+    globalThis.heldTurns = true;
     hear(' While that runs, let me tell you');
     replyFromHub('first', 'ordered_first', ['First part.', 'Second part.'], 5, { first: true });
     replyFromHub('first', 'ordered_second', ['Slide two.'], 5, { display: { markdown: 'Slide two picture' } });

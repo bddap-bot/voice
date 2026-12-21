@@ -200,5 +200,67 @@ audio source and scheduled each 22,050 Hz mono sentence as it arrived from
 a local two-thread ONNX session, with 160 ms between sentences. Both paths
 used the page playback worklet, turn detector and speaker meter. The probe
 stopped scheduled sources on the page's clear command and ignored further
-chunks. This measures local playback potential. A network hop for synthesized
-audio and server-side cancellation remain unmeasured.
+chunks. This measures local playback potential. The probe excluded transport of synthesized
+audio and server-side cancellation.
+
+### End-to-end relay playback
+
+In four fresh page calls, the relay played both late answers. Live missed
+both. The relay took about five seconds to start the first short answer
+in each call, then started every long answer in under two seconds.
+
+The table gives seconds from arrival of the hub reply on the page to the
+first audible word. Each column is one call, in run order. The late row
+includes the time spent waiting for the next hand-off.
+
+| Answer | Live 1 | Relay 1 | Relay 2 | Live 2 |
+|---|---:|---:|---:|---:|
+| Short, first in call | 1.21 | 5.13 | 5.13 | 1.36 |
+| Long | 3.76 | 0.87 | 1.84 | 3.07 |
+| Short, delivered during the next question | Wrong words at 6.25 | 5.42 | 5.72 | Silent |
+| Long, answering that question | 1.44 | 0.76 | 0.81 | 1.46 |
+| Long, interrupted | 1.42 | 0.80 | 0.72 | 2.97 |
+
+Each late answer arrived about two seconds into a 6.08 s question.
+The relay started speaking about 30 and 40 ms after hand-off, while the
+next answer was pending. Live 1 marked “All right, pulling the full report”
+as spoken for the missing “The test beacon is violet.” Live 2 reported
+the answer dropped after 20 s. Neither relay call lost a reply.
+
+| From “Wait” onset | Live 1 | Relay 1 | Relay 2 | Live 2 |
+|---|---:|---:|---:|---:|
+| First stop | 392 ms | 345 ms | 342 ms | 471 ms |
+| Last audible sound | 392 ms | 345 ms | 342 ms | 1,910 ms |
+
+“Wait, hold on a second” began about 1.3–1.5 s into the final answer.
+All four receipts reported a cut. Live 2 played a brief fragment after
+1.29 s of quiet. The meter kept running for over six seconds from onset.
+
+**Wording.** Independent listeners compared the speaker recordings with
+the two scripts above. Of eight intended complete replies per path, six
+Live answers and all eight relay answers sounded as written. The two
+Live misses are counted above. The relay's eight complete receipts matched
+the scripts word for word. The first “The” in call 1 was indistinct.
+Local Whisper small.en transcribed it as “A”, so that article remains
+uncertain. No other word changes were apparent to the listeners. The four
+deliberate cuts played prefixes of the long answer, with no identifiable
+extra word in the returning fragment.
+
+**Method.** Headless Chromium ran the Live page at `eda2fd3a` and the
+relay page at `b535af8f` serially on the same reserved CPU cores, reversing
+the order in the second pair. Each used the same synthetic microphone
+recordings, realtime recognition, development broker and scripted hub.
+The page handed off real requests and acknowledged real replies. The
+broker streamed Piper speech to the relay page. Each call received five hub replies,
+including one for the question overlapping the late reply. We counted
+answers delivered to the page, excluding extra input fragments such as
+“the crew” delegated separately in Live 1 and the interruption itself.
+
+The speaker meter used 896-sample windows and 0.01 RMS threshold
+as above. All four speaker clocks ran within 0.1% of wall time over the
+calls. Timing starts at the page's `hub-end` frame, including any wait
+for the user to finish, synthesis and audio transport. Stop timing starts
+at the scheduled onset of the trimmed microphone clip. These measurements
+exclude physical speaker delay. Background load outside the reserved cores
+and remote service time varied. Two calls per path give no reliable tail
+latency estimate. These are page timings only.

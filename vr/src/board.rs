@@ -90,9 +90,9 @@ pub struct Touch {
     pub crossing: Option<[f32; 2]>,
     pub press: Option<Press>,
     pub marker: Option<Vec3>,
-    /// A slider or pad pressed and still held through the face, at where along it the tip now is.
+    /// A radial or pad pressed and still held through the face, at where along it the tip now is.
     pub slide: Option<(Control, [f32; 2])>,
-    /// The control a held tip just drew back from.
+    /// The button, radial or pad a held tip just drew back from.
     pub let_go: Option<Control>,
 }
 
@@ -176,7 +176,6 @@ impl Board {
     pub fn reset(&mut self) {
         self.contact.reset();
         self.hover = None;
-        self.held = None;
         self.library = None;
         if let Some(menu) = &mut self.menu {
             menu.open = false;
@@ -226,9 +225,35 @@ impl Board {
         Some(control)
     }
 
+    /// The parameter and value of each submenu open on the way to the page shown, which VRChat sets while it is open.
+    pub fn opened(&self) -> Vec<(String, f32)> {
+        let Some(menu) = self.menu_open() else { return Vec::new() };
+        let mut controls = &menu.controls;
+        let mut out = Vec::new();
+        for &at in &menu.path {
+            let control = &controls[at];
+            if !control.parameter.is_empty() {
+                out.push((control.parameter.clone(), control.value));
+            }
+            controls = &control.controls;
+        }
+        out
+    }
+
     pub fn place_on(&self, index: usize, [x, y]: [f32; 2]) -> [f32; 2] {
         let [left, bottom, right, top] = self.menu_rects().into_iter().find(|&(press, _)| press == Press::Control(index)).map_or([0.0, 0.0, 1.0, 1.0], |(_, rect)| rect);
         [((x - left) / (right - left)).clamp(0.0, 1.0), ((y - bottom) / (top - bottom)).clamp(0.0, 1.0)]
+    }
+
+    /// The parameters the menu holds only while touched or open: a held button's or puppet's own and each open submenu's.
+    pub fn momentary(&self) -> Vec<String> {
+        let held = self.held.iter().map(|(_, control)| control.parameter.clone()).filter(|parameter| !parameter.is_empty());
+        held.chain(self.opened().into_iter().map(|(parameter, _)| parameter)).collect()
+    }
+
+    #[cfg(test)]
+    pub fn page_control(&self, index: usize) -> Option<&Control> {
+        self.menu_open()?.page().get(index)
     }
 
     /// Where on the board, in metres from its centre, a point `[share across, share up]` a control of the open page lies.
@@ -425,13 +450,15 @@ impl Board {
         let (mut slide, mut let_go) = (None, None);
         match (self.held.take(), tip) {
             (Some((index, control)), Some([x, y, z])) if z <= RELEASE && self.menu_open().is_some() => {
-                slide = Some((control.clone(), self.place_on(index, [x, y])));
+                if control.kind != Kind::Button {
+                    slide = Some((control.clone(), self.place_on(index, [x, y])));
+                }
                 self.held = Some((index, control));
             }
             (held, _) => let_go = held.map(|(_, control)| control),
         }
         if let Some(Press::Control(index)) = press {
-            if let Some(control) = self.menu_open().and_then(|menu| menu.page().get(index)).filter(|control| matches!(control.kind, Kind::Radial | Kind::TwoAxis | Kind::FourAxis)) {
+            if let Some(control) = self.menu_open().and_then(|menu| menu.page().get(index)).filter(|control| matches!(control.kind, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis)) {
                 self.held = Some((index, control.clone()));
             }
         }
@@ -1342,5 +1369,64 @@ mod tests {
         assert_eq!(board.touch(Some([x, y, 0.0])).press, Some(Press::Control(0)));
         let after = board.touch(Some([x + 0.01, y, -0.01]));
         assert!(after.slide.is_none() && after.let_go.is_none());
+    }
+
+    #[test]
+    fn a_button_is_held_while_the_tip_stays_through_the_face_and_lets_go_on_drawing_back() {
+        let control = |name: &str, kind: Kind, parameter: &str, value: f32| Control { name: name.to_owned(), kind, parameter: parameter.to_owned(), value, axes: Vec::new(), controls: Vec::new(), icon: None };
+        let mut board = Board::new(1, 0);
+        board.wear(Some((vec![control("Wave", Kind::Button, "Wave", 1.0)], Vec::new(), HashMap::new())), HashMap::new());
+        board.toggle_menu();
+        let [x, y] = centre(&board, Press::Control(0));
+        board.touch(Some([x, y, 0.05]));
+        assert_eq!(board.touch(Some([x, y, 0.0])).press, Some(Press::Control(0)));
+        for _ in 0..90 {
+            let held = board.touch(Some([x + 0.003, y, -0.005]));
+            assert!(held.press.is_none() && held.slide.is_none() && held.let_go.is_none(), "a held button neither slides nor lets go");
+        }
+        assert_eq!(board.touch(Some([x, y, 0.03])).let_go.map(|control| control.name), Some("Wave".to_owned()));
+        assert!(board.touch(Some([x, y, 0.05])).let_go.is_none(), "it lets go once");
+        board.touch(Some([x, y, 0.05]));
+        board.touch(Some([x, y, 0.0]));
+        assert_eq!(board.momentary(), ["Wave"]);
+        board.reset();
+        assert_eq!(board.touch(None).let_go.map(|control| control.name), Some("Wave".to_owned()), "a board reset mid-hold still lets go");
+        assert!(board.momentary().is_empty());
+    }
+
+    #[test]
+    fn a_submenu_holds_its_parameter_open_while_its_page_or_one_below_shows() {
+        let control = |name: &str, kind: Kind, parameter: &str, value: f32, controls: Vec<Control>| Control { name: name.to_owned(), kind, parameter: parameter.to_owned(), value, axes: Vec::new(), controls, icon: None };
+        let inner = control("Inner", Kind::Submenu, "Deeper", 3.0, vec![control("Hat", Kind::Toggle, "Hat", 1.0, Vec::new())]);
+        let outer = control("Outer", Kind::Submenu, "InOuter", 1.0, vec![inner, control("Plain", Kind::Submenu, "", 1.0, Vec::new())]);
+        let mut board = Board::new(1, 0);
+        board.wear(Some((vec![outer], Vec::new(), HashMap::new())), HashMap::new());
+        assert!(board.opened().is_empty(), "a closed menu opens nothing");
+        board.toggle_menu();
+        assert!(board.opened().is_empty());
+        board.control(0);
+        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0)]);
+        board.control(0);
+        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0), ("Deeper".to_owned(), 3.0)]);
+        board.back();
+        board.control(1);
+        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0)], "a submenu with no parameter sets none");
+        board.toggle_menu();
+        assert!(board.opened().is_empty(), "closing the menu closes its submenus");
+    }
+
+    #[test]
+    fn every_choice_of_one_parameter_shows_with_only_the_current_one_marked() {
+        let choice = |name: &str, value: f32| Control { name: name.to_owned(), kind: Kind::Toggle, parameter: "Outfit".to_owned(), value, axes: Vec::new(), controls: Vec::new(), icon: None };
+        let choices = vec![choice("Plain", 0.0), choice("Red", 1.0), choice("Tint", 2.0)];
+        let mut board = Board::new(1, 0);
+        for (current, marked) in [(0.0, 0), (1.0, 1), (2.0, 2)] {
+            board.wear(Some((choices.clone(), Vec::new(), HashMap::new())), HashMap::from([("Outfit".to_owned(), current)]));
+            board.toggle_menu();
+            let image = board.take_image().unwrap();
+            for index in 0..choices.len() {
+                assert_eq!(corner_of(&board, &image.pixels, Press::Control(index)), if index == marked { ACTIVE } else { BUTTON }, "choice {index} with Outfit at {current}");
+            }
+        }
     }
 }

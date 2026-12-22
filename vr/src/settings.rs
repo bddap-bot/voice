@@ -25,7 +25,11 @@ impl Settings {
         self.avatars.get(avatar).cloned().unwrap_or_default()
     }
 
+    /// Writes only a change, since the host keeps the menu every second.
     pub fn keep(&mut self, avatar: &str, configuration: Configuration) -> Result<(), String> {
+        if self.avatars.get(avatar) == Some(&configuration) {
+            return Ok(());
+        }
         self.avatars.insert(avatar.to_owned(), configuration);
         self.write()
     }

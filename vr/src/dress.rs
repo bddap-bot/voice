@@ -77,7 +77,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             println!("{line}");
             lines.push(line.to_string());
             if matches!(control.kind, Kind::Toggle | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) {
-                settings.keep(&avatar.id, puppet.configuration().ok_or("the menu went away")?)?;
+                settings.keep(&avatar.id, puppet.configuration(&[]).ok_or("the menu went away")?)?;
                 let values = puppet.settings();
                 let mut again = load(&mut relay, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
                 let worn = still(&mut again, &mut renderer, &mut figure, runtime, head)?;
@@ -201,21 +201,14 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
             println!("{name}: {}", frames.display());
             continue;
         }
+        let mut opened = Vec::new();
         let mut tips: Vec<(f32, f32)> = (0..10).map(|step| (0.05, 0.05 - 0.005 * step as f32)).collect();
         tips.extend((0..=SWEEP).map(|step| (0.05 + 0.9 * step as f32 / SWEEP as f32, -0.01)));
         tips.extend((0..10).map(|step| (0.95, -0.01 + 0.006 * step as f32)));
         for (number, (share, depth)) in tips.into_iter().enumerate() {
             let [x, y] = board.spot(index, [share, 0.5]).ok_or("the radial left the page")?;
             let touch = board.touch(Some([x, y, depth]));
-            let (_, controller) = puppet.parameters().ok_or("the menu went away")?;
-            if let (Some(crate::board::Press::Control(pressed)), Some(crossing)) = (touch.press, touch.crossing) {
-                if let Some(control) = board.control(pressed) {
-                    operate(controller, &control, board.place_on(pressed, crossing));
-                }
-            }
-            if let Some((control, at)) = &touch.slide {
-                operate(controller, control, *at);
-            }
+            crate::work_menu(&mut board, &touch, puppet.parameters().map(|(_, controller)| controller), &mut opened);
             board.set_values(puppet.settings());
             let eyes = posed(&mut puppet, head, 2);
             renderer.render(&puppet.drawn, eyes, glam::Mat4::IDENTITY, renderer.eye[0])?;
@@ -303,7 +296,7 @@ fn worked(puppet: &mut Puppet, control: &Control, board: &mut Board, index: usiz
         if pressed && (control.kind == Kind::Toggle || number == off) {
             operate(controller, control, [0.5, 0.5]);
         } else if pressed {
-            controller.set(&control.parameter, 0.0);
+            crate::release(controller, control);
         }
         board.set_values(puppet.settings());
         let sway = SWAY * (std::f32::consts::TAU * number as f32 * CLOCK / SWAY_PERIOD).sin();

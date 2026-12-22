@@ -368,9 +368,6 @@ impl Puppet {
     }
 }
 
-/// How long a menu button holds its parameter after a press: VRChat holds it while the button is held, and a press here is one touch.
-const BUTTON_HOLD: Duration = Duration::from_millis(400);
-
 impl Puppet {
     fn defaults(&mut self) {
         self.restore(&vrm::expressions::Configuration::default());
@@ -392,13 +389,15 @@ impl Puppet {
         Some((controls.menu.clone(), controls.icons.clone(), self.core.strips.clone()))
     }
 
+    /// What the menu's controls show: each one's parameters as they stand.
     fn settings(&self) -> HashMap<String, f32> {
         self.model.controls.as_ref().map_or_else(HashMap::new, |controls| settings::shown(&controls.menu, &self.core))
     }
 
-    /// What the saved settings keep of the menu as it stands.
-    fn configuration(&self) -> Option<vrm::expressions::Configuration> {
-        Some(vrm::expressions::Configuration { parameters: self.settings() })
+    /// What the saved settings keep: each parameter the avatar marks saved, set by a control or by its animator, those the
+    /// menu holds only while touched or open (`momentary`) as letting go leaves them.
+    fn configuration(&self, momentary: &[String]) -> Option<vrm::expressions::Configuration> {
+        self.model.controls.as_ref().map(|_| self.core.kept(momentary))
     }
 }
 
@@ -417,17 +416,18 @@ fn touching(hands: &[HandPose], tip: Vec3, outlines: &HashMap<Hand, (glam::Vec3,
     touching
 }
 
-fn operate(controller: &mut dyn vrm::expressions::Parameters, control: &vrm::expressions::Control, [x, y]: [f32; 2]) -> Option<String> {
+/// How often the saved parameters are written when they changed: an animator can drive one every frame.
+const KEEP_EVERY: Duration = Duration::from_secs(1);
+
+/// Sets what pressing `control` at `[x, y]` along it sets: a button or puppet holds its parameter until `release`.
+fn operate(controller: &mut dyn vrm::expressions::Parameters, control: &vrm::expressions::Control, [x, y]: [f32; 2]) {
     let axis = |at: usize| control.axes.get(at).map_or("", String::as_str);
     match control.kind {
         Kind::Toggle => {
             let on = controller.get(&control.parameter) == control.value;
             controller.set(&control.parameter, if on { 0.0 } else { control.value });
         }
-        Kind::Button => {
-            controller.set(&control.parameter, control.value);
-            return Some(control.parameter.clone());
-        }
+        Kind::Button => controller.set(&control.parameter, control.value),
         Kind::Radial | Kind::TwoAxis | Kind::FourAxis if !control.parameter.is_empty() => controller.set(&control.parameter, control.value),
         _ => {}
     }
@@ -444,7 +444,55 @@ fn operate(controller: &mut dyn vrm::expressions::Parameters, control: &vrm::exp
         }
         _ => {}
     }
-    None
+}
+
+/// What a touch on the board does to the worn figure's menu: a press operates its control where the tip crossed it and a
+/// held radial or pad follows the tip, drawing back releases what was held, and each submenu open on the way to the page
+/// shown holds its parameter at its value, as VRChat sets it each frame, back to 0 once closed. `opened` is what the last call left open.
+fn work_menu(board: &mut Board, touch: &board::Touch, controller: Option<&mut dyn vrm::expressions::Parameters>, opened: &mut Vec<(String, f32)>) {
+    let pressed = match touch.press {
+        Some(Press::Control(index)) => {
+            let at = touch.crossing.map_or([0.5; 2], |crossing| board.place_on(index, crossing));
+            board.control(index).map(|control| (control, at))
+        }
+        _ => None,
+    };
+    let open = board.opened();
+    let Some(controller) = controller else {
+        *opened = open;
+        return;
+    };
+    if let Some((control, at)) = pressed {
+        tracing::info!("menu {:?} {:?} at {at:.2?}", control.kind, control.name);
+        operate(controller, &control, at);
+    }
+    if let Some((control, at)) = &touch.slide {
+        operate(controller, control, *at);
+    }
+    if let Some(control) = &touch.let_go {
+        release(controller, control);
+    }
+    for (parameter, _) in opened.iter().filter(|(parameter, _)| !open.iter().any(|(still, _)| still == parameter)) {
+        controller.set(parameter, 0.0);
+    }
+    for (parameter, value) in &open {
+        controller.set(parameter, *value);
+    }
+    *opened = open;
+}
+
+/// Writes the worn avatar's saved parameters to `settings` where they changed.
+fn keep_menu(settings: &mut settings::Settings, avatar: &str, puppet: &Puppet, board: &Board) {
+    if let Err(error) = puppet.configuration(&board.momentary()).map_or(Ok(()), |configuration| settings.keep(avatar, configuration)) {
+        tracing::warn!("menu settings not kept: {error}");
+    }
+}
+
+/// What drawing back from a held button or puppet sets: its parameter back to 0, as VRChat does on letting go.
+fn release(controller: &mut dyn vrm::expressions::Parameters, control: &vrm::expressions::Control) {
+    if matches!(control.kind, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) && !control.parameter.is_empty() {
+        controller.set(&control.parameter, 0.0);
+    }
 }
 
 /// The catalog clips the overlay plays: its idles and every variant of a gesture or mood the page's classifier can reach.
@@ -502,7 +550,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut previews = None;
     let mut board = Board::new(catalog.avatars.len(), active);
     board.wear(puppet.menu(), puppet.settings());
-    let mut released: Option<(Instant, String)> = None;
+    let mut opened: Vec<(String, f32)> = Vec::new();
+    let mut kept_at = Instant::now();
     let mut picking: Option<Picking> = None;
     let mut reveal = Reveal::new(HEIGHT);
     let mut board_image = vulkan::Flat::new(gpu.clone());
@@ -549,6 +598,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         match runtime.poll() {
             Some(Signal::Quit) => {
                 tracing::info!("SteamVR asked the overlay to quit");
+                keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
                 return Ok(());
             }
             Some(Signal::Eyes) => {
@@ -577,7 +627,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                             }
                             board.active = index;
                             board.wear(puppet.menu(), puppet.settings());
-                            released = None;
+                            opened.clear();
                             tracing::info!("appearance {id} shown {:.2} s after its pick, the frame loop held {:.2} s", picked.elapsed().as_secs_f64(), dressing.elapsed().as_secs_f64());
                         }
                         Err(error) => tracing::warn!("appearance {id} not shown: {error}"),
@@ -665,6 +715,9 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 card.reset();
             }
             board.reset();
+            let touch = board.touch(None);
+            work_menu(&mut board, &touch, puppet.parameters().map(|(_, controller)| controller), &mut opened);
+            keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
             reveal.reset();
             puppet.particles.reset();
             puppet.core.lose_track();
@@ -796,11 +849,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             Some(Press::Log) => board.toggle_log(),
             Some(Press::SetDown) => anchor.toggle(started),
             Some(Press::Appearance(index)) if index != board.active => {
-                if let Some(configuration) = puppet.configuration() {
-                    if let Err(error) = settings.keep(&catalog.avatars[board.active].id, configuration) {
-                        tracing::warn!("menu settings not kept: {error}");
-                    }
-                }
+                keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
                 let avatar = &catalog.avatars[index];
                 tracing::info!("picked appearance {}", avatar.id);
                 board.pending = Some(index);
@@ -820,32 +869,12 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                     tracing::warn!("menu settings not forgotten: {error}");
                 }
             }
-            Some(Press::Control(index)) => {
-                let at = touch.crossing.map(|crossing| board.place_on(index, crossing)).unwrap_or([0.5; 2]);
-                if let (Some(control), Some((_, controller))) = (board.control(index), puppet.parameters()) {
-                    tracing::info!("menu {:?} {:?} at {at:.2?}", control.kind, control.name);
-                    if let Some(button) = operate(controller, &control, at) {
-                        released = Some((started + BUTTON_HOLD, button));
-                    }
-                    if let Err(error) = puppet.configuration().map_or(Ok(()), |configuration| settings.keep(&catalog.avatars[board.active].id, configuration)) {
-                        tracing::warn!("menu settings not kept: {error}");
-                    }
-                }
-            }
             _ => {}
         }
-        if let (Some((control, at)), Some((_, controller))) = (&touch.slide, puppet.parameters()) {
-            operate(controller, control, *at);
-        }
-        if let (Some(_), Some(configuration)) = (&touch.let_go, puppet.configuration()) {
-            if let Err(error) = settings.keep(&catalog.avatars[board.active].id, configuration) {
-                tracing::warn!("menu settings not kept: {error}");
-            }
-        }
-        if let Some((_, parameter)) = released.take_if(|(at, _)| started >= *at) {
-            if let Some((_, controller)) = puppet.parameters() {
-                controller.set(&parameter, 0.0);
-            }
+        work_menu(&mut board, &touch, puppet.parameters().map(|(_, controller)| controller), &mut opened);
+        if started.duration_since(kept_at) >= KEEP_EVERY {
+            kept_at = started;
+            keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
         }
         board.set_values(puppet.settings());
         let log = voice.log(board::LOG_LINES);

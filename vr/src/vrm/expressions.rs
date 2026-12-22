@@ -416,7 +416,7 @@ pub enum End {
     Both,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Configuration {
     pub parameters: HashMap<String, f32>,
 }

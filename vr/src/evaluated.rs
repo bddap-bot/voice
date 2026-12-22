@@ -248,11 +248,20 @@ impl Evaluated {
         Ok(Evaluated { evaluator, targets, posed, lips, visemes, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new(), motion: Motion::default() })
     }
 
-    /// Sets every expression parameter as `remembered` keeps it, the rest at the file's value.
+    /// Sets every saved expression parameter as `remembered` keeps it, the rest at the file's value.
     pub fn restore(&mut self, remembered: &crate::vrm::expressions::Configuration) {
+        let saved = self.evaluator.animator().saved();
         for (name, value) in &self.defaults {
-            self.evaluator.set(name, remembered.parameters.get(name).copied().unwrap_or(*value));
+            let kept = remembered.parameters.get(name).filter(|_| saved.iter().any(|(saved, _)| saved == name));
+            self.evaluator.set(name, kept.copied().unwrap_or(*value));
         }
+    }
+
+    /// Each saved expression parameter, as `restore` takes it back; those named in `momentary` at 0, as letting go of
+    /// the control holding them leaves them.
+    pub fn kept(&self, momentary: &[String]) -> crate::vrm::expressions::Configuration {
+        let parameters = self.evaluator.animator().saved().into_iter().map(|(name, value)| if momentary.contains(&name) { (name, 0.0) } else { (name, value) }).collect();
+        crate::vrm::expressions::Configuration { parameters }
     }
 
     /// Evaluates a frame of `delta` seconds and lays it over the figure: the overlay's own pose of the humanoid bones
@@ -663,7 +672,7 @@ mod tests {
         crate::operate(&mut toggled, hat, [0.5, 0.5]);
         let after = drawn(&mut toggled);
         assert_ne!(before, after, "the toggle changes what the figure draws");
-        let kept = Configuration { parameters: crate::settings::shown(menu, &toggled) };
+        let kept = toggled.kept(&[]);
         assert_eq!(kept.parameters.get("Hat"), Some(&hat.value));
         let mut again = fresh();
         again.restore(&kept);
@@ -685,5 +694,170 @@ mod tests {
         assert!(reddest(&hue[0]) > 0 && greenest(&hue[2]) > 0 && bluest(&hue[4]) > 0, "red, then green, then blue along the bar: {hue:?}");
         assert!(hue.iter().all(|colour| colour[..3].iter().any(|&channel| channel == 255)), "a tint brighter than white keeps its hue: {hue:?}");
         assert!(!strips.contains_key("Smile"), "a radial that moves only a face has no strip");
+    }
+
+    /// The fixture with only `saved` among its expression parameters marked saved.
+    fn fixture_saving(saved: &[&str]) -> Vec<u8> {
+        let mut avatar = avatar_core::read(&fixture()).unwrap();
+        for parameter in &mut avatar.model.parameters {
+            parameter.saved = saved.contains(&parameter.name.as_str());
+        }
+        avatar_core::write(&avatar).unwrap()
+    }
+
+    /// A board showing `model`'s menu at its first page, and what its submenus leave open.
+    fn menu_board(model: &Model) -> (crate::board::Board, Vec<(String, f32)>) {
+        let menu = model.controls.as_ref().expect("an exporter file's menu reaches the board").menu.clone();
+        let mut board = crate::board::Board::new(1, 0);
+        board.wear(Some((menu, Vec::new(), HashMap::new())), HashMap::new());
+        board.toggle_menu();
+        (board, Vec::new())
+    }
+
+    fn page_index(board: &crate::board::Board, name: &str) -> usize {
+        (0..).take_while(|&index| board.spot(index, [0.5; 2]).is_some()).find(|&index| board.page_control(index).is_some_and(|control| control.name == name)).unwrap_or_else(|| panic!("{name} on the page"))
+    }
+
+    /// The tip at `depth` in front of the face, `at` across and up the open page's control named `name`, worked into
+    /// `live` as the host works it.
+    fn tip(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated, name: &str, at: [f32; 2], depth: f32) -> bool {
+        let index = page_index(board, name);
+        let [x, y] = board.spot(index, at).unwrap();
+        let touch = board.touch(Some([x, y, depth]));
+        crate::work_menu(board, &touch, Some(live as &mut dyn crate::vrm::expressions::Parameters), opened);
+        touch.press.is_some()
+    }
+
+    /// The tip coming in from in front onto `at` along the control `name` and through its face.
+    fn press(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated, name: &str, at: [f32; 2]) {
+        let pressed = [0.05, 0.03, 0.01, 0.0].into_iter().any(|depth| tip(board, opened, live, name, at, depth));
+        assert!(pressed, "{name} pressed");
+    }
+
+    fn draw_back(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated) {
+        let touch = board.touch(None);
+        crate::work_menu(board, &touch, Some(live as &mut dyn crate::vrm::expressions::Parameters), opened);
+    }
+
+    #[test]
+    fn a_radial_dragged_along_its_bar_sets_its_parameter_continuously() {
+        use crate::vrm::expressions::Parameters;
+        let bytes = fixture();
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        let (mut board, mut opened) = menu_board(&model);
+        press(&mut board, &mut opened, &mut live, "Smile", [0.0, 0.5]);
+        let mut values = vec![live.get("Smile")];
+        for step in 0..=300 {
+            tip(&mut board, &mut opened, &mut live, "Smile", [step as f32 / 300.0, 0.5], -0.01);
+            values.push(live.get("Smile"));
+        }
+        draw_back(&mut board, &mut opened, &mut live);
+        assert!(values.windows(2).all(|pair| pair[1] >= pair[0]), "the value follows the tip along the bar");
+        assert!(values[0] == 0.0 && (live.get("Smile") - 1.0).abs() < 1e-4, "from its start to its end, kept on letting go: {values:?}");
+        let mut distinct: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
+        distinct.dedup();
+        assert!(distinct.len() >= 100, "a sweep sets {} distinct values", distinct.len());
+    }
+
+    #[test]
+    fn each_toggle_button_and_puppet_on_the_fixture_sets_what_its_menu_entry_names() {
+        use crate::vrm::expressions::Parameters;
+        let bytes = fixture();
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        let (mut board, mut opened) = menu_board(&model);
+        let mut hidden = HashSet::new();
+        let read = |live: &Evaluated, names: &[&str]| names.iter().map(|name| (live.get(name) * 1e4).round() / 1e4).collect::<Vec<_>>();
+
+        press(&mut board, &mut opened, &mut live, "Outfit Tint", [0.5; 2]);
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("Outfit"), 2.0, "a choice sets its value");
+        press(&mut board, &mut opened, &mut live, "Outfit Red", [0.5; 2]);
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("Outfit"), 1.0, "another choice of the same parameter replaces it");
+        press(&mut board, &mut opened, &mut live, "Outfit Red", [0.5; 2]);
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("Outfit"), 0.0, "the current choice pressed again turns off");
+
+        press(&mut board, &mut opened, &mut live, "Wave", [0.5; 2]);
+        for frame in 0..180 {
+            tip(&mut board, &mut opened, &mut live, "Wave", [0.5; 2], -0.005);
+            live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
+            assert_eq!(live.get("Wave"), 1.0, "a button holds its parameter while pressed, frame {frame}");
+        }
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("Wave"), 0.0, "and lets it go on drawing back");
+
+        press(&mut board, &mut opened, &mut live, "Puppets", [0.5; 2]);
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("InPuppets"), 1.0, "the open submenu holds its parameter");
+        let lean = ["PuppetX", "PuppetY"];
+        press(&mut board, &mut opened, &mut live, "Lean", [0.5, 1.0]);
+        assert_eq!(read(&live, &lean), [0.0, 1.0], "a two-axis pad pressed at its top");
+        for (at, expected) in [([1.0, 0.5], [1.0, 0.0]), ([0.5, 0.0], [0.0, -1.0]), ([0.0, 0.5], [-1.0, 0.0])] {
+            tip(&mut board, &mut opened, &mut live, "Lean", at, -0.01);
+            assert_eq!(read(&live, &lean), expected, "dragged to {at:?}");
+        }
+        draw_back(&mut board, &mut opened, &mut live);
+        let blend = ["Up", "Right", "Down", "Left"];
+        press(&mut board, &mut opened, &mut live, "Blend", [0.5, 1.0]);
+        assert_eq!(read(&live, &blend), [1.0, 0.0, 0.0, 0.0], "a four-axis pad pressed at its top");
+        for (at, expected) in [([1.0, 0.5], [0.0, 1.0, 0.0, 0.0]), ([0.5, 0.0], [0.0, 0.0, 1.0, 0.0]), ([0.0, 0.5], [0.0, 0.0, 0.0, 1.0])] {
+            tip(&mut board, &mut opened, &mut live, "Blend", at, -0.01);
+            assert_eq!(read(&live, &blend), expected, "dragged to {at:?}");
+        }
+        draw_back(&mut board, &mut opened, &mut live);
+        press(&mut board, &mut opened, &mut live, "Dial", [0.75, 0.5]);
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(read(&live, &["Dial"]), [0.75], "a radial in a submenu");
+        board.back();
+        draw_back(&mut board, &mut opened, &mut live);
+        assert_eq!(live.get("InPuppets"), 0.0, "leaving the submenu lets its parameter go");
+        let own = crate::vrm::expressions::Control { name: "Own".to_owned(), kind: crate::vrm::expressions::Kind::Radial, parameter: "Swap".to_owned(), value: 1.0, axes: vec!["Dial".to_owned()], controls: Vec::new(), icon: None };
+        crate::operate(&mut live, &own, [0.3, 0.5]);
+        assert_eq!(read(&live, &["Swap", "Dial"]), [1.0, 0.3], "a puppet with a parameter of its own sets it while held");
+        crate::release(&mut live, &own);
+        assert_eq!(read(&live, &["Swap", "Dial"]), [0.0, 0.3], "and lets only that go");
+    }
+
+    #[test]
+    fn a_saved_parameter_only_a_driver_sets_survives_a_restart_and_an_unsaved_one_does_not() {
+        use crate::vrm::expressions::{Configuration, Parameters};
+        let bytes = fixture_saving(&["Hat", "Counter", "Wave"]);
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        fn named(controls: &[crate::vrm::expressions::Control], parameter: &str) -> bool {
+            controls.iter().any(|control| control.parameter == parameter || control.axes.iter().any(|axis| axis == parameter) || named(&control.controls, parameter))
+        }
+        let menu = &model.controls.as_ref().unwrap().menu;
+        assert!(!named(menu, "Counter") && !named(menu, "Setter"), "no control sets them: only the animator's drivers do");
+        let (mut board, mut opened) = menu_board(&model);
+        let mut hidden = HashSet::new();
+        press(&mut board, &mut opened, &mut live, "Wave", [0.5; 2]);
+        for _ in 0..90 {
+            tip(&mut board, &mut opened, &mut live, "Wave", [0.5; 2], -0.005);
+            live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
+        }
+        assert_eq!((live.get("Wave"), live.kept(&board.momentary()).parameters["Wave"]), (1.0, 0.0), "a saved button kept while held is kept as letting go leaves it");
+        draw_back(&mut board, &mut opened, &mut live);
+        for _ in 0..90 {
+            live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
+        }
+        let counted = live.get("Counter");
+        assert!(counted >= 1.0 && live.get("Setter") == 1.0, "waving drives both: Counter {counted}, Setter {}", live.get("Setter"));
+        let kept = live.kept(&[]);
+        assert_eq!(kept.parameters, HashMap::from([("Counter".to_owned(), counted), ("Hat".to_owned(), 0.0), ("Wave".to_owned(), 0.0)]), "only what the avatar saves");
+
+        let directory = std::env::temp_dir().join(format!("voice-vr-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let _ = std::fs::remove_file(directory.join("menus.json"));
+        crate::settings::Settings::read(&directory).keep("fixture", kept).unwrap();
+        let mut again = worn(&bytes).1.unwrap();
+        again.restore(&crate::settings::Settings::read(&directory).of("fixture"));
+        assert_eq!((again.get("Counter"), again.get("Setter")), (counted, 0.0), "worn again after a restart");
+        again.restore(&Configuration { parameters: HashMap::from([("Setter".to_owned(), 1.0)]) });
+        assert_eq!(again.get("Setter"), 0.0, "a kept value of a parameter the avatar does not save is not restored");
+        let _ = std::fs::remove_dir_all(&directory);
     }
 }

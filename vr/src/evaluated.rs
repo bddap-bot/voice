@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use avatar_core::contacts::Sender;
 use avatar_core::evaluate::{Evaluator, Input};
-use avatar_core::model::{ContactShape, LipSync, MaterialProperty};
+use avatar_core::model::{material_channel, ContactShape, LipSync, MaterialProperty};
 use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
@@ -47,7 +47,7 @@ impl Targets {
             .materials
             .iter()
             .map(|(node, bound, _)| {
-                let (name, component) = crate::vrm::material_records::component(bound);
+                let (name, component) = material_channel(bound);
                 let slots = avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node).flat_map(|renderer| renderer.materials.iter().map(|material| material.0 as usize));
                 slots
                     .filter_map(|material| match (name, component, built.get(material)?.declared.get(name)?) {
@@ -386,7 +386,7 @@ fn swatches(avatar: &avatar_core::Avatar, samples: usize) -> Result<HashMap<Stri
         return Ok(out);
     }
     let mut trial = Evaluator::new(avatar).map_err(|error| format!("the core's evaluator: {error:?}"))?;
-    let colours: Vec<(usize, u32, usize)> = trial.output().materials.iter().enumerate().filter_map(|(at, (node, bound, _))| match crate::vrm::material_records::component(bound) {
+    let colours: Vec<(usize, u32, usize)> = trial.output().materials.iter().enumerate().filter_map(|(at, (node, bound, _))| match material_channel(bound) {
         ("_Color", Some(component)) if component < 3 => Some((at, *node, component)),
         _ => None,
     }).collect();
@@ -681,6 +681,68 @@ mod tests {
         crate::operate(&mut reset, hat, [0.5, 0.5]);
         reset.restore(&Configuration::default());
         assert_eq!(drawn(&mut reset), before, "the defaults return to the file's values");
+    }
+
+    fn slot_colours(avatar: &avatar_core::Avatar, model: &Model, moved: &[(usize, Material)], node: u32) -> Vec<[f32; 4]> {
+        let renderer = avatar.model.renderers.iter().find(|renderer| renderer.node.0 == node).unwrap();
+        renderer.materials.iter().map(|material| moved.iter().find(|(at, _)| *at == material.0 as usize).map_or(&model.materials[material.0 as usize], |(_, material)| material).base).collect()
+    }
+
+    #[test]
+    fn a_clips_colour_draws_as_it_is_on_every_material_of_its_renderer_alone() {
+        use avatar_core::model::{Binding, MaterialProperty};
+        let recolours = |avatar: &avatar_core::Avatar| {
+            avatar.model.clips.iter().flat_map(|clip| &clip.curves).find_map(|curve| match &curve.binding {
+                Binding::MaterialProperty { node, property } if property.starts_with("_Color.") => Some(node.0),
+                _ => None,
+            }).expect("the fixture's clips recolour a renderer")
+        };
+        let mut avatar = avatar_core::read(&fixture()).unwrap();
+        let body = recolours(&avatar);
+        let slots = avatar.model.renderers.iter().find(|renderer| renderer.node.0 == body).unwrap().materials.clone();
+        assert!(slots.len() > 1 && avatar.model.materials[slots[0].0 as usize].declared["_Color"] != avatar.model.materials[slots[1].0 as usize].declared["_Color"], "its materials differ in colour");
+        let beside = avatar.model.renderers.iter().position(|renderer| renderer.node.0 != body).unwrap();
+        avatar.model.renderers[beside].materials[0] = slots[0];
+        let beside = avatar.model.renderers[beside].node;
+        let bytes = avatar_core::write(&avatar).unwrap();
+        let shared = crate::vrm::core_avatar(&bytes).unwrap();
+        let MaterialProperty::Color(authored) = avatar.model.materials[slots[0].0 as usize].declared["_Color"] else { panic!("a colour") };
+        let authored: [f32; 4] = std::array::from_fn(|at| linear(at, authored[at]));
+
+        let (model, live) = worn(&bytes);
+        let mut live = live.unwrap();
+        let of = |evaluated: &Evaluated, node: u32| -> [f32; 4] {
+            let mut colour = [0.0; 4];
+            for (at, bound, value) in &evaluated.evaluator.output().materials {
+                if let (true, ("_Color", Some(component))) = (*at == node, material_channel(bound)) {
+                    colour[component] = linear(component, *value);
+                }
+            }
+            colour
+        };
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+        let mut hidden = HashSet::new();
+        let mut seen = Vec::new();
+        for hue in [None, Some(0.0), Some(0.5), Some(1.0)] {
+            if let Some(hue) = hue {
+                live.evaluator.set("Hue", hue);
+            }
+            let mut moved = Vec::new();
+            for _ in 0..if hue.is_none() { 1 } else { 90 } {
+                moved = live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden).1;
+            }
+            let clip = of(&live, body);
+            if hue.is_none() {
+                assert!(slot_colours(&shared, &model, &[], body).iter().all(|&drawn| near(drawn, clip)), "before any clip moves it, it draws as its animator holds it at rest");
+            }
+            for drawn in slot_colours(&shared, &model, &moved, body) {
+                assert!(near(drawn, clip), "at {hue:?} a material draws {drawn:?} where the clip sets {clip:?}");
+            }
+            let other = slot_colours(&shared, &model, &moved, beside.0)[0];
+            assert!(near(other, authored), "at {hue:?} another renderer of the same material draws {other:?}, authored {authored:?}");
+            seen.push(clip);
+        }
+        assert!(!near(seen[1], seen[2]), "the radial changes the colour: {seen:?}");
     }
 
     #[test]

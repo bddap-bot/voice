@@ -4,7 +4,7 @@
 
 use super::expressions::{AudioLink, Brdf, BrdfForm, Circle, CubeBlend, CubeDirection, CubeMap, Decal, DecalBlend, Emission, HueShift, Lighting, Look, Looks, Mapping, Matcap, Multilayer, Rim, RimShade, SecondShadow, Shadow, ShadowEdge, ShadowLayer, Theme, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
 use super::{hue, linear_to_srgb, srgb_to_linear, Image};
-use avatar_core::model::{Material as Record, MaterialProperty, ShaderFamily};
+use avatar_core::model::{material_channel, Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -54,6 +54,48 @@ pub struct Outline {
     pub layer: Image,
 }
 
+/// Gives renderers that share a material but whose clips move its drawn colour or cutoff apart a copy each: Unity sets
+/// an animated property on the renderer, leaving the material as others draw it.
+pub fn part_shared(avatar: &mut avatar_core::Avatar) {
+    use avatar_core::model::{AnimationCurve, AwAvatar, Binding, MaterialIndex};
+    let AwAvatar { clips, renderers, materials, .. } = &mut avatar.model;
+    let mut listed = avatar.gltf.get_mut("materials").and_then(serde_json::Value::as_array_mut);
+    let mut moved: HashMap<u32, Vec<(usize, &str, &AnimationCurve)>> = HashMap::new();
+    for (clip, record) in clips.iter().enumerate() {
+        for curve in &record.curves {
+            if let Binding::MaterialProperty { node, property } = &curve.binding {
+                if ["_Color", "_Cutoff"].contains(&material_channel(property).0) {
+                    moved.entry(node.0).or_default().push((clip, property, &curve.curve));
+                }
+            }
+        }
+    }
+    let mut held: HashMap<u32, Vec<(Vec<_>, MaterialIndex)>> = HashMap::new();
+    for renderer in renderers {
+        // While no clip writes a property, its renderer reads it from the first of its materials that declares it.
+        let authored = |name: &str| renderer.materials.iter().find_map(|material| materials.get(material.0 as usize)?.declared.get(name).cloned());
+        let moves: Vec<_> = moved.get(&renderer.node.0).into_iter().flatten().map(|&(clip, property, curve)| (clip, property, curve, authored(material_channel(property).0))).collect();
+        for material in &mut renderer.materials {
+            let shared = *material;
+            let Some(record) = materials.get(shared.0 as usize).cloned() else { continue };
+            let moves: Vec<_> = moves.iter().filter(|(_, property, _, _)| record.declared.contains_key(material_channel(property).0)).cloned().collect();
+            let holders = held.entry(shared.0).or_default();
+            if let Some((_, own)) = holders.iter().find(|(others, _)| *others == moves) {
+                *material = *own;
+                continue;
+            }
+            if !holders.is_empty() {
+                *material = MaterialIndex(materials.len() as u32);
+                materials.push(record);
+                if let Some(listed) = &mut listed {
+                    listed.push(listed[shared.0 as usize].clone());
+                }
+            }
+            holders.push((moves, *material));
+        }
+    }
+}
+
 /// The avatar's material records with the values its animator holds their properties at on its first frame, for
 /// the renderers that draw them and the shaders that declare them: Unity draws a material at rest as its default
 /// animation state sets it.
@@ -69,7 +111,7 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
     };
     let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
     for (node, bound, value) in &output.materials {
-        let (name, component) = component(bound);
+        let (name, component) = material_channel(bound);
         for renderer in avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node) {
             for material in &renderer.materials {
                 let Some(record) = records.get_mut(material.0 as usize) else { continue };
@@ -88,14 +130,6 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
         }
     }
     records
-}
-
-/// A bound material property's name, and the component it binds of a colour or vector: `_Color.a` is `_Color`'s 3.
-pub fn component(bound: &str) -> (&str, Option<usize>) {
-    match bound.rsplit_once('.') {
-        Some((name, axis)) if axis.len() == 1 && "xrygzbwa".contains(axis) => (name, "xrygzbwa".find(axis).map(|at| at / 2)),
-        _ => (bound, None),
-    }
 }
 
 /// Every record's layers, in record order, and the looks they name; `texture` decodes a glTF texture's image and
@@ -1300,6 +1334,54 @@ fn half_to_f32(bits: u16) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renderers_share_a_material_only_while_their_clips_hold_it_alike() {
+        use avatar_core::model::{Binding, Curve, MaterialIndex};
+        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
+        let mut avatar = avatar_core::read(&std::fs::read(std::path::Path::new(&fixture).with_file_name("unity-synthetic.glb")).unwrap()).unwrap();
+        let model = &mut avatar.model;
+        let recoloured = |curve: &Curve| match &curve.binding {
+            Binding::MaterialProperty { node, property } if property.starts_with("_Color.") => Some(node.0),
+            _ => None,
+        };
+        let (clip, node) = model.clips.iter().enumerate().find_map(|(at, clip)| Some((at, clip.curves.iter().find_map(recoloured)?))).expect("the fixture's clips recolour a renderer");
+        let body = model.renderers.iter().position(|renderer| renderer.node.0 == node).unwrap();
+        let [skin, cloth] = model.renderers[body].materials[..] else { panic!("the body draws two materials") };
+        assert_ne!(model.materials[skin.0 as usize].declared["_Color"], model.materials[cloth.0 as usize].declared["_Color"]);
+        let mut others = (0..model.renderers.len()).filter(|&at| at != body);
+        let [still, first, second, alike, cut] = std::array::from_fn(|_| others.next().unwrap());
+        for (at, material) in [(still, skin), (first, skin), (second, skin), (alike, cloth), (cut, skin)] {
+            model.renderers[at].materials = vec![material];
+        }
+        let curves: Vec<Vec<Curve>> = model.clips.iter().map(|clip| clip.curves.iter().filter(|curve| recoloured(curve) == Some(node)).cloned().collect()).collect();
+        let onto = |curve: &Curve, at: usize, to: Option<&str>| {
+            let Binding::MaterialProperty { property, .. } = &curve.binding else { unreachable!() };
+            Curve { binding: Binding::MaterialProperty { node: model.renderers[at].node, property: to.unwrap_or(property).to_owned() }, curve: curve.curve.clone() }
+        };
+        let colour = curves[clip][0].clone();
+        let mut added: Vec<(usize, Curve)> = curves.iter().enumerate().flat_map(|(at, curves)| curves.iter().map(move |curve| (at, curve))).map(|(at, curve)| (at, onto(curve, alike, None))).collect();
+        for at in [first, second] {
+            added.push((clip, onto(&colour, at, None)));
+        }
+        added.push((clip, onto(&colour, cut, Some("_Cutoff"))));
+        for (clip, curve) in added {
+            model.clips[clip].curves.push(curve);
+        }
+        let before = avatar.model.materials.len();
+        part_shared(&mut avatar);
+        let of = |at: usize| avatar.model.renderers[at].materials[0];
+        assert_eq!(of(first), of(second), "renderers whose clips move it alike share it");
+        let parted = [avatar.model.renderers[body].materials[0], of(still), of(first), of(cut)];
+        assert!((0..4).all(|a| (0..a).all(|b| parted[a] != parted[b])), "each held otherwise has its own: {parted:?}");
+        assert_ne!(avatar.model.renderers[body].materials[1], of(alike), "the same curves over another authored colour hold another");
+        assert_eq!(avatar.model.materials.len(), before + 4);
+        for (own, shared) in parted.iter().map(|&own| (own, skin)).chain([(of(alike), cloth)]) {
+            let [MaterialIndex(own), MaterialIndex(shared)] = [own, shared];
+            assert_eq!(avatar.model.materials[own as usize], avatar.model.materials[shared as usize]);
+            assert_eq!(avatar.gltf["materials"][own as usize], avatar.gltf["materials"][shared as usize]);
+        }
+    }
 
     #[test]
     fn a_cube_lies_over_its_latitude_longitude_image_as_its_faces_lie_in_unitys_axes() {

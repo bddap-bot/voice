@@ -999,13 +999,15 @@ fn is_vrm(json: &Value) -> bool {
     ["VRM", "VRMC_vrm"].iter().any(|name| json["extensions"].get(name).is_some())
 }
 
-/// A figure file as the core's model: an exporter file as it holds it, a VRM file through the core's VRM importer.
+/// A figure file as the core's model: an exporter file with its shared materials parted, a VRM file through the core's VRM importer.
 pub fn core_avatar(bytes: &[u8]) -> Result<avatar_core::Avatar, String> {
     let (json, _) = chunks(bytes)?;
     if is_vrm(&json) {
         return avatar_core::vrm::import(bytes).map_err(|error| format!("the core's VRM importer: {error}"));
     }
-    avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))
+    let mut avatar = avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?;
+    material_records::part_shared(&mut avatar);
+    Ok(avatar)
 }
 
 impl Model {
@@ -1034,8 +1036,8 @@ impl Model {
         };
         let exporter = exported.as_ref().map(|avatar| &avatar.model);
         let (json, binary) = match &exported {
-            Some(avatar) if vrm => (Value::Object(avatar.gltf.clone()), avatar.bin.as_slice()),
-            _ => (json, binary),
+            Some(avatar) => (Value::Object(avatar.gltf.clone()), avatar.bin.as_slice()),
+            None => (json, binary),
         };
         let document = Document { json, binary, object, unstored: Default::default() };
         let json = &document.json;
@@ -1176,10 +1178,16 @@ impl Model {
             }
         }
 
+        let built = match &exported {
+            // An expression's colour is for the materials it names, not for the others of their renderer.
+            Some(avatar) if vrm => avatar.model.materials.clone(),
+            Some(avatar) => material_records::at_rest(avatar),
+            None => Vec::new(),
+        };
         let mut materials: Vec<Material> = list("materials")
             .iter()
             .enumerate()
-            .map(|(at, material)| match exporter.and_then(|avatar| avatar.materials.get(at)) {
+            .map(|(at, material)| match built.get(at) {
                 Some(record) => material_record(&document, material, record),
                 None => material_one(&document, material),
             })
@@ -1292,21 +1300,10 @@ impl Model {
         let controls = exporter.filter(|avatar| !avatar.menu.controls.is_empty()).map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
             document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a menu icon: {error}")).ok())
         }));
-        let mut worn = None;
         // A VRM file's MToon and glTF materials draw no look beyond their records' shade and outline.
         let looks = match &exported {
-            Some(avatar) if vrm => {
-                if moved {
-                    worn = Some((material_records::at_rest(avatar), humanoid.iter().map(|(_, node)| node).collect::<Vec<usize>>()));
-                }
-                None
-            }
-            Some(avatar) => {
-                let built = material_records::at_rest(avatar);
+            Some(avatar) if !vrm => {
                 let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()), &|cube| avatar.cube_texture(cube as usize));
-                if moved {
-                    worn = Some((built, humanoid.iter().map(|(_, node)| node).collect::<Vec<usize>>()));
-                }
                 for (material, layers) in materials.iter_mut().zip(layers) {
                     let mut add = |image: Image| {
                         images.push(Texels::Made(image));
@@ -1338,7 +1335,7 @@ impl Model {
                 images = drawn;
                 Some(looks)
             }
-            None => None,
+            _ => None,
         };
         let images = images.into_iter().map(|texels| match texels {
             Texels::Undecoded(image) => document.image(image),
@@ -1346,9 +1343,13 @@ impl Model {
         }).collect::<Result<Vec<Image>, String>>()?;
         let mut model = Model { nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), particles, program, spreads, controls, looks, exporter: exporter.is_some(), imported: vrm, arms };
         model.settle_rest();
-        let worn = match (worn, exported) {
-            (Some((built, humanoid)), Some(avatar)) => Some(crate::evaluated::Unbuilt::new(avatar, built, humanoid)?),
-            _ => None,
+        let worn = match exported.filter(|_| moved) {
+            Some(avatar) => {
+                let humanoid = model.humanoid.iter().map(|(_, node)| node).collect();
+                let built = if vrm { material_records::at_rest(&avatar) } else { built };
+                Some(crate::evaluated::Unbuilt::new(avatar, built, humanoid)?)
+            }
+            None => None,
         };
         Ok((model, worn))
     }
@@ -2577,9 +2578,31 @@ pub mod tests {
     }
 
     #[test]
+    fn an_expressions_colour_leaves_the_other_materials_of_its_mesh_as_authored() {
+        let (skin, hair) = ([0.8, 0.5, 0.4, 1.0], [0.1, 0.2, 0.6, 1.0]);
+        let bind = serde_json::json!({ "material": 0, "type": "color", "targetValue": [1.0, 0.0, 0.0, 1.0] });
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} }, "expressions": { "custom": { "flush": { "materialColorBinds": [bind] } } } } }));
+        let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(3));
+        let indices = builder.indices(&[0, 1, 2]);
+        let primitive = |material: usize| serde_json::json!({ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": material });
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [primitive(0), primitive(1)] }]));
+        builder.set("materials", Value::from([skin, hair].map(|color| serde_json::json!({ "pbrMetallicRoughness": { "baseColorFactor": color }, "extensions": { "VRMC_materials_mtoon": {} } }))));
+        let bytes = builder.glb();
+        for (read, model) in [("parsed", Model::parse(&bytes).unwrap()), ("worn", Model::worn(&bytes).unwrap().0)] {
+            for (material, authored) in model.materials.iter().zip([skin, hair]) {
+                assert!(material.base.iter().zip(authored).all(|(drawn, authored)| (drawn - authored).abs() < 1e-3), "{read}: {:?} against {authored:?}", material.base);
+            }
+        }
+    }
+
+    #[test]
     fn an_exporter_file_draws_each_renderer_slot_with_its_record() {
         let bytes = exporter_fixture();
-        let avatar = avatar_core::read(&bytes).unwrap().model;
+        let avatar = core_avatar(&bytes).unwrap();
+        let records = material_records::at_rest(&avatar);
+        let avatar = avatar.model;
         let model = Model::parse(&bytes).unwrap();
         let skinned = model.skinned().unwrap();
         let renderer = avatar.renderers.iter().find(|renderer| model.nodes[renderer.node.0 as usize].mesh.is_some()).unwrap();
@@ -2588,7 +2611,7 @@ pub mod tests {
         drawn.sort_unstable();
         assert_eq!(drawn, slots, "one draw per material slot");
         for &slot in &slots {
-            let (record, material) = (&avatar.materials[slot], &model.materials[slot]);
+            let (record, material) = (&records[slot], &model.materials[slot]);
             assert_eq!(material.queue, record.render_queue);
             assert_eq!(material.depth_write, record.depth_write);
             assert_eq!(material.alpha == Alpha::Blend, record.blend.is_some(), "material {slot}");

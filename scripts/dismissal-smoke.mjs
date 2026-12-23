@@ -3,7 +3,7 @@ import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { SIGN_OFF } from '../docs/identity.js';
 import { includesPhrase } from '../docs/live.js';
-import { spokenBetween } from '../test/wake-reply-measurements.js';
+import { spokenBetween } from '../test/live-capture.js';
 import { rigSpeech, runRig } from './live-rig.mjs';
 
 const { positionals: [outDir, sessionsFile, speechFile], values: { page } } = parseArgs({ allowPositionals: true, options: { page: { type: 'string' } } });

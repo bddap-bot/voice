@@ -257,10 +257,9 @@
         "test/fixtures/delegated-reply-capture.json"
       ],
       "tests": [
-        "npm test",
         "nix-build vr/default.nix --no-out-link"
       ],
-      "why": "the page's recorded delegated-reply sessions are judged by the page tests and replayed against the native client by the overlay host's build"
+      "why": "the recorded delegated-reply sessions are replayed against the native client by the overlay host's build"
     },
     {
       "paths": [
@@ -270,10 +269,7 @@
         "scripts/dev.mjs",
         "scripts/smoke.mjs",
         "scripts/chromium.mjs",
-        "scripts/wake-reply-smoke.mjs",
         "scripts/idle-cost.mjs",
-        "scripts/delegated-reply-smoke.mjs",
-        "scripts/filler-language-smoke.mjs",
         "scripts/dismissal-smoke.mjs",
         "scripts/live-rig.mjs",
         "scripts/latency-rig.mjs",

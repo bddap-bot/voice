@@ -1,7 +1,7 @@
 import { SIGN_OFF } from '../docs/identity.js';
 import { includesPhrase } from '../docs/live.js';
 import { AUDIBLE } from './latency-measurements.js';
-import { spokenBetween } from './wake-reply-measurements.js';
+import { spokenBetween } from './live-capture.js';
 
 export const REPLY_SAID = /\bseventeen\b|\b17\b/i;
 export const SILENCE = /\b(quiet|silent|silence|step(ping)? back|hold(ing)? (off|back)|i'll hold|hang(ing)? back|stay(ing)? out|stand(ing)? by)\b/i;

@@ -89,7 +89,9 @@ fn vertex(input: Vertex) -> Varying {
         if material.outline_screen > 0.5 {
             width *= (frame.eyes[draw.eye].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[draw.eye].focal);
         } else {
-            width *= frame.outline_scale;
+            let hull = looks[draw.material].hull;
+            let far = distance(frame.eyes[draw.eye].camera, position) / frame.outline_scale;
+            width *= frame.outline_scale * mix(1.0, min(far, hull.reach), hull.fixed);
         }
         position += normal * width;
     }
@@ -428,7 +430,8 @@ fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, 
         if (rim_slots & (1u << slot)) == 0u { continue; }
         let rim = looks[draw.material].rims[slot];
         if rim.on == 0u { continue; }
-        let texel = rim_texel(slot, placed(uv, rim.st)) * rim.color;
+        var texel = rim_texel(slot, placed(uv, rim.st)) * rim.color;
+        if rim.hued != 0u { texel = vec4<f32>(hue(texel.rgb, rim.hue), texel.a); }
         let facing = saturate(abs(dot(view, mix(mesh_normal, normal, rim.normal))));
         let turned = pow(select(facing, 1.0 - facing, rim.inverted != 0u), rim.power);
         let edge = saturate((turned - rim.low) / max(rim.high - rim.low, 1e-5));
@@ -594,7 +597,7 @@ fn key_highlight(normal: vec3<f32>, view: vec3<f32>, rough: f32, f0: vec3<f32>) 
         ggx = visible * r2 / (d * d + 1e-7);
     }
     let fresnel = f0 + (1.0 - f0) * pow5(1.0 - lh);
-    return KEY_COLOR * max(0.0, ggx * max(1e-5, nl)) * fresnel * nl;
+    return driven(KEY_COLOR) * max(0.0, ggx * max(1e-5, nl)) * fresnel * nl;
 }
 
 // A world direction in the model's axes, where a figure standing as Unity's reference stands looks its cubes up.
@@ -714,7 +717,28 @@ fn flat_light() -> vec3<f32> {
     }
     light = clamp(light, vec3<f32>((*l).light_floor), vec3<f32>((*l).light_cap));
     light = mix(light, vec3<f32>(dot(light, LUMINANCE)), (*l).monochrome);
-    return mix(light, vec3<f32>(1.0), (*l).unlit);
+    return driven(mix(light, vec3<f32>(1.0), (*l).unlit));
+}
+
+// `light` as the material's light multiplier and addition leave it.
+fn driven(light: vec3<f32>) -> vec3<f32> {
+    let p = &looks[draw.material].post;
+    return max(max(light * (*p).light_scale, vec3<f32>(0.0)) + (*p).light_add, vec3<f32>(0.0));
+}
+
+fn linearized(color: vec3<f32>) -> vec3<f32> {
+    return select(pow((max(color, vec3<f32>(0.0)) + 0.055) / 1.055, vec3<f32>(2.4)), color / 12.92, color <= vec3<f32>(0.04045));
+}
+
+// `color` under the material's post-processing.
+fn post_processed_color(color: vec3<f32>) -> vec3<f32> {
+    let p = looks[draw.material].post;
+    var out = color;
+    if p.hue.shift != 0.0 || p.hue.select != 1.0 { out = hue(out, p.hue); }
+    out *= p.tint.rgb;
+    out = mix(vec3<f32>(dot(out, vec3<f32>(0.3, 0.59, 0.11))), out, p.saturation);
+    if p.hdr != 0.0 { out = mix(out, linearized(out), p.hdr); }
+    return mix(vec3<f32>(0.5), out, p.contrast) * p.brightness + p.lightness;
 }
 
 fn layer_edge(v: f32, width: f32, border: f32, blur: f32, reach: f32, nonlinear: bool) -> f32 {
@@ -729,7 +753,7 @@ fn layer_edge(v: f32, width: f32, border: f32, blur: f32, reach: f32, nonlinear:
 fn multilayer(half_lambert: f32, half_width: f32, albedo: vec3<f32>) -> vec3<f32> {
     let m = looks[draw.material].multilayer;
     let direct = flat_light();
-    let ambient = min(AMBIENT, vec3<f32>(looks[draw.material].light_cap));
+    let ambient = driven(min(AMBIENT, vec3<f32>(looks[draw.material].light_cap)));
     var toward = half_lambert;
     var width = half_width;
     if m.eased != 0u {
@@ -781,7 +805,7 @@ fn lighting(normal: vec3<f32>, toward: f32, toward_width: f32, occlusion: f32, s
             return clamp(light, vec3<f32>(0.0), vec3<f32>(looks[draw.material].light_cap)) * albedo;
         }
         case LIGHTING_RAMP: { return ramped(toward, occlusion, strength, albedo); }
-        case LIGHTING_LAMBERT: { return (KEY_COLOR * saturate(dot(normal, KEY_DIRECTION)) + AMBIENT * occlusion) * albedo; }
+        case LIGHTING_LAMBERT: { return (driven(KEY_COLOR) * saturate(dot(normal, KEY_DIRECTION)) + driven(AMBIENT * occlusion)) * albedo; }
         default: {
             let material = materials[draw.material];
             let direct = mix(shade, albedo, toon(material, normal, KEY_DIRECTION)) * KEY_COLOR + mix(shade, albedo, toon(material, normal, RIM_DIRECTION)) * RIM_COLOR;
@@ -891,6 +915,8 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         let color = textureSample(maps[RIM0], texture_sampler, placed(input.uv, (*r).st)) * (*r).color;
         light += color.rgb * color.a * mix(vec3<f32>(1.0), unshadowed, (*r).main) * mix(vec3<f32>(1.0), flat_light(), (*r).lit) * rim;
     }
+    light = max(light * (*l).post.color_scale, vec3<f32>(0.0));
+    if post_processed { light = post_processed_color(light); }
     let color = light + glow + (*l).least_brightness * dress.color;
     if draw.outline != 0u { return outlined(input, material, color, dress); }
     return mixed(material, color, dressed.alpha);
@@ -901,12 +927,23 @@ fn mixed(material: MaterialData, color: vec3<f32>, coverage: f32) -> vec4<f32> {
     return vec4<f32>(color * select(1.0, alpha, looks[draw.material].premultiplied != 0u), alpha);
 }
 
+// An outline's `color` as its hue, saturation, value and gamma settings leave it.
+fn toned(color: vec3<f32>) -> vec3<f32> {
+    let hull = looks[draw.material].hull;
+    if hull.toned == 0u { return color; }
+    var out = hue(pow(abs(color), vec3<f32>(hull.gamma)), Hue(hull.shift, hull.speed, 1.0, 1.0));
+    let high = max(out.r, max(out.g, out.b));
+    let saturation = (high - min(out.r, min(out.g, out.b))) / max(high, 1e-10);
+    out = vec3<f32>(high) + (out - high) * saturate(saturation * hull.saturation) / max(saturation, 1e-10);
+    return out * saturate(high * hull.value) / max(high, 1e-10);
+}
+
 // An outline hull's colour over the surface's `lit` colour: a layer's own, tinted by the albedo and lit flat, or the
 // material's, mixed toward `lit`.
 fn outlined(input: Varying, material: MaterialData, lit: vec3<f32>, dress: Dressed) -> vec4<f32> {
     var color = material.outline_color * mix(vec3<f32>(1.0), lit, material.outline_lighting_mix);
     if material.outline_layered > 0.5 {
-        color = textureSample(outline_width_texture, texture_sampler, input.uv).rgb * material.outline_color * mix(vec3<f32>(1.0), dress.color, material.outline_tint) * flat_light();
+        color = toned(textureSample(outline_width_texture, texture_sampler, input.uv).rgb * material.outline_color * mix(vec3<f32>(1.0), dress.color, material.outline_tint)) * flat_light();
     }
     return mixed(material, color, dress.alpha);
 }

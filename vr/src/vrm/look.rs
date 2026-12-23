@@ -78,6 +78,33 @@ shared! {
         select: f32,
     }
 
+    /// What Poiyomi does to a surface's light, and then to its lit colour, its glow apart.
+    struct Post {
+        light_scale: f32,
+        light_add: f32,
+        color_scale: f32,
+        hdr: f32,
+        hue: Hue,
+        tint: [f32; 4],
+        saturation: f32,
+        contrast: f32,
+        brightness: f32,
+        lightness: f32,
+    }
+
+    /// How a Poiyomi outline's colour is toned and how its width follows the viewer.
+    struct Hull {
+        toned: u32,
+        shift: f32,
+        speed: f32,
+        saturation: f32,
+        value: f32,
+        gamma: f32,
+        /// The share of its width scaled by the viewer's distance in metres, and the distance past which it grows no wider.
+        fixed: f32,
+        reach: f32,
+    }
+
     /// A layer over the albedo: a Poiyomi decal, a lilToon 2nd or 3rd main texture or a Toon Standard detail map.
     struct Decal {
         color: [f32; 4],
@@ -162,8 +189,9 @@ shared! {
         environmental: u32,
         /// Poiyomi 6 and 7's: `strength` leans the albedo toward its colour and `brightness` brightens it.
         legacy: u32,
-        pad: u32,
+        hued: u32,
         ends: [u32; 2],
+        hue: Hue,
     }
 
     struct Emission {
@@ -439,6 +467,8 @@ shared! {
         cube_map: CubeMap,
         dissolve: Dissolve,
         heard: Heard,
+        post: Post,
+        hull: Hull,
     }
 }
 
@@ -619,6 +649,7 @@ features! {
     coat: bool => "coat_reached",
     dissolve: bool => "dissolves",
     alpha: bool => "alpha_reached",
+    post: bool => "post_processed",
 }
 
 impl Features {
@@ -653,6 +684,7 @@ impl Look {
             detail_normal_scale: 1.0,
             light_cap: f32::MAX,
             emission_scale: 1.0,
+            post: Post { light_scale: 1.0, color_scale: 1.0, hue: Hue { select: 1.0, ..Hue::default() }, tint: [1.0; 4], saturation: 1.0, contrast: 1.0, brightness: 1.0, ..Post::default() },
             matcaps: [matcap; 4],
             emissions: [emission; 4],
             coat: Coat { cube: -1, ..Coat::default() },

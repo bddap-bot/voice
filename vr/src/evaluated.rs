@@ -734,6 +734,30 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_is_drawn_only_where_a_material_or_a_clip_gives_it_width() {
+        use avatar_core::model::{Binding, MaterialProperty::Float, ShaderFamily};
+        let hull = |enabled: f32, clip: Option<f32>| {
+            let mut avatar = avatar_core::read(&fixture()).unwrap();
+            let renderer = &avatar.model.renderers[0];
+            let (node, at) = (renderer.node, renderer.materials[0].0 as usize);
+            let record = &mut avatar.model.materials[at];
+            (record.shader, record.shader_name) = (ShaderFamily::Poiyomi, ".poiyomi/Poiyomi Toon".into());
+            record.declared.extend([("_EnableOutlines".to_owned(), Float(enabled)), ("_LineWidth".to_owned(), Float(1.0))]);
+            if let Some(value) = clip {
+                let mut curve = avatar.model.clips.iter().flat_map(|clip| &clip.curves).find(|curve| matches!(curve.binding, Binding::MaterialProperty { .. })).expect("the fixture's clips move a material").clone();
+                curve.binding = Binding::MaterialProperty { node, property: "_EnableOutlines".into() };
+                curve.curve.keys.iter_mut().for_each(|key| key.value = value);
+                avatar.model.clips[0].curves.push(curve);
+            }
+            worn(&avatar_core::write(&avatar).unwrap()).0.materials[at].outline.is_some()
+        };
+        assert!(hull(1.0, None));
+        assert!(!hull(0.0, None), "one switched off costs no hull");
+        assert!(hull(0.0, Some(1.0)), "unless a clip switches it on");
+        assert!(!hull(0.0, Some(0.0)));
+    }
+
+    #[test]
     fn a_clips_colour_draws_as_it_is_on_every_material_of_its_renderer_alone() {
         use avatar_core::model::{Binding, MaterialProperty};
         let recolours = |avatar: &avatar_core::Avatar| {

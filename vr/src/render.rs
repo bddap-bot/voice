@@ -2295,6 +2295,48 @@ mod tests {
         close(drawn(halved(), 0.0, Emission { centre_out: 1, st: [0.75, 0.75, 0.0, 0.0], ..red }, 1.0), [r + 0.5, g, b], "a ring from its centre reads the map by how far the surface faces the view");
     }
 
+    #[test]
+    fn post_processing_scales_the_light_then_the_lit_colour_and_leaves_the_glow() {
+        let plain = Look::plain().post;
+        let [r, g, b] = light(BROWN);
+        let drawn = |post: look::Post| {
+            Surface::flat(BROWN).with(|surface| {
+                (surface.features.emissions, surface.look.emissions[0]) = (1, Emission { color: [0.0, 0.0, 1.0, 0.25], on: 1, ..Look::plain().emissions[0] });
+                (surface.features.post, surface.look.post) = (true, post);
+            }).drawn()
+        };
+        let glowing = |[r, g, b]: [f32; 3]| [r, g, b + 0.25];
+        let grey = r * 0.3 + g * 0.59 + b * 0.11;
+        let curve = |v: f32| linear((v * 255.0).round() as u8);
+        for (post, lit, why) in [
+            (plain, [r, g, b], "nothing set"),
+            (look::Post { light_scale: 0.5, ..plain }, [r * 0.5, g * 0.5, b * 0.5], "the light halved"),
+            (look::Post { light_add: 1.0, ..plain }, [r * 2.0, g * 2.0, b * 2.0], "light added"),
+            (look::Post { light_scale: 0.5, light_add: 1.0, ..plain }, [r * 1.5, g * 1.5, b * 1.5], "after the scale"),
+            (look::Post { light_add: -2.0, ..plain }, [0.0; 3], "down to none"),
+            (look::Post { color_scale: 0.5, ..plain }, [r * 0.5, g * 0.5, b * 0.5], "the colour halved"),
+            (look::Post { hue: Hue { shift: 1.0 / 3.0, space: 1.0, select: 1.0, ..Hue::default() }, tint: [1.0, 0.5, 1.0, 1.0], ..plain }, [b, r * 0.5, g], "the hue turned, then tinted"),
+            (look::Post { saturation: 0.0, ..plain }, [grey; 3], "greyed"),
+            (look::Post { hdr: 1.0, ..plain }, [curve(r), curve(g), curve(b)], "put through the sRGB curve"),
+            (look::Post { contrast: 0.5, ..plain }, [r, g, b].map(|v| 0.25 + v * 0.5), "drawn toward the middle"),
+            (look::Post { brightness: 2.0, lightness: 0.1, contrast: 0.5, ..plain }, [r, g, b].map(|v| 0.6 + v), "brightened after it, then lightened"),
+        ] {
+            close(drawn(post), glowing(lit), why);
+        }
+        let shadow = Multilayer { first: [1.0; 4], borders: [2.0, 2.0, 2.0, 0.0], strength: 1.0, ..Multilayer::default() };
+        let ambient = ((Lights::PAGE.sky + Lights::PAGE.ground) * 0.5).to_array();
+        let shaded = Surface::flat(BROWN).with(|surface| {
+            (surface.features.lighting, surface.look.multilayer) = (Lighting::Multilayer, shadow);
+            (surface.look.post.light_scale, surface.look.post.light_add) = (0.5, 0.25);
+        });
+        close(shaded.drawn(), std::array::from_fn(|k| [r, g, b][k] * (ambient[k].min(1.0) * 0.5 + 0.25)), "the light in shadow as the light on it");
+        let turned = |post: look::Post| Surface::lit(BROWN).with(|surface| (surface.features.lighting, surface.look.post) = (Lighting::Lambert, post)).seen(&facing([0.0, 0.0, 1.0], AWAY))[1];
+        let (key, dark) = (Lights::PAGE.key_color.to_array(), look::Post { light_scale: 0.0, light_add: 0.1, ..plain });
+        close(turned(dark), [r * 0.1, g * 0.1, b * 0.1], "the ambient light alone where the surface turns from the key");
+        let toward = Surface::lit(BROWN).with(|surface| (surface.features.lighting, surface.look.post) = (Lighting::Lambert, look::Post { light_scale: 0.5, ..plain })).seen(&facing([0.0, 0.0, 1.0], TOWARD))[1];
+        close(toward, std::array::from_fn(|k| [r, g, b][k] * 0.5 * (key[k] + ambient[k])), "and the key's with it where it faces the light");
+    }
+
     /// A third of the twenty seconds a hue shifting at a speed of one turns once in.
     const LATER: f64 = 20.0 / 3.0;
 
@@ -2631,6 +2673,7 @@ mod tests {
         close(drawn(rim, [1.0, 0.0, 0.0], [255, 0, 255, 255]), brown, "but where its own channel of the mask covers none");
         close(grazing(Rim { color: [0.0, 0.0, 1.0, 0.5], ..rim }), [brown[0] * 0.75, brown[1] * 0.75, brown[2] * 0.75 + 0.25], "its alpha counts twice");
         close(grazing(Rim { base_mix: 1.0, ..rim }), [0.0, 0.0, brown[2]], "tinted by the surface");
+        close(grazing(Rim { hued: 1, hue: Hue { shift: 1.0 / 3.0, space: 1.0, select: 1.0, ..Hue::default() }, ..rim }), [1.0, 0.0, 0.0], "its hue turned a third of the way round");
         let slanted = |power: f32| drawn(Rim { power, ..rim }, [0.7, 0.0, 0.7], [255; 4]);
         close(slanted(1.0), brown, "a slanted surface takes none");
         close(slanted(5.0), [0.0, 0.0, 1.0], "but by a higher power");
@@ -2840,6 +2883,8 @@ mod tests {
         close(surface(brdf([0.0, 1.0, 1.0, 0.0], white)).drawn(), kept(reflected), "a dielectric keeps 96% of its light and reflects 4% of the cube");
         let shone = surface(brdf([0.0, 0.3, 0.0, 4.0], green)).drawn();
         assert!(shone[1] > plain[1] + 8 && shone[0].abs_diff(plain[0]) <= 1 && shone[2].abs_diff(plain[2]) <= 1, "a green-tinted highlight of the key light adds green alone: {shone:?} over {plain:?}");
+        let unlit = surface(brdf([0.0, 0.3, 0.0, 4.0], green)).with(|surface| surface.look.post.light_scale = 0.0).drawn();
+        assert_eq!(unlit, plain, "and none where the light is scaled to nothing");
         let exposed = surface(Brdf { form: BrdfForm::Exposed as u32, ..brdf([0.0, 0.3, 0.0, 4.0], green) }).drawn();
         assert!((exposed[1] as f32 - encoded(lit(1) + (linear(shone[1]) - lit(1)) / std::f32::consts::PI)).abs() <= 2.0, "a shader with exposure occlusion lights its highlight a π dimmer: {exposed:?} against {shone:?}");
         let visibility = Lights::PAGE.key_color.length() / 4.0;
@@ -2909,7 +2954,7 @@ mod tests {
 
     #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
-        let every = Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true };
+        let every = Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true };
         let lightings = [Lighting::Lit, Lighting::Flat, Lighting::Multilayer, Lighting::ToonStandard, Lighting::Ramp, Lighting::Lambert];
         let shadings = lightings.into_iter().flat_map(|lighting| [Features { lighting, ..Features::default() }, Features { lighting, ..every }]).map(|features| Shading { features, outline_unlit: false }).chain([Shading { features: every.covering(), outline_unlit: true }]);
         for shading in shadings {
@@ -3161,7 +3206,7 @@ mod tests {
     #[test]
     fn a_layered_outline_takes_its_colour_from_the_layer_lit_flat() {
         let corners = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
-        let drawn = |share: u8, tint: f32, hued: bool| {
+        let toned = |texel: [u8; 4], factor: f32, tint: f32, hued: bool, hull: look::Hull| {
             let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
             let position = builder.accessor("VEC3", corners.as_flattened());
             let normal = builder.accessor("VEC3", corners.as_flattened());
@@ -3170,10 +3215,12 @@ mod tests {
             builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": 0 }] }]));
             builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.0, 0.0, 1.0] } }]));
             let mut model = Model::parse(&builder.glb()).unwrap();
-            model.looks.images.push(MapImage { image: one([0, 255, 0, share]), srgb: true });
-            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor: 0.2, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint });
+            model.looks.images.push(MapImage { image: one(texel), srgb: true });
+            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint });
             model.materials[0].features.adjust = hued;
             (model.materials[0].look.hued, model.materials[0].look.hue) = (1, Hue { shift: 1.0 / 3.0, space: 1.0, select: 1.0, ..Hue::default() });
+            let look = &mut model.materials[0].look;
+            (look.hull, look.light_floor, look.light_cap) = (hull, 1.0, 1.0);
             let skinned = model.skinned().unwrap();
             let worlds = model.worlds(&model.rest());
             let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
@@ -3182,6 +3229,7 @@ mod tests {
             renderer.render(&appearance, [eye_projection(Vec3::new(0.05, 0.15, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 64).unwrap();
             renderer.read().unwrap().chunks_exact(4).map(|texel| [texel[0], texel[1], texel[2], texel[3]]).collect::<Vec<[u8; 4]>>()
         };
+        let drawn = |share: u8, tint: f32, hued: bool| toned([0, 255, 0, share], 0.2, tint, hued, look::Hull::default());
         let bare = drawn(0, 0.0, false);
         let hull_of = |tint: f32, hued: bool| -> Vec<[u8; 4]> { bare.iter().zip(drawn(255, tint, hued)).filter(|(bare, _)| bare[3] == 0).map(|(_, outlined)| outlined).filter(|texel| texel[3] == 255).collect() };
         let hull = hull_of(0.0, false);
@@ -3189,6 +3237,25 @@ mod tests {
         assert!(hull.iter().all(|texel| texel[0] < 8 && texel[1] > 240), "the hull is the layer's green, lit flat to white and not by the red albedo: {:?}", &hull[..4]);
         assert!(hull_of(1.0, false).iter().all(|texel| texel[..3].iter().all(|&light| light < 8)), "tinted by the red albedo it is black");
         assert!(hull_of(1.0, true).iter().all(|texel| texel[0] < 8 && texel[1] > 240), "and by one a hue shift turns green, green");
+        let plain = look::Hull { toned: 1, saturation: 1.0, value: 1.0, gamma: 1.0, ..look::Hull::default() };
+        let half = linear(128);
+        for (hull, expected, why) in [
+            (look::Hull { shift: 1.0 / 3.0, ..plain }, [half, 1.0, half], "a third of a turn of its hue"),
+            (look::Hull { saturation: 0.0, ..plain }, [1.0; 3], "none of its saturation"),
+            (look::Hull { saturation: 0.5, ..plain }, [1.0, (1.0 + half) * 0.5, (1.0 + half) * 0.5], "half of it"),
+            (look::Hull { value: 0.5, ..plain }, [0.5, half * 0.5, half * 0.5], "half its value"),
+            (look::Hull { gamma: 2.0, ..plain }, [1.0, half * half, half * half], "squared by its gamma"),
+            (look::Hull { toned: 0, ..look::Hull { value: 0.5, ..plain } }, [1.0, half, half], "and as it is where nothing tones it"),
+        ] {
+            let texels = toned([255, 128, 128, 255], 0.2, 0.0, false, hull);
+            let (_, texel) = bare.iter().zip(texels).find(|(bare, texel)| bare[3] == 0 && texel[3] == 255).unwrap();
+            close(texel, expected, why);
+        }
+        let wide = |factor: f32, fixed: f32, reach: f32| toned([0, 255, 0, 255], factor, 0.0, false, look::Hull { fixed, reach, ..look::Hull::default() });
+        assert_eq!(wide(0.2, 1.0, 0.5), wide(0.1, 0.0, 0.0), "a width fixed to the view is scaled by the distance, up to its reach");
+        assert_eq!(wide(0.2, 0.5, 0.0), wide(0.1, 0.0, 0.0), "by the share of it that is");
+        let covered = |texels: Vec<[u8; 4]>| texels.iter().filter(|texel| texel[3] != 0).count();
+        assert!(covered(wide(0.1, 1.0, 100.0)) > covered(wide(0.1, 0.0, 0.0)) + 20, "and past a metre is wider");
     }
 
     #[test]

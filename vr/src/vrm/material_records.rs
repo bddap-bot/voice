@@ -291,6 +291,8 @@ pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl Into
             let renamed = record.renamed();
             let drawn = Properties { record: &record, renamed: &renamed };
             let mut features = drawn.features();
+            let wide = |state: &Properties| state.outline().is_some_and(|(width, ..)| width > 0.0);
+            let mut hulled = wide(&drawn);
             still.discards |= drawn.cutoff(still.alpha) > 0.0;
             // A state that leaves a property to its default shows it as it was saved.
             let over = |base: &Record, held: &Vec<(&str, f32)>| {
@@ -302,10 +304,14 @@ pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl Into
             for state in states.chain(left.clone()).chain(avatar.model.materials.get(at).cloned()) {
                 let state = Properties { record: &state, renamed: &renamed };
                 features = features | state.features();
+                hulled |= wide(&state);
                 still.discards |= state.cutoff(still.alpha) > 0.0;
             }
             still.features = features;
             textures.load(&drawn, &mut still);
+            if hulled {
+                textures.outline(&drawn, &mut still);
+            }
             for texture in named(&record) {
                 let left = readers.get_mut(&texture).expect("every named texture is counted");
                 *left -= 1;
@@ -337,7 +343,7 @@ struct Slot {
 }
 
 /// Poiyomi declares these HDR without a Gamma flag, so its locker bakes their saved values in unconverted.
-const UNCONVERTED: [&str; 8] = ["_EmissionColor", "_EmissionColor1", "_EmissionColor2", "_EmissionColor3", "_GlobalThemeColor0", "_GlobalThemeColor1", "_GlobalThemeColor2", "_GlobalThemeColor3"];
+const UNCONVERTED: [&str; 9] = ["_PPTint", "_EmissionColor", "_EmissionColor1", "_EmissionColor2", "_EmissionColor3", "_GlobalThemeColor0", "_GlobalThemeColor1", "_GlobalThemeColor2", "_GlobalThemeColor3"];
 const MATCAPS: [&str; 4] = ["_Matcap", "_Matcap2", "_Matcap3", "_Matcap4"];
 
 /// Poiyomi numbers a slot's properties past its first.
@@ -436,7 +442,8 @@ impl<'a> Properties<'a> {
     }
 
     fn poiyomi(&self) -> bool {
-        self.record.shader == ShaderFamily::Poiyomi
+        // An avatar tool's rebuild of a Poiyomi shader declares its properties under a name of the tool's.
+        self.record.shader == ShaderFamily::Poiyomi || self.record.shader == ShaderFamily::Unknown && self.declares("_LightingMode") && self.declares("_MainColorAdjustToggle")
     }
 
     fn liltoon(&self) -> bool {
@@ -526,6 +533,7 @@ impl<'a> Properties<'a> {
             cube_map: self.cube_map().is_some(),
             coat: self.coat().is_some(),
             dissolve: self.dissolve().is_some(),
+            post: look.post != Post { light_scale: look.post.light_scale, light_add: look.post.light_add, color_scale: look.post.color_scale, ..Look::plain().post },
             alpha: look.alpha_mask != 0 || look.dithered != 0 || look.forced_opaque != 0,
         }
     }
@@ -578,6 +586,8 @@ impl<'a> Properties<'a> {
         look.monochrome = self.float("_LightingMonochromatic", 0.0);
         look.weighed = (!self.legacy() && self.count("_LightingColorMode", 0) == 0) as u32;
         look.emission_scale = self.float("_PPEmissionMultiplier", 1.0);
+        look.post = self.post();
+        look.hull = self.hull();
         if self.on("_MainColorAdjustToggle") {
             look.adjust_st = self.st("_MainColorAdjustTexture");
             if self.on("_MainHueShiftToggle") {
@@ -626,12 +636,53 @@ impl<'a> Properties<'a> {
         look.heard = self.heard(look).unwrap_or_default();
     }
 
+    fn hull(&self) -> Hull {
+        // Poiyomi 8.0 only shifts the hue, and 8.1 and 9.0 name one vector.
+        let [shift, saturation, value, gamma] = self.vector("_OutlineTexHSVG", [self.float("_OutlineHueOffset", 0.0), 1.0, 1.0, 1.0]);
+        Hull {
+            toned: self.on("_OutlineHueShift") as u32,
+            shift: self.float("_OutlineHue", shift),
+            speed: self.float("_OutlineHueOffsetSpeed", 0.0),
+            saturation: self.float("_OutlineSaturation", saturation),
+            value: self.float("_OutlineValue", value),
+            gamma: self.float("_OutlineGamma", gamma),
+            fixed: if self.on("_OutlineFixedSize") { self.float("_OutlineFixWidth", 1.0) } else { 0.0 },
+            reach: self.float("_OutlinesMaxDistance", 1.0),
+        }
+    }
+
+    fn post(&self) -> Post {
+        let scales = Post {
+            light_scale: self.float("_PPLightingMultiplier", 1.0),
+            light_add: self.float("_PPLightingAddition", 0.0),
+            color_scale: self.float("_PPFinalColorMultiplier", 1.0),
+            ..Look::plain().post
+        };
+        if !self.compiled("POSTPROCESS", "_PostProcess") {
+            return scales;
+        }
+        let hue = Hue { shift: self.float("_PPHue", 0.0), speed: 0.0, space: self.float("_PPHueShiftColorSpace", 1.0), select: self.float("_ppHueSelectOrShift", 1.0) };
+        let (tint, scale) = (self.color("_PPTint", [1.0; 4]), self.vector("_PPRGB", [1.0; 4]));
+        Post {
+            hdr: self.float("_PPHDR", 0.0),
+            // A hue that turns nothing is left as it is.
+            hue: if hue.shift == 0.0 && hue.select == 1.0 { scales.hue } else { hue },
+            tint: [tint[0] * scale[0], tint[1] * scale[1], tint[2] * scale[2], 1.0],
+            saturation: self.float("_PPSaturation", 1.0),
+            contrast: self.float("_PPContrast", 1.0),
+            brightness: self.float("_PPBrightness", 1.0),
+            lightness: self.float("_PPLightness", 0.0),
+            ..scales
+        }
+    }
+
     /// The hue shift `name`, whose settings carry `n` past their names, `select` choosing whether it shifts.
     fn hue(&self, name: &str, select: &str, n: &str) -> Hue {
         Hue {
             shift: self.float(&format!("{name}{n}"), 0.0),
             speed: self.float(&format!("{name}Speed{n}"), 0.0),
-            space: self.float(&format!("{name}ColorSpace{n}"), 0.0),
+            // Poiyomi 8 has no colour space to choose and turns its hues in HSV.
+            space: self.float(&format!("{name}ColorSpace{n}"), 1.0),
             select: self.float(&format!("{select}{n}"), 1.0),
         }
     }
@@ -732,8 +783,8 @@ impl<'a> Properties<'a> {
             return None;
         }
         let float = |name: &str, otherwise: f32| self.float(&format!("{p}{name}"), otherwise);
-        let (width, sharpness) = (float("Width", 0.8), float("Sharpness", 0.25));
-        let rim = Rim { color: self.color(&format!("{p}LightColor"), [1.0; 4]), st: self.st(&format!("{p}Tex")), inverted: (float("LightingInvert", 0.0) != 0.0) as u32, emission: float("Strength", 0.0), on: 1, ..Rim::default() };
+        let (width, sharpness, hued) = (float("Width", 0.8), float("Sharpness", 0.25), float("HueShiftEnabled", 0.0) != 0.0);
+        let rim = Rim { color: self.color(&format!("{p}LightColor"), [1.0; 4]), st: self.st(&format!("{p}Tex")), inverted: (float("LightingInvert", 0.0) != 0.0) as u32, emission: float("Strength", 0.0), hue: if hued { self.hue(&format!("{p}HueShift"), &format!("{p}HueSelectOrShift"), "") } else { Hue::default() }, hued: hued as u32, on: 1, ..Rim::default() };
         if self.legacy() {
             // An unbound noise texture is black, which widens the edge.
             let high = width + if self.texture(&format!("{p}WidthNoiseTexture")).is_none() { 0.5 * float("WidthNoiseStrength", 0.1) } else { 0.0 };
@@ -1100,17 +1151,29 @@ impl<'a> Properties<'a> {
         }
     }
 
+    /// Whether its Poiyomi shader holds the outline pass: up to 8 those named for it, from 9 every one.
+    fn outlines(&self) -> bool {
+        let name = &self.record.shader_name;
+        let old = || {
+            let old = |release: &str| release.split('.').next().and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major < 9);
+            self.record.version.as_deref().map_or_else(|| name.split('/').any(|part| old(part.trim_start_matches("Poiyomi "))), old)
+        };
+        // A locked shader declares only what a clip moves of what its material saved.
+        name.contains("Outline") || self.declares("_EnableOutlines") || name.starts_with("Hidden/Locked/") && !old() && self.property("_EnableOutlines").is_some()
+    }
+
     /// The outline pass's width in the model's units, its colour and how far the albedo tints it.
     fn outline(&self) -> Option<(f32, [f32; 3], f32)> {
         if self.liltoon() {
             let [r, g, b, _] = self.color("_OutlineColor", [0.6, 0.56, 0.73, 1.0]);
             return self.record.shader_name.contains("Outline").then(|| (self.float("_OutlineWidth", 0.08) / 100.0, [r, g, b], 0.0));
         }
-        if !self.poiyomi() || !self.record.shader_name.contains("Outline") || self.on("_OutlineMaskUV") || self.on("_OutlineTextureUV") {
+        if !self.poiyomi() || !self.outlines() || self.on("_OutlineMaskUV") || self.on("_OutlineTextureUV") {
             return None;
         }
         let old = self.record.shader_name.contains(".poiyomi/Toon/");
-        let enabled = self.float("_EnableOutlines", if self.property("_EnableOutlines").is_some() { 0.0 } else { 1.0 });
+        // A rim-light, directional or drop-shadow outline is not drawn.
+        let enabled = if self.count("_OutlineExpansionMode", 1) > 1 { 0.0 } else { self.float("_EnableOutlines", if self.property("_EnableOutlines").is_some() { 0.0 } else { 1.0 }) };
         let [r, g, b, _] = self.color("_LineColor", [1.0; 4]);
         Some((self.float("_LineWidth", if old { 0.0 } else { 1.0 }) / 100.0 * enabled, [r, g, b], if old { 0.0 } else { self.float("_OutlineTintMix", 0.0) }))
     }
@@ -1331,7 +1394,6 @@ impl Textures<'_> {
             maps[Map::Masks as usize] = self.packed([None, self.occlusion(m, "_OcclusionMap", only(1, m.float("_OcclusionStrength", 1.0))), None, None]);
         }
         still.maps = maps;
-        self.outline(m, still);
     }
 
     fn poiyomi_masks(&mut self, m: &Properties, features: Features, maps: &mut [Option<usize>; MAPS]) {
@@ -1403,7 +1465,7 @@ impl Textures<'_> {
 
     /// The outline pass's texture with its width's share in alpha, over the material's UV.
     fn outline(&mut self, m: &Properties, still: &mut Material) {
-        let Some((width, color, tint)) = m.outline().filter(|(width, ..)| *width > 0.0 || m.declares("_EnableOutlines") || m.declares("_LineWidth")) else { return };
+        let Some((width, color, tint)) = m.outline() else { return };
         let (texture, mask) = if m.liltoon() { ("_OutlineTex", "_OutlineWidthMask") } else { ("_OutlineTexture", "_OutlineMask") };
         let (texture, mask) = (self.slot(m, texture), self.slot(m, mask));
         let size = size(texture.iter().chain(&mask));
@@ -1738,6 +1800,99 @@ mod tests {
         let Property::Texture(TextureProperty { tiling, offset, .. }) = record.declared["_Map"] else { panic!("a texture") };
         assert_eq!((tiling, offset), ([2.0, 1.0], [0.0, 0.5]));
         assert!(["_Saved", "_Level.x", "_Tint", "_Other"].into_iter().all(|bound| !set(&mut record, bound, 9.0)), "one the shader does not declare as named reaches nothing");
+    }
+
+    /// The fixture's Poiyomi record, holding `declared` alone.
+    fn poiyomi(declared: &[(&str, MaterialProperty)]) -> Record {
+        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
+        let mut record = avatar_core::read(&std::fs::read(fixture).unwrap()).unwrap().model.materials.into_iter().find(|record| record.shader == ShaderFamily::Poiyomi).unwrap();
+        (record.properties, record.keywords) = Default::default();
+        record.shader_name = ".poiyomi/Poiyomi Toon".into();
+        record.declared = declared.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect();
+        record
+    }
+
+    fn read<T>(record: &Record, reads: impl FnOnce(&Properties) -> T) -> T {
+        reads(&Properties { record, renamed: &record.renamed() })
+    }
+
+    #[test]
+    fn post_processing_reads_its_scales_always_and_its_colour_where_it_is_enabled() {
+        use MaterialProperty::{Color, Float, Vector};
+        let mut declared = vec![
+            ("_PPLightingMultiplier", Float(0.5)), ("_PPLightingAddition", Float(0.25)), ("_PPFinalColorMultiplier", Float(3.0)), ("_PPEmissionMultiplier", Float(4.0)),
+            ("_PPHue", Float(0.1)), ("_ppHueSelectOrShift", Float(0.0)), ("_PPHueShiftColorSpace", Float(0.0)), ("_PPTint", Color([1.0, 0.0, 1.0, 1.0])), ("_PPRGB", Vector([0.5, 1.0, 2.0, 0.0])),
+            ("_PPSaturation", Float(0.6)), ("_PPHDR", Float(0.7)), ("_PPContrast", Float(0.8)), ("_PPBrightness", Float(0.9)), ("_PPLightness", Float(0.95)), ("_PostProcess", Float(0.0)),
+        ];
+        let scales = Post { light_scale: 0.5, light_add: 0.25, color_scale: 3.0, ..Look::plain().post };
+        let off = poiyomi(&declared);
+        read(&off, |m| {
+            assert_eq!((m.look().post, m.look().emission_scale), (scales, 4.0));
+            assert!(!m.features().post, "a scale alone compiles no post-processing");
+        });
+        declared.last_mut().unwrap().1 = Float(1.0);
+        read(&poiyomi(&declared), |m| {
+            let hue = Hue { shift: 0.1, speed: 0.0, space: 0.0, select: 0.0 };
+            assert_eq!(m.look().post, Post { hue, tint: [0.5, 0.0, 2.0, 1.0], saturation: 0.6, hdr: 0.7, contrast: 0.8, brightness: 0.9, lightness: 0.95, ..scales });
+            assert!(m.features().post);
+        });
+        let mut locked = poiyomi(&[("_PostProcess", Float(1.0))]);
+        locked.shader_name = "Hidden/Locked/.poiyomi/Poiyomi Toon/8a".into();
+        locked.properties = [("_PPTint".to_owned(), Color([0.5; 4]))].into_iter().collect();
+        read(&locked, |m| assert_eq!(m.look().post.tint[0], 0.5, "a locked shader holds its tint unconverted"));
+        read(&poiyomi(&[("_PostProcess", Float(1.0)), ("_PPHueShiftColorSpace", Float(0.0))]), |m| assert!(!m.features().post, "nor does one that changes nothing"));
+        read(&poiyomi(&[("_PostProcess", Float(1.0)), ("_PPHue", Float(0.5))]), |m| assert_eq!(m.look().post.hue.space, 1.0, "Poiyomi 8 turns its hues in HSV"));
+    }
+
+    #[test]
+    fn a_rims_hue_shift_is_read_for_the_rim_it_names() {
+        use MaterialProperty::Float;
+        let record = poiyomi(&[("_EnableRimLighting", Float(1.0)), ("_EnableRim2Lighting", Float(1.0)), ("_LightingMode", Float(5.0)), ("_Rim2HueShiftEnabled", Float(1.0)), ("_Rim2HueShift", Float(0.25)), ("_Rim2HueShiftSpeed", Float(2.0)), ("_Rim2HueShiftColorSpace", Float(0.0)), ("_Rim2HueSelectOrShift", Float(0.0))]);
+        read(&record, |m| {
+            let [first, second] = m.look().rims;
+            assert_eq!((first.hued, second.hued, second.hue), (0, 1, Hue { shift: 0.25, speed: 2.0, space: 0.0, select: 0.0 }));
+        });
+        read(&poiyomi(&[("_EnableRimLighting", Float(1.0)), ("_LightingMode", Float(5.0)), ("_RimHueShiftEnabled", Float(1.0))]), |m| assert_eq!(m.look().rims[0].hue.space, 1.0, "Poiyomi 8 turns every hue in HSV"));
+    }
+
+    #[test]
+    fn a_poiyomi_outline_is_read_where_its_toggle_is_on_whatever_the_shader_is_called() {
+        use MaterialProperty::{Float, Vector};
+        let on = [("_EnableOutlines", Float(1.0)), ("_LineWidth", Float(0.05)), ("_OutlineTintMix", Float(1.0))];
+        read(&poiyomi(&on), |m| assert_eq!(m.outline(), Some((0.05 / 100.0, [1.0; 3], 1.0))));
+        read(&poiyomi(&[("_EnableOutlines", Float(0.0)), ("_LineWidth", Float(0.05))]), |m| assert_eq!(m.outline().unwrap().0, 0.0));
+        read(&poiyomi(&[("_LineWidth", Float(0.05))]), |m| assert_eq!(m.outline(), None, "a shader with neither the toggle nor the name holds no pass"));
+        read(&poiyomi(&[on[0].clone(), on[1].clone(), ("_OutlineExpansionMode", Float(4.0))]), |m| assert_eq!(m.outline().unwrap().0, 0.0, "a drop shadow is no outline"));
+        let mut saved = poiyomi(&[]);
+        saved.version = None;
+        saved.properties = on.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect();
+        for (name, holds) in [(".poiyomi/Poiyomi Toon", false), ("Hidden/Locked/.poiyomi/Poiyomi Toon/8a", true), ("Hidden/Locked/.poiyomi/Old Versions/9.1/Poiyomi Toon/8a", true), ("Hidden/Locked/.poiyomi/Old Versions/8.1/Poiyomi Toon/8a", false), ("Hidden/Locked/.poiyomi/Poiyomi 8.0/Poiyomi Toon/8a", false), ("Hidden/Locked/.poiyomi/Old Versions/8.1/Poiyomi Toon Outline/8a", true)] {
+            saved.shader_name = name.into();
+            read(&saved, |m| assert_eq!(m.outline().is_some(), holds, "{name} by what its material saved"));
+        }
+        for (version, holds) in [("6.1", false), ("8.1.167", false), ("9.0.57", true), ("10.0.0", true)] {
+            (saved.shader_name, saved.version) = ("Hidden/Locked/.poiyomi/Toon/Opaque/8a".into(), Some(version.into()));
+            read(&saved, |m| assert_eq!(m.outline().is_some(), holds, "{version}"));
+        }
+        let toned = [("_OutlineHueShift", Float(1.0)), ("_OutlineHue", Float(0.1)), ("_OutlineHueOffsetSpeed", Float(0.2)), ("_OutlineSaturation", Float(0.3)), ("_OutlineValue", Float(0.4)), ("_OutlineGamma", Float(0.5)), ("_OutlineFixedSize", Float(1.0)), ("_OutlineFixWidth", Float(0.6)), ("_OutlinesMaxDistance", Float(0.7))];
+        let hull = Hull { toned: 1, shift: 0.1, speed: 0.2, saturation: 0.3, value: 0.4, gamma: 0.5, fixed: 0.6, reach: 0.7 };
+        read(&poiyomi(&toned), |m| assert_eq!(m.look().hull, hull));
+        read(&poiyomi(&[("_OutlineHueShift", Float(1.0)), ("_OutlineTexHSVG", Vector([0.1, 0.3, 0.4, 0.5]))]), |m| assert_eq!(m.look().hull, Hull { speed: 0.0, fixed: 0.0, reach: 1.0, ..hull }, "Poiyomi 9.0 names one vector"));
+        read(&poiyomi(&[("_OutlineHueShift", Float(1.0)), ("_OutlineHueOffset", Float(0.1))]), |m| assert_eq!(m.look().hull.shift, 0.1, "Poiyomi 8.0 its hue alone"));
+    }
+
+    #[test]
+    fn a_shader_no_family_names_that_keeps_poiyomis_properties_draws_as_poiyomi() {
+        use MaterialProperty::Float;
+        let mut record = poiyomi(&[("_LightingMode", Float(5.0)), ("_MainColorAdjustToggle", Float(1.0)), ("_MainBrightness", Float(0.5))]);
+        record.shader = ShaderFamily::Unknown;
+        read(&record, |m| assert_eq!(m.look().brightness, 0.5));
+        let mode = record.declared.remove_entry("_LightingMode").unwrap();
+        record.properties.extend([mode]);
+        read(&record, |m| assert!(!m.poiyomi(), "one that only saved them does not"));
+        record.shader = ShaderFamily::VrchatMobile;
+        record.declared.insert("_LightingMode".into(), Float(5.0));
+        read(&record, |m| assert!(!m.poiyomi(), "nor one of another family, which keeps what its last shader saved"));
     }
 
     #[test]

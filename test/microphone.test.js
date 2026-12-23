@@ -33,7 +33,7 @@ function fixture(initial = 'running') {
     }),
   } } });
   const ended = [], states = [];
-  const microphone = new Microphone({ track() {}, ended: stream => ended.push(stream), state: state => states.push(state) });
+  const microphone = new Microphone({ ended: stream => ended.push(stream), state: state => states.push(state) });
   return { microphone, requests, output, sources, ended, states, resumes, page };
 }
 

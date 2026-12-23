@@ -6,7 +6,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::audio::{PlaybackBuffer, CAPACITY, RATE};
+use crate::audio::{PlaybackBuffer, RATE};
 use crate::conversation::Trace;
 use crate::identity::{closes, for_hub};
 use crate::turn::settle;
@@ -118,109 +118,100 @@ impl Display {
     }
 }
 
-const SPEECH_RATE: usize = 22_050;
-
 #[derive(Deserialize)]
 struct Packet {
-    rate: usize,
-    part: usize,
-    offset: usize,
     words: Vec<Word>,
-    pcm: String,
+    audio: String,
 }
 
 #[derive(Deserialize)]
 struct Word {
     word: String,
-    start: usize,
-    end: usize,
+    at: f32,
+}
+
+struct Phrase {
+    words: Vec<Word>,
+    samples: Vec<f32>,
+}
+
+impl Phrase {
+    fn read(frame: Value) -> Option<Self> {
+        let Packet { words, audio } = serde_json::from_value(frame).ok()?;
+        Some(Self { words, samples: decode(&STANDARD.decode(audio).ok()?)? })
+    }
+}
+
+/// An Ogg file's packets, and the sample its last page ends on.
+fn packets(mut bytes: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
+    let (mut packets, mut open, mut end) = (Vec::new(), Vec::new(), 0);
+    while !bytes.is_empty() {
+        let (head, rest) = bytes.split_at_checked(27).filter(|(head, _)| head.starts_with(b"OggS"))?;
+        end = u64::from_le_bytes(head[6..14].try_into().ok()?) as usize;
+        let (sizes, mut body) = rest.split_at_checked(head[26] as usize)?;
+        for &size in sizes {
+            let (piece, after) = body.split_at_checked(size as usize)?;
+            open.extend_from_slice(piece);
+            body = after;
+            if size < 255 {
+                packets.push(std::mem::take(&mut open));
+            }
+        }
+        bytes = body;
+    }
+    Some((packets, end))
+}
+
+fn decode(file: &[u8]) -> Option<Vec<f32>> {
+    let (packets, end) = packets(file)?;
+    let [head, _tags, audio @ ..] = &packets[..] else { return None };
+    let lead = u16::from_le_bytes(head.get(10..12)?.try_into().ok()?) as usize;
+    let mut decoder = opus::Decoder::new(RATE, opus::Channels::Mono).ok()?;
+    let mut frame = [0.0; RATE as usize * 120 / 1000];
+    let mut samples = Vec::new();
+    for packet in audio {
+        let length = decoder.decode_float(packet, &mut frame, false).ok()?;
+        samples.extend_from_slice(&frame[..length]);
+    }
+    samples.truncate(end);
+    samples.drain(..lead.min(samples.len()));
+    Some(samples)
+}
+
+/// How a reply's speech ended: whole, or why not.
+type Status = Result<(), &'static str>;
+
+enum Received {
+    Phrase(Phrase),
+    End(Status),
 }
 
 struct Speech {
     id: String,
     stamp: String,
     display: Option<Display>,
-    expected: VecDeque<(usize, String)>,
-    part: Option<usize>,
-    words: VecDeque<Word>,
-    word_end: usize,
-    received: usize,
-    previous: f32,
+    /// Each word still to play, and the sample of the reply it starts at.
+    words: VecDeque<(usize, String)>,
     pending: Vec<f32>,
     submitted: usize,
     said: String,
     deadline: Option<Instant>,
-    status: Option<Result<(), &'static str>>,
-}
-
-fn output_samples(input: usize) -> usize {
-    input * RATE as usize / SPEECH_RATE
+    status: Option<Status>,
 }
 
 impl Speech {
     fn new(reply: Reply, display: Option<Display>) -> Self {
-        let expected = reply.commentary.iter().enumerate().flat_map(|(part, text)| text.split_whitespace().map(move |word| (part, word.to_owned()))).collect();
         Self {
-            id: reply.id, stamp: reply.stamp, display, expected, part: None, words: VecDeque::new(),
-            word_end: 0, received: 0, previous: 0.0, pending: Vec::new(), submitted: 0,
-            said: String::new(), deadline: None, status: None,
+            id: reply.id, stamp: reply.stamp, display, words: VecDeque::new(), pending: Vec::new(),
+            submitted: 0, said: String::new(), deadline: None, status: None,
         }
     }
 
-    fn receive(&mut self, frame: Value, end: bool, available: usize) {
-        if self.status.is_some() {
-            return;
-        }
+    fn push(&mut self, Phrase { words, samples }: Phrase) {
+        let start = self.submitted + self.pending.len();
+        self.words.extend(words.into_iter().map(|Word { word, at }| (start + (at * RATE as f32).round() as usize, word)));
+        self.pending.extend(samples);
         self.deadline = None;
-        if end {
-            self.status = Some(match frame["status"].as_str() {
-                Some("complete") if self.received > 0 && self.received == self.word_end && self.expected.is_empty() => Ok(()),
-                Some("complete") => Err("incomplete speech"),
-                Some("cancelled") => Err("cancelled"),
-                _ => Err("error"),
-            });
-        } else if let Err(error) = serde_json::from_value(frame).map_err(|_| "invalid packet").and_then(|packet| self.push(packet, available)) {
-            self.status = Some(Err(error));
-        }
-    }
-
-    fn push(&mut self, packet: Packet, available: usize) -> Result<(), &'static str> {
-        if packet.rate != SPEECH_RATE || packet.offset != self.received ||
-            (if packet.words.is_empty() { self.part != Some(packet.part) } else { self.word_end != self.received }) {
-            return Err("invalid speech sequence");
-        }
-        for word in packet.words {
-            let (part, expected) = self.expected.pop_front().ok_or("unexpected word")?;
-            if part != packet.part || word.word != expected || word.start < self.word_end || word.end <= word.start {
-                return Err("invalid word timing");
-            }
-            self.word_end = word.end;
-            self.words.push_back(word);
-        }
-        self.part = Some(packet.part);
-        let bytes = STANDARD.decode(packet.pcm).map_err(|_| "invalid speech encoding")?;
-        let total = self.received + bytes.len() / 2;
-        if bytes.is_empty() || bytes.len() % 2 != 0 || total > self.word_end {
-            return Err("invalid speech length");
-        }
-        if output_samples(total) - output_samples(self.received) > available {
-            return Err("speech buffer overflow");
-        }
-        // Interpolate on the reply clock so splitting a phrase across packets never changes its samples.
-        for pair in bytes.chunks_exact(2) {
-            let current = i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0;
-            if self.received == 0 {
-                self.previous = current;
-            }
-            let start = self.received * RATE as usize;
-            for i in output_samples(self.received)..output_samples(self.received + 1) {
-                let fraction = ((i + 1) * SPEECH_RATE - start) as f32 / RATE as f32;
-                self.pending.push(self.previous + fraction * (current - self.previous));
-            }
-            self.previous = current;
-            self.received += 1;
-        }
-        Ok(())
     }
 
     fn heard(self, reason: Option<&str>) -> Command {
@@ -456,7 +447,6 @@ impl Hub {
             self.pending_standing = Some(std::mem::take(&mut reply.instructions));
         }
         if !reply.commentary.is_empty() && !self.sleeping {
-            ack["speech"] = true.into();
             self.replies.push_back(Speech::new(reply, display));
         } else {
             if !reply.commentary.is_empty() {
@@ -472,11 +462,22 @@ impl Hub {
 
     pub fn speech(&mut self, body: &[u8], end: bool, trace: &mut Trace, now: Instant) {
         let Ok(frame) = serde_json::from_slice::<Value>(body) else { return };
-        let buffered = self.played.lock().unwrap().queued() + self.replies.iter().map(|reply| reply.pending.len()).sum::<usize>();
-        if let Some(reply) = self.replies.iter_mut().find(|r| frame["id"] == r.id && frame["stamp"] == r.stamp) {
-            reply.receive(frame, end, CAPACITY.saturating_sub(buffered));
-            self.play(trace, now);
+        let (id, stamp) = (frame["id"].clone(), frame["stamp"].clone());
+        let received = if end {
+            Received::End(if frame["status"] == "complete" { Ok(()) } else { Err("error") })
+        } else {
+            Phrase::read(frame).map_or(Received::End(Err("unreadable speech")), Received::Phrase)
+        };
+        self.receive(id, stamp, received, trace, now);
+    }
+
+    fn receive(&mut self, id: Value, stamp: Value, received: Received, trace: &mut Trace, now: Instant) {
+        let Some(reply) = self.replies.iter_mut().find(|r| id == r.id && stamp == r.stamp && r.status.is_none()) else { return };
+        match received {
+            Received::Phrase(phrase) => reply.push(phrase),
+            Received::End(status) => reply.status = Some(status),
         }
+        self.play(trace, now);
     }
 
     fn apply_standing(&mut self) {
@@ -516,9 +517,9 @@ impl Hub {
             }
             cursor
         };
-        while reply.words.front().is_some_and(|word| word.start < reply.received && output_samples(word.start) < cursor) {
-            let word = reply.words.pop_front().unwrap();
-            let mut text = word.word;
+        let done = reply.status == Some(Ok(())) && reply.pending.is_empty() && cursor == reply.submitted;
+        while reply.words.front().is_some_and(|(start, _)| done || *start < cursor) {
+            let (_, mut text) = reply.words.pop_front().unwrap();
             if reply.said.is_empty() {
                 trace.hub_replied();
                 if reply.display.is_some() {
@@ -532,7 +533,7 @@ impl Hub {
             reply.said.push_str(&text);
             self.actions.push(Some(text));
         }
-        reply.status == Some(Ok(())) && reply.pending.is_empty() && cursor == reply.submitted
+        done
     }
 
     pub fn interrupt(&mut self, trace: &mut Trace, reason: &str) {
@@ -642,13 +643,10 @@ mod tests {
             self.hub.heard(delta, &mut self.trace, self.now);
             self.collect();
         }
-        fn packet(&mut self, id: &str, stamp: &str, part: usize, offset: usize, text: &str) {
-            let words: Vec<_> = text.split_whitespace().enumerate().map(|(i, word)| {
-                let start = offset + i * 2205;
-                json!({ "word": word, "start": start, "end": start + 2205 })
-            }).collect();
-            let pcm = STANDARD.encode([0, 64].repeat(words.len() * 2205));
-            self.hub.speech(json!({ "id": id, "stamp": stamp, "part": part, "rate": SPEECH_RATE, "offset": offset, "pcm": pcm, "words": words }).to_string().as_bytes(), false, &mut self.trace, self.now);
+        fn packet(&mut self, id: &str, stamp: &str, text: &str) {
+            let words: Vec<_> = text.split_whitespace().enumerate().map(|(i, word)| Word { word: word.into(), at: i as f32 / 10.0 }).collect();
+            let samples = vec![0.5; words.len() * RATE as usize / 10];
+            self.hub.receive(id.into(), stamp.into(), Received::Phrase(Phrase { words, samples }), &mut self.trace, self.now);
         }
         fn finish(&mut self, id: &str, stamp: &str) {
             self.hub.speech(json!({ "id": id, "stamp": stamp, "status": "complete" }).to_string().as_bytes(), true, &mut self.trace, self.now);
@@ -657,7 +655,7 @@ mod tests {
         fn stream(&mut self, text: &str) {
             let reply = self.hub.replies.front().unwrap();
             let (id, stamp) = (reply.id.clone(), reply.stamp.clone());
-            self.packet(&id, &stamp, 0, 0, text);
+            self.packet(&id, &stamp, text);
             self.finish(&id, &stamp);
         }
         fn pull(&mut self, count: usize) -> Vec<f32> {
@@ -760,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn a_delegation_sends_the_words_and_context_and_requests_speech_for_each_stamp() {
+    fn a_delegation_sends_the_words_and_context_and_each_reply_is_acknowledged() {
         let mut f = Fixture::new();
         f.hear("Hello there.");
         f.delegate("item_first");
@@ -777,7 +775,7 @@ mod tests {
         f.wait(Duration::ZERO);
         f.reply(reply("share_1", "share_1", &["The link is the release notes."]));
         assert!(f.told().is_empty());
-        assert_eq!(f.frames("hub-ack"), [json!({ "id": "item_exact", "stamp": "mix", "speech": true }), json!({ "id": "share_1", "stamp": "share_1", "speech": true })]);
+        assert_eq!(f.frames("hub-ack"), [json!({ "id": "item_exact", "stamp": "mix" }), json!({ "id": "share_1", "stamp": "share_1" })]);
         let calls: Vec<_> = f.trace.calls.iter().map(|call| (call.request.as_str(), call.state, call.replies.join(" "))).collect();
         assert_eq!(calls, [
             ("", State::Replied, "The link is the release notes.".into()),
@@ -1169,7 +1167,7 @@ mod tests {
             f.reply(reply(id, "second", &["It finished."]));
             f.play("It finished.");
             assert!(f.told().is_empty());
-            assert_eq!(f.frames("hub-ack").iter().filter(|ack| ack["speech"] == true).count(), 2);
+            assert_eq!(f.frames("hub-ack").iter().filter(|ack| ack["unspoken"].is_null()).count(), 2);
             let receipts = f.frames("hub-heard");
             assert_eq!(receipts.len(), 2);
             assert_eq!(receipts[0]["said"], "The printer is idle.");
@@ -1184,7 +1182,7 @@ mod tests {
         f.reply(reply("a", "first", &["The printer is idle."]));
         f.stream("The printer is idle.");
         f.reply(json!({"id":"b", "stamp":"next", "commentary":["Still checking."], "display":{"markdown":"next"}, "instructions":[]}));
-        f.packet("b", "next", 0, 0, "Still checking.");
+        f.packet("b", "next", "Still checking.");
         f.finish("b", "next");
         f.pull(4800);
         assert_eq!(f.hub.actions, [Some("The".into())]);
@@ -1198,7 +1196,7 @@ mod tests {
             json!({"id":"a","stamp":"first","heard":"cut","said":"The","reason":"barge-in"}),
             json!({"id":"b","stamp":"next","heard":"dropped","reason":"barge-in"}),
         ]);
-        f.packet("a", "first", 0, 0, "The printer is idle.");
+        f.packet("a", "first", "The printer is idle.");
         f.finish("a", "first");
         assert_eq!(f.pull(9600), vec![0.0; 9600]);
         assert!(f.hub.take_display().is_none());
@@ -1210,7 +1208,7 @@ mod tests {
         let mut f = Fixture::new();
         f.hub.renewing = true;
         f.reply(json!({"id":"a","stamp":"a","commentary":["The printer is idle.", "The backup finished yesterday."],"instructions":["Hum."]}));
-        f.packet("a", "a", 0, 0, "The printer is idle.");
+        f.packet("a", "a", "The printer is idle.");
         f.drain();
         assert!(f.hub.actions.is_empty());
         f.hub.opened();
@@ -1219,7 +1217,7 @@ mod tests {
         assert!(f.frames("hub-heard").is_empty());
         assert!(!f.hub.renewable());
         assert!(f.told().is_empty());
-        f.packet("a", "a", 1, 8820, "The backup finished yesterday.");
+        f.packet("a", "a", "The backup finished yesterday.");
         f.finish("a", "a");
         assert!(f.frames("hub-heard").is_empty());
         f.drain();
@@ -1233,7 +1231,7 @@ mod tests {
         let mut f = Fixture::new();
         f.reply(reply("a", "a", &["It finished."]));
         f.reply(reply("a", "a", &["It finished."]));
-        f.packet("a", "a", 0, 0, "It finished.");
+        f.packet("a", "a", "It finished.");
         f.hear("Wait.");
         assert_eq!(f.frames("speech-cancel"), [json!({"stamp":"a"})]);
         assert_eq!(f.frames("hub-heard")[0]["heard"], "dropped");
@@ -1241,45 +1239,46 @@ mod tests {
     }
 
     #[test]
-    fn splitting_pcm_preserves_the_waveform_and_word_clock() {
-        let render = |split| {
-            let mut f = Fixture::new();
-            f.reply(reply("a", "a", &["Hello."]));
-            let input = [0i16, 8192, -8192, 16384, -16384, 4096];
-            for (index, chunk) in input.chunks(split).enumerate() {
-                let words = if index == 0 { json!([{"word":"Hello.","start":0,"end":6}]) } else { json!([]) };
-                let pcm = STANDARD.encode(chunk.iter().flat_map(|sample| sample.to_le_bytes()).collect::<Vec<_>>());
-                let frame = json!({"id":"a","stamp":"a","part":0,"rate":SPEECH_RATE,"offset":index*split,"words":words,"pcm":pcm});
-                f.hub.speech(frame.to_string().as_bytes(), false, &mut f.trace, f.now);
-            }
-            f.finish("a", "a");
-            f.pull(9600);
-            assert_eq!(f.hub.played.lock().unwrap().queued(), 13);
-            let output = f.pull(13);
-            assert_eq!(f.frames("hub-heard")[0]["said"], "Hello.");
-            output
-        };
-        let whole = render(6);
-        assert!(whole[2] > 0.0 && whole[2] < 0.25);
-        assert!(whole.iter().any(|sample| *sample < -0.3));
-        assert_eq!(whole, render(2));
+    fn a_phrase_as_the_host_sends_it_plays_whole_with_its_words() {
+        let mut f = Fixture::new();
+        f.reply(reply("a", "a", &["The printer is idle."]));
+        let mut frame: Value = serde_json::from_str(include_str!("../golden/speech.json")).unwrap();
+        (frame["id"], frame["stamp"]) = ("a".into(), "a".into());
+        f.hub.speech(frame.to_string().as_bytes(), false, &mut f.trace, f.now);
+        f.finish("a", "a");
+        let queued = f.hub.played.lock().unwrap().queued();
+        assert!((RATE as usize..2 * RATE as usize).contains(&queued), "{queued} samples");
+        f.pull(9600);
+        let samples = f.pull(queued);
+        let peak = samples.iter().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!((0.1..=1.0).contains(&peak), "peak {peak}");
+        f.drain();
+        assert_eq!(f.frames("hub-heard"), [json!({"id":"a","stamp":"a","heard":"spoken","said":"The printer is idle."})]);
     }
 
     #[test]
-    fn wrong_identity_wrong_words_and_missing_speech_cannot_block_a_successor() {
+    fn a_cut_file_is_unreadable_rather_than_a_panic() {
+        let frame: Value = serde_json::from_str(include_str!("../golden/speech.json")).unwrap();
+        let file = STANDARD.decode(frame["audio"].as_str().unwrap()).unwrap();
+        assert!(decode(&file).is_some());
+        for length in 0..200 {
+            assert!(decode(&file[..length]).is_none_or(|samples| samples.is_empty()), "{length} bytes");
+        }
+    }
+
+    #[test]
+    fn wrong_identity_unreadable_and_missing_speech_cannot_block_a_successor() {
         let mut f = Fixture::new();
         f.reply(reply("a", "a", &["It finished."]));
-        f.packet("other", "a", 0, 0, "It finished.");
-        f.packet("a", "other", 0, 0, "It finished.");
+        f.packet("other", "a", "It finished.");
+        f.packet("a", "other", "It finished.");
         f.wait(Duration::ZERO);
         f.wait(TURN_START);
         assert_eq!(f.frames("hub-heard")[0]["reason"], "speech timeout");
-        for (stamp, part, offset, text) in [("bad", 0, 0, "It changed."), ("part", 1, 0, "It finished."), ("gap", 0, 1, "It finished.")] {
-            f.reply(reply("a", stamp, &["It finished."]));
-            f.packet("a", stamp, part, offset, text);
-            f.finish("a", stamp);
-            assert_eq!(f.frames("hub-heard").last().unwrap()["heard"], "dropped");
-        }
+        f.reply(reply("a", "bad", &["It finished."]));
+        f.hub.speech(json!({ "id": "a", "stamp": "bad", "words": [], "audio": "T2dn" }).to_string().as_bytes(), false, &mut f.trace, f.now);
+        f.collect();
+        assert_eq!(f.frames("hub-heard").last().unwrap()["reason"], "unreadable speech");
         assert!(f.hub.actions.iter().all(Option::is_none));
         f.reply(reply("b", "ok", &["It finished."]));
         f.play("It finished.");

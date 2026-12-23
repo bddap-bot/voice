@@ -86,7 +86,7 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
       window.context = new AudioContext();
       const speaker = document.querySelector('#speaker');
       speaker.srcObject = await playback.attach(); await speaker.play();
-      const samples = Int16Array.from({ length: 22050 * 90 }, (_, i) => 12000 * Math.sin(i / 8));
+      const samples = Float32Array.from({ length: 24000 * 90 }, (_, i) => 0.4 * Math.sin(i / 8));
       playback.node.port.postMessage({ type: 'speech', stamp: 'tone', samples, words: [] });
       await context.audioWorklet.addModule('/probe.js');
       const probe = new AudioWorkletNode(context, 'peak-probe');

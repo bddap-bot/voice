@@ -13,7 +13,7 @@ export function delegatedFixture({ utterance, replies, capture }) {
     replies,
     capture: {
       marks: capture.marks.filter(({ kind }) => ['utterance-start', 'utterance-end', 'reply-end'].includes(kind)),
-      frames: capture.frames.filter(({ verb }) => verb === 'hub'),
+      frames: capture.frames.filter(({ verb }) => verb === 'hub-end'),
       rt: recordedRows(capture.rt),
     },
   };

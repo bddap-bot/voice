@@ -1,5 +1,5 @@
 export class Microphone {
-  constructor({ track, ended, state }) {
+  constructor({ ended, state }) {
     this.context = new AudioContext();
     this.output = this.context.createMediaStreamDestination();
     // An unconnected destination emits no frames, and Live's timeline (its replies too) advances only on input frames.
@@ -15,7 +15,6 @@ export class Microphone {
       this.state(this.context.state);
       this.resume();
     });
-    this.track = track;
     this.ended = ended;
     this.state = state;
   }
@@ -43,7 +42,6 @@ export class Microphone {
         this.source = this.context.createMediaStreamSource(stream);
         this.source.connect(this.output);
         for (const track of stream.getAudioTracks()) {
-          this.track(track);
           track.addEventListener('ended', () => {
             if (this.input === stream) this.ended(this.output.stream);
           });

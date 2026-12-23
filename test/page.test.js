@@ -1,3 +1,4 @@
+import { speechFrame } from './speech-fixture.js';
 import assert from 'node:assert/strict';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -214,12 +215,8 @@ globalThis.told = (keep = () => true) => sentLiveEvents.filter(keep).map(({ type
 globalThis.closeLive = (reason = 'call ended', offer_id = globalThis.lastOffer?.id) => deliverRelay(new TextEncoder().encode('closed\\n' + JSON.stringify({ reason, offer_id })));
 const relayFrame = (verb, body) => deliverRelay(new TextEncoder().encode(verb + '\\n' + JSON.stringify(body)));
 const captions = () => testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text).join('');
-const speech = (id, stamp, text, { step = 256, offset = 0, part = 0, length } = {}) => {
-  const words = text ? text.split(' ').map((word, i) => ({ word, start: offset + step * i, end: offset + step * (i + 1) })) : [];
-  const samples = Int16Array.from({ length: length ?? step * words.length }, (_, i) => 12000 * Math.sin(i / 8));
-  const pcm = btoa(String.fromCharCode(...new Uint8Array(samples.buffer)));
-  relayFrame('speech', { id, stamp, part, rate: 22050, offset, words, pcm });
-};
+${speechFrame}
+const speech = (...args) => deliverRelay(new TextEncoder().encode(speechFrame(...args)));
 const endSpeech = (id, stamp, status = 'complete') => relayFrame('speech-end', { id, stamp, status });
 const playReply = async (id, stamp, text) => {
   replyFromHub(id, stamp, [text]);
@@ -228,11 +225,8 @@ const playReply = async (id, stamp, text) => {
   await until(() => globalThis.heardFrames?.some(frame => frame.stamp === stamp));
 };
 globalThis.replyFromHub = (id, stamp, commentary = [], timing_ms = 5, extra = {}, image) => {
-  const text = new TextEncoder().encode('hub\\n' + JSON.stringify({ id, commentary, instructions: [], timing_ms, stamp, ...extra }) + (image ? '\\n' : ''));
-  const frame = new Uint8Array(text.length + (image?.length ?? 0));
-  frame.set(text);
-  if (image) frame.set(image, text.length);
-  deliverRelay(frame);
+  if (image) deliverRelay(new Uint8Array([...new TextEncoder().encode('hub-chunk\\n'), ...image]));
+  relayFrame('hub-end', { id, commentary, instructions: [], timing_ms, stamp, ...extra });
 };
 window.addEventListener('error', (event) => { document.body.dataset.browserError = event.message; });
 window.addEventListener('unhandledrejection', (event) => { document.body.dataset.browserError = String(event.reason?.stack || event.reason); });
@@ -251,7 +245,7 @@ globalThis.microphoneOpens = 0;
 const destination = AudioContext.prototype.createMediaStreamDestination;
 AudioContext.prototype.createMediaStreamDestination = function () {
   const output = destination.call(this);
-  if (this.sampleRate !== 22050) globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
+  if (this.sampleRate !== 24000) globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
   return output;
 };
 Object.defineProperty(navigator, 'mediaDevices', { value: Object.assign(new EventTarget(), { getUserMedia: async () => {
@@ -808,7 +802,7 @@ test('learning a voice happens between conversations, pauses wake listening and 
     await until(() => testSpotter !== spotter);
     return { refused, input: learning.input.getAudioTracks()[0] === testMicrophoneOutput, learnedFrom: learning.voiceprint, paused, halfway, label: document.querySelector('#voice-print').textContent, closed: learning.closed, stored: JSON.parse(localStorage.getItem('voice.token.voiceprint')), status: document.querySelector('#status').textContent, keys: Object.keys(localStorage).sort() };
   `, { setup: voiceprintSetup('an earlier model', true) });
-  assert.deepEqual(result, { refused: 'learn your voice between conversations', input: true, learnedFrom: null, paused: 1, halfway: 'Stop learning (50%)', label: 'Forget my voice', closed: 1, stored: { model: MODEL.sha256, print: [0.5, 0.75] }, status: 'voice learned: other voices are filtered out', keys: ['voice.audio-diagnostics.v1', 'voice.token', 'voice.token.voiceprint'] });
+  assert.deepEqual(result, { refused: 'learn your voice between conversations', input: true, learnedFrom: null, paused: 1, halfway: 'Stop learning (50%)', label: 'Forget my voice', closed: 1, stored: { model: MODEL.sha256, print: [0.5, 0.75] }, status: 'voice learned: other voices are filtered out', keys: ['voice.token', 'voice.token.voiceprint'] });
 });
 
 test('a voiceprint filters each conversation, mute still silences the microphone, and a filter failure falls back to it', async () => {
@@ -1452,7 +1446,7 @@ const renewalClock = `
 const { LivePlayback } = await import('/live-playback.js');
 LivePlayback.prototype.quiet = async () => {};
 LivePlayback.prototype.attach = async function () {
-  this.context = { sampleRate: 22050, close: async () => {} };
+  this.context = { close: async () => {} };
   this.node = { disconnect() {}, port: { postMessage: data => {
     if (data.type === 'speech') for (const { word } of data.words) this.reply.played({ word });
     if (data.type === 'finish') queueMicrotask(() => this.reply.played({ done: true }));
@@ -1683,10 +1677,10 @@ for (const source of ['page', 'model', 'explicit', 'delegation-first']) test(`on
     const second = delegateFrames[1];
     await playReply(second.id, 'second', 'It finished.');
     return { early, sent: second.text, captions: captions(), heard: heardFrames.map(frame => frame.said),
-      generated: told(({ channel }) => channel === 'speakable'), acks: hubAckFrames.map(frame => frame.speech) };
+      generated: told(({ channel }) => channel === 'speakable'), refused: hubAckFrames.filter(frame => frame.unspoken).length };
   `);
   assert.deepEqual(result, { early: '', sent: 'And the backup from yesterday?', captions: 'The printer is idle. It finished.',
-    heard: ['The printer is idle.', 'It finished.'], generated: [], acks: [true, true] });
+    heard: ['The printer is idle.', 'It finished.'], generated: [], refused: 0 });
 });
 
 test('a hand-off waits for the turn to sound ended and the transcript to settle, joining later speech under the newest delegation, or for the quiet', async () => {
@@ -3057,21 +3051,20 @@ test('word offsets drive captions, actions, displays and receipts through gaps a
     replyFromHub('item', 'b', ['Done.'], 5, { display: { markdown: 'Two' }, instructions: ['Direction.'] });
     await until(() => globalThis.hubAcks?.length === 2);
     const before = state();
-    speech('item', 'a', 'Please applaud.', { length: 1024, step: 2048 });
+    speech('item', 'a', 'Please');
     await until(() => captions());
     await new Promise(resolve => setTimeout(resolve, 200));
     const gap = state();
-    speech('item', 'a', '', { offset: 1024, length: 3072 });
-    speech('item', 'a', 'Now.', { part: 1, offset: 4096 });
+    speech('item', 'a', 'applaud. Now.');
     endSpeech('item', 'a');
     speech('item', 'b', 'Done.');
     endSpeech('item', 'b');
     const early = told().some(([, , , text]) => text === 'Direction.');
     await until(() => globalThis.heardFrames?.length === 2 && actions().length);
     await until(() => (globalThis.uploaded ?? []).some(turn => turn.text.includes('Done.')));
-    return { before, gap, early, after: state(), receipts: heardFrames, last: told().at(-1)[3], stored: uploaded.map(turn => turn.text).join('') };
+    return { before, gap, early, after: state(), receipts: heardFrames, dry: sessionEvents('speech-dry').length, last: told().at(-1)[3], stored: uploaded.map(turn => turn.text).join('') };
   `);
-  assert.deepEqual(result, { before: ['', [], null, 0], gap: ['Please', [], 'One', 0], early: false,
+  assert.deepEqual(result, { before: ['', [], null, 0], gap: ['Please', [], 'One', 0], early: false, dry: 1,
     stored: 'Please applaud. Now. Done.', after: ['Please applaud. Now. Done.', ['clap'], 'Two', 2], last: 'Direction.',
     receipts: [{ id: 'item', stamp: 'a', heard: 'spoken', said: 'Please applaud. Now.' },
       { id: 'item', stamp: 'b', heard: 'spoken', said: 'Done.' }] });
@@ -3081,14 +3074,14 @@ test('onset pauses the sample clock, confirmed input cancels active and queued s
   const result = await runWakePage(`
     replyFromHub('a', 'one', ['First. Later.']);
     replyFromHub('b', 'two', ['Queued.'], 5, { display: { markdown: 'Queued' } });
-    speech('a', 'one', 'First. Later.', { step: 14000, length: 16000 });
+    speech('a', 'one', 'First. Later.', { step: 14000 });
     await until(() => captions());
     turnTaps.at(-1).heard({ onset: 1 });
     await until(() => sessionEvents('barge-pause').length);
     await new Promise(resolve => setTimeout(resolve, 750));
     hear('Stop.');
     await until(() => globalThis.heardFrames?.length === 2);
-    speech('a', 'one', '', { offset: 16000, length: 12000 });
+    speech('a', 'one', 'Stale.');
     endSpeech('a', 'one');
     speech('b', 'two', 'Queued.');
     endSpeech('b', 'two');
@@ -3102,24 +3095,21 @@ test('onset pauses the sample clock, confirmed input cancels active and queued s
   ] });
 });
 
-test('speech errors and missing frames cannot adopt model speech or block the next reply', async () => {
+test('speech that will not decode and a failed stream cannot adopt model speech or block the next reply', async () => {
   const result = await runWakePage(`
     replyFromHub('a', 'bad', ['Lost.']);
     say('Lost.');
-    speech('other', 'bad', 'Wrong.');
-    speech('a', 'bad', 'Lost.', { offset: 1 });
+    relayFrame('speech', { id: 'a', stamp: 'bad', words: [], audio: btoa('not audio') });
     replyFromHub('b', 'failed', ['Failed.']);
     endSpeech('b', 'failed', 'error');
-    replyFromHub('d', 'changed', ['Hub.']);
-    speech('d', 'changed', 'Extra.');
     replyFromHub('c', 'ok', ['Recovered.']);
-    speech('wrong', 'ok', 'Unknown.');
+    speech('wrong', 'unknown', 'Unknown.');
     speech('c', 'ok', 'Recovered.');
     endSpeech('c', 'ok');
-    await until(() => globalThis.heardFrames?.length === 4);
+    await until(() => globalThis.heardFrames?.length === 3);
     return [captions(), heardFrames.map(frame => frame.heard)];
   `);
-  assert.deepEqual(result, ['Recovered.', ['dropped', 'dropped', 'dropped', 'spoken']]);
+  assert.deepEqual(result, ['Recovered.', ['dropped', 'dropped', 'spoken']]);
 });
 
 test('a call past 600 s of audio renews at the next quiet moment and appends nothing to the call it leaves', async () => {

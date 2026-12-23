@@ -4,18 +4,23 @@ import { FRAME, RATE, TURN } from './turn.js';
 class LivePlaybackProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.buffer = new PlaybackBuffer(sampleRate * 180, { recent: sampleRate * TURN.overMs / 1000, window: sampleRate * TURN.onsetFrames * FRAME / RATE, pause: Math.round(sampleRate * TURN.pauseMs / 1000), floor: 10 ** (TURN.echoDb / 20) });
+    this.buffer = new PlaybackBuffer({ recent: sampleRate * TURN.overMs / 1000, window: sampleRate * TURN.onsetFrames * FRAME / RATE, pause: Math.round(sampleRate * TURN.pauseMs / 1000), floor: 10 ** (TURN.echoDb / 20) });
     this.reset();
     this.quiet = null;
     this.port.onmessage = ({ data }) => {
       if (data.type === 'clear') this.reset();
       if (data.type === 'speech') {
+        if (this.dry) this.port.postMessage({ stamp: data.stamp, dry: Math.round(1000 * this.dry / sampleRate) });
+        this.dry = 0;
         this.stamp = data.stamp;
-        for (const word of data.words) this.words.push(word);
-        try { this.buffer.queue(data.samples, 1 / 32768); }
-        catch (error) { this.reset(); this.port.postMessage({ error: error.message }); }
+        const start = this.cursor + this.buffer.size;
+        for (const { word, at } of data.words) this.words.push({ word, start: start + Math.round(at * sampleRate) });
+        this.buffer.queue(data.samples);
       }
-      if (data.type === 'finish') this.finished = true;
+      if (data.type === 'finish') {
+        this.stamp = data.stamp;
+        this.finished = true;
+      }
       if (data.type === 'pause' && this.buffer.pause(data.level)) this.port.postMessage({ paused: true });
       if (data.type === 'quiet') {
         this.quiet = Math.round(sampleRate * data.ms / 1000);
@@ -27,15 +32,17 @@ class LivePlaybackProcessor extends AudioWorkletProcessor {
     this.buffer.clear();
     this.words = [];
     this.cursor = 0;
+    this.dry = 0;
     this.finished = false;
     this.stamp = null;
   }
-  process(inputs, outputs) {
+  process(inputs, [[output]]) {
     const paused = this.buffer.paused;
     const queued = this.buffer.size;
-    this.buffer.process([], outputs[0][0]);
+    this.buffer.process(output);
     this.cursor += queued - this.buffer.size;
-    while (this.words.length && this.words[0].start < this.cursor) {
+    if (this.cursor && !queued && !this.finished) this.dry += output.length;
+    while (this.words.length && (this.words[0].start < this.cursor || this.finished && !this.buffer.size)) {
       this.port.postMessage({ stamp: this.stamp, word: this.words.shift().word });
     }
     if (this.finished && !this.buffer.size) {

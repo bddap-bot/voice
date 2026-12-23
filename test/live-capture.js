@@ -11,7 +11,7 @@ export function recordedRows(rt) {
   });
 }
 
-export const hubFrames = (capture) => capture.frames.filter((frame) => frame.verb === 'hub').map((frame) => ({ at: frame.at, ...JSON.parse(frame.text.slice(4)) }));
+export const hubFrames = (capture) => capture.frames.filter((frame) => frame.verb === 'hub-end').map((frame) => ({ at: frame.at, ...JSON.parse(frame.text.slice(8)) }));
 
 // v3 events carry no ids: a hub reply is the speakable append addressed to its delegation (or, for a page-ended turn, to the session) with its text, and its ack is the same-addressed acknowledgement in send order.
 export function replySent(capture, ch, hub) {

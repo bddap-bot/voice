@@ -1,4 +1,3 @@
-import { audioDiagnostics } from './audio-diagnostics.js';
 export const RATE = 16000;
 export const CHUNK = 1280;
 export const WINDOW = 16;
@@ -147,7 +146,6 @@ export async function listenForWake(context, source, heard, model) {
 
 export async function startWakeSpotter(stream, heard, model) {
   const context = new AudioContext({ sampleRate: RATE });
-  audioDiagnostics()?.context(context, 'wake-context');
   const source = context.createMediaStreamSource(stream);
   const worker = await listenForWake(context, source, heard, model);
   if (context.state === 'suspended') for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => { if (context.state === 'suspended') context.resume(); }, { once: true });

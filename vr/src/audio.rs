@@ -40,7 +40,6 @@ pub const RATE: u32 = 48_000;
 const SILENT: f32 = 0.001;
 /// Keep enough speech queued for viseme lookahead during streaming.
 const DELAY: usize = (RATE as usize * 15) / 100;
-pub const CAPACITY: usize = RATE as usize * 180;
 /// The page's easing of the mouth toward its target, per frame at 60 fps.
 const MOUTH_EASING: f32 = 0.65;
 /// The page's analyser window for the mouth.

@@ -57,20 +57,20 @@
       {
         "at": 47167,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxVMM6crznTiqyuHdGNC\",\"commentary\":[\"The test beacon is amber.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-0\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxVMM6crznTiqyuHdGNC\",\"commentary\":[\"The test beacon is amber.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-0\"}"
       },
       {
         "at": 94170,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxW6x4dyG26cmgblKRIk\",\"commentary\":[\"The test beacon is violet.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-1\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxW6x4dyG26cmgblKRIk\",\"commentary\":[\"The test beacon is violet.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-1\"}"
       },
       {
         "at": 157594,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxX8qKMpGY6c4uuTj39c\",\"commentary\":[\"The test beacon is silver.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-2\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxX8qKMpGY6c4uuTj39c\",\"commentary\":[\"The test beacon is silver.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-2\"}"
       }
     ],
     "rt": [

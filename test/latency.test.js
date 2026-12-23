@@ -85,7 +85,7 @@ test('the README table is the one the checked-in run computes', () => {
 
 test('a hub reply is heard only when the model says one of its longer words before the next utterance', () => {
   const said = (at, text) => ({ ch: 0, at, dir: 'in', event: { type: 'output_transcript.added', item: { text } } });
-  const hub = (at, id, text) => ({ at, dir: 'in', verb: 'hub', text: `hub\n${JSON.stringify({ id, commentary: [text] })}` });
+  const hub = (at, id, text) => ({ at, dir: 'in', verb: 'hub-end', text: `hub-end\n${JSON.stringify({ id, commentary: [text] })}` });
   const capture = {
     frames: [hub(1000, 'turn_a', 'Noted.'), hub(5000, 'item_b', 'The printer is idle.'), hub(9000, 'turn_c', 'Noted.')],
     rt: [said(1500, ' Got it. Noted.'), said(5500, ' I will take a look.'), said(12500, ' Noted.')],

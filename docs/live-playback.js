@@ -1,4 +1,11 @@
-import { audioDiagnostics } from './audio-diagnostics.js';
+const RATE = 24000;
+
+export async function decodeSpeech(audio) {
+  const bytes = Uint8Array.from(atob(audio), (char) => char.charCodeAt(0));
+  const decoded = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(bytes.buffer);
+  return decoded.getChannelData(0).slice();
+}
+
 export class LivePlayback {
   constructor(onError, speaker = null, onPause = () => {}) {
     this.onError = onError;
@@ -8,13 +15,11 @@ export class LivePlayback {
     this.closed = false;
   }
   async attach() {
-    const context = this.context = new AudioContext({ sampleRate: 22050 });
-    audioDiagnostics()?.context(context, 'playback-context');
+    const context = this.context = new AudioContext({ sampleRate: RATE });
     await context.audioWorklet.addModule(new URL('./playback-worklet.js', import.meta.url));
     if (this.closed) return null;
     this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], numberOfInputs: 0 });
     this.node.port.onmessage = ({ data }) => {
-      if (data.error) this.onError(new Error(data.error));
       if ('paused' in data) this.onPause(data.paused);
       if (this.reply && data.stamp === this.reply.stamp) {
         const reply = this.reply;
@@ -46,25 +51,13 @@ export class LivePlayback {
       if (!this.closed && error.name !== 'NotAllowedError' && error.name !== 'AbortError') this.onError(error);
     });
   }
-  push(reply, { pcm, words, rate, offset, part }) {
-    if (rate !== this.context.sampleRate || offset !== reply.samples || !Array.isArray(words) ||
-        (words.length ? offset !== reply.wordEnd : part !== reply.expected[reply.next - 1]?.part)) throw new Error('Invalid speech sequence');
-    const bytes = Uint8Array.from(atob(pcm), c => c.charCodeAt(0));
-    const samples = new Int16Array(bytes.buffer);
-    if (!samples.length) throw new Error('Empty speech frame');
-    for (const { word, start, end } of words) {
-      const expected = reply.expected[reply.next++];
-      if (!expected || expected.part !== part || expected.word !== word || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) ||
-          start < Math.max(offset, reply.wordEnd) || end <= start) throw new Error('Invalid word timing');
-      reply.wordEnd = end;
-    }
-    reply.samples += samples.length;
-    if (reply.samples > reply.wordEnd) throw new Error('Missing word timing');
+  play(reply, { samples, words }) {
     this.reply = reply;
-    this.node.port.postMessage({ type: 'speech', stamp: reply.stamp, samples, words }, [bytes.buffer]);
+    this.node.port.postMessage({ type: 'speech', stamp: reply.stamp, samples, words }, [samples.buffer]);
   }
-  finish() {
-    this.node.port.postMessage({ type: 'finish' });
+  finish(reply) {
+    this.reply = reply;
+    this.node.port.postMessage({ type: 'finish', stamp: reply.stamp });
   }
   interrupt() {
     this.reply = null;

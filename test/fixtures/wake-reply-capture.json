@@ -464,8 +464,8 @@
       {
         "at": 32613,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxYIEnQYp7KN4IycOaoG\",\"commentary\":[\"The test beacon is amber.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-0\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxYIEnQYp7KN4IycOaoG\",\"commentary\":[\"The test beacon is amber.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-0\"}"
       },
       {
         "at": 88859,
@@ -476,8 +476,8 @@
       {
         "at": 105721,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxZTiHacPnmImHlLv5iu\",\"commentary\":[\"The test beacon is violet.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-1\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxZTiHacPnmImHlLv5iu\",\"commentary\":[\"The test beacon is violet.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-1\"}"
       },
       {
         "at": 143296,
@@ -488,8 +488,8 @@
       {
         "at": 156823,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxaIe9eTgNDAb3RHmeec\",\"commentary\":[\"The test beacon is silver.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-2\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxaIe9eTgNDAb3RHmeec\",\"commentary\":[\"The test beacon is silver.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-2\"}"
       },
       {
         "at": 190353,
@@ -500,8 +500,8 @@
       {
         "at": 204022,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxb3eueCIQo7h2kiD7TL\",\"commentary\":[\"The test beacon is crimson.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-3\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxb3eueCIQo7h2kiD7TL\",\"commentary\":[\"The test beacon is crimson.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-3\"}"
       },
       {
         "at": 235144,
@@ -512,8 +512,8 @@
       {
         "at": 248135,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxbmkwM5hrPASV2iEME8\",\"commentary\":[\"The test beacon is golden.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-4\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxbmkwM5hrPASV2iEME8\",\"commentary\":[\"The test beacon is golden.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-4\"}"
       },
       {
         "at": 279355,
@@ -524,8 +524,8 @@
       {
         "at": 293179,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxcUPx9MZ1uXMUMEmIhj\",\"commentary\":[\"The test beacon is indigo.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-5\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxcUPx9MZ1uXMUMEmIhj\",\"commentary\":[\"The test beacon is indigo.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-5\"}"
       },
       {
         "at": 340026,
@@ -536,8 +536,8 @@
       {
         "at": 354703,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxdUti2vwqF2xOasRr2y\",\"commentary\":[\"The test beacon is turquoise.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-6\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxdUti2vwqF2xOasRr2y\",\"commentary\":[\"The test beacon is turquoise.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-6\"}"
       },
       {
         "at": 398348,
@@ -548,8 +548,8 @@
       {
         "at": 416978,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxeSmal6A4lho7hmYlNm\",\"commentary\":[\"The test beacon is copper.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-7\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxeSmal6A4lho7hmYlNm\",\"commentary\":[\"The test beacon is copper.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-7\"}"
       },
       {
         "at": 472549,
@@ -560,8 +560,8 @@
       {
         "at": 489448,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxfejngwWDAGXdA9Uw9w\",\"commentary\":[\"The test beacon is magenta.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-8\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxfejngwWDAGXdA9Uw9w\",\"commentary\":[\"The test beacon is magenta.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-8\"}"
       },
       {
         "at": 532305,
@@ -572,8 +572,8 @@
       {
         "at": 547423,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxgae83SMPOdHwXSvcGx\",\"commentary\":[\"The test beacon is ivory.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-9\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxgae83SMPOdHwXSvcGx\",\"commentary\":[\"The test beacon is ivory.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-9\"}"
       },
       {
         "at": 582682,
@@ -584,8 +584,8 @@
       {
         "at": 596163,
         "dir": "in",
-        "verb": "hub",
-        "text": "hub\n{\"id\":\"item_EXxhNIzFEWWR5KyLJsyGv\",\"commentary\":[\"The test beacon is emerald.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-10\"}"
+        "verb": "hub-end",
+        "text": "hub-end\n{\"id\":\"item_EXxhNIzFEWWR5KyLJsyGv\",\"commentary\":[\"The test beacon is emerald.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"reply-10\"}"
       }
     ],
     "rt": [

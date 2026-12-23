@@ -16536,38 +16536,38 @@
     {
       "at": 113983,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_f7089370-2bbd-4530-9067-8f2e8c4e60f1\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398085340\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_f7089370-2bbd-4530-9067-8f2e8c4e60f1\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398085340\"}"
     },
     {
       "at": 130359,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"item_Evbdsj4aypNxVFekRFgn8\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398101720\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"item_Evbdsj4aypNxVFekRFgn8\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398101720\"}"
     },
     {
       "at": 144311,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_9ee4adf8-90f8-46fd-9210-da53ab52aaeb\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398115672\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_9ee4adf8-90f8-46fd-9210-da53ab52aaeb\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398115672\"}"
     },
     {
       "at": 152893,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_cf58d2f4-6211-4ba9-b84e-02325aaae4c6\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398124254\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_cf58d2f4-6211-4ba9-b84e-02325aaae4c6\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398124254\"}"
     },
     {
       "at": 161335,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_817225af-037b-4c31-b02e-041d81df2cc2\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398132696\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_817225af-037b-4c31-b02e-041d81df2cc2\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398132696\"}"
     },
     {
       "at": 170321,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_69eee007-4137-4a3e-b161-4e02b1215095\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398141681\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_69eee007-4137-4a3e-b161-4e02b1215095\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797398141681\"}"
     },
     {
       "at": 10111265,
@@ -16608,38 +16608,38 @@
     {
       "at": 10111371,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_cbf7e1d4-f79a-4600-963c-5dcbfd0e61df\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399354826\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_cbf7e1d4-f79a-4600-963c-5dcbfd0e61df\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399354826\"}"
     },
     {
       "at": 10126579,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_01d202c8-2103-4a04-ad87-bc077fee06f6\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399370034\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_01d202c8-2103-4a04-ad87-bc077fee06f6\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399370034\"}"
     },
     {
       "at": 10138767,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_c4fe2b99-3f97-44f7-8cbf-8c8c8227aebf\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399382222\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_c4fe2b99-3f97-44f7-8cbf-8c8c8227aebf\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399382222\"}"
     },
     {
       "at": 10147570,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_536caa7e-631b-48d2-bdba-e7fe90814390\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399391025\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_536caa7e-631b-48d2-bdba-e7fe90814390\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399391025\"}"
     },
     {
       "at": 10157923,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_d0b3e064-e6b4-472c-802d-a37361c9d7d7\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399401378\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_d0b3e064-e6b4-472c-802d-a37361c9d7d7\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399401378\"}"
     },
     {
       "at": 10166496,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_c2b55f57-484b-4cfe-b73b-f8e293973494\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399409951\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_c2b55f57-484b-4cfe-b73b-f8e293973494\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399409951\"}"
     },
     {
       "at": 20127687,
@@ -16680,38 +16680,38 @@
     {
       "at": 20127860,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_5359bde1-85c3-4d31-9595-3dac1ceb4457\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399758914\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_5359bde1-85c3-4d31-9595-3dac1ceb4457\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399758914\"}"
     },
     {
       "at": 20147340,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_c1762201-4ef3-479c-a8b2-13ceb7e54ec6\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399778395\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_c1762201-4ef3-479c-a8b2-13ceb7e54ec6\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399778395\"}"
     },
     {
       "at": 20161220,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_0121ae52-73ac-44c6-a18c-e5b8b9cb3c5a\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399792275\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_0121ae52-73ac-44c6-a18c-e5b8b9cb3c5a\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399792275\"}"
     },
     {
       "at": 20169945,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_44d0d6ff-d4ca-48e2-895a-911c5a0eca9c\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399801000\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_44d0d6ff-d4ca-48e2-895a-911c5a0eca9c\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399801000\"}"
     },
     {
       "at": 20178307,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_ff190bec-2925-45fb-a5bd-f7686813f634\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399809362\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_ff190bec-2925-45fb-a5bd-f7686813f634\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399809362\"}"
     },
     {
       "at": 20186970,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_9dd2802d-9507-4406-a803-541ede66cf50\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399818025\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_9dd2802d-9507-4406-a803-541ede66cf50\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797399818025\"}"
     },
     {
       "at": 30137365,
@@ -16752,38 +16752,38 @@
     {
       "at": 30137456,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_6d47e888-d434-4abb-9549-964ab9dd4230\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400018806\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_6d47e888-d434-4abb-9549-964ab9dd4230\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400018806\"}"
     },
     {
       "at": 30152320,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_d50f8cc9-1ac6-4742-8424-5fcf39628ddd\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400033671\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_d50f8cc9-1ac6-4742-8424-5fcf39628ddd\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400033671\"}"
     },
     {
       "at": 30167236,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_2abcd75e-2642-4845-9688-9378ebdae9ba\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400048587\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_2abcd75e-2642-4845-9688-9378ebdae9ba\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400048587\"}"
     },
     {
       "at": 30175957,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_40ba01af-33fd-447e-9424-b092e9779775\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400057308\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_40ba01af-33fd-447e-9424-b092e9779775\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400057308\"}"
     },
     {
       "at": 30184003,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_e4481fca-3523-4eea-9306-0025d9f2f17a\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400065354\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_e4481fca-3523-4eea-9306-0025d9f2f17a\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400065354\"}"
     },
     {
       "at": 30192252,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_48ced335-eba0-402d-b636-d2dbb2c2c6fe\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400073603\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_48ced335-eba0-402d-b636-d2dbb2c2c6fe\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400073603\"}"
     },
     {
       "at": 40128546,
@@ -16830,44 +16830,44 @@
     {
       "at": 40128672,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_65982b4d-63ce-43d1-856d-34db02d1ea44\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400267350\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_65982b4d-63ce-43d1-856d-34db02d1ea44\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400267350\"}"
     },
     {
       "at": 40142161,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_2c714117-3967-4083-9955-2427b7bb32c7\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400280840\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_2c714117-3967-4083-9955-2427b7bb32c7\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400280840\"}"
     },
     {
       "at": 40142767,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_4e39ea54-4a53-4ca9-a904-2a63af7ff291\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400281446\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_4e39ea54-4a53-4ca9-a904-2a63af7ff291\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400281446\"}"
     },
     {
       "at": 40156695,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_53d12bcf-4fa6-4b6b-bdbf-f52fd0ed9827\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400295374\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_53d12bcf-4fa6-4b6b-bdbf-f52fd0ed9827\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400295374\"}"
     },
     {
       "at": 40165173,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_d420d28e-523d-4aec-84ef-3b7de9e7cbe5\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400303852\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_d420d28e-523d-4aec-84ef-3b7de9e7cbe5\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400303852\"}"
     },
     {
       "at": 40173527,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_5a42c515-d875-4dd5-a671-75c75c31c2f9\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400312206\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_5a42c515-d875-4dd5-a671-75c75c31c2f9\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400312206\"}"
     },
     {
       "at": 40182002,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_04eb299f-d58c-43d9-b467-678f51fc4acf\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400320681\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_04eb299f-d58c-43d9-b467-678f51fc4acf\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400320681\"}"
     },
     {
       "at": 50128192,
@@ -16908,38 +16908,38 @@
     {
       "at": 50128192,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_6aa3fef5-d70a-4641-8bfd-1b45d253ae5c\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400968810\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_6aa3fef5-d70a-4641-8bfd-1b45d253ae5c\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400968810\"}"
     },
     {
       "at": 50147706,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_20a94e37-5782-4e74-9473-a35bf35847b1\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400988324\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_20a94e37-5782-4e74-9473-a35bf35847b1\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797400988324\"}"
     },
     {
       "at": 50162024,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_6a842cd3-6e4e-45fa-a124-5c9c0bdc16ea\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401002642\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_6a842cd3-6e4e-45fa-a124-5c9c0bdc16ea\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401002642\"}"
     },
     {
       "at": 50170752,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_270cdc86-cc73-4c60-9ce2-a59b0ca0a929\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401011370\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_270cdc86-cc73-4c60-9ce2-a59b0ca0a929\",\"commentary\":[\"The garden report is long this week. The tomatoes came in early and the vines are heavy with fruit, the basil bolted in the heat and has gone to seed, the squash has climbed over the north fence into the next yard, the beans need picking every second day, the compost pile is warm again after the rain, and the apple tree has dropped half its crop onto the path, so the wasps have found it.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401011370\"}"
     },
     {
       "at": 50179417,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_0beea9e6-fec1-426d-b5a4-d99421207718\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401020035\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_0beea9e6-fec1-426d-b5a4-d99421207718\",\"commentary\":[\"Noted.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401020035\"}"
     },
     {
       "at": 50188141,
       "dir": "in",
-      "verb": "hub",
-      "text": "hub\n{\"id\":\"turn_3c4bd36b-440b-4568-b002-e44379d35fa0\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401028759\"}"
+      "verb": "hub-end",
+      "text": "hub-end\n{\"id\":\"turn_3c4bd36b-440b-4568-b002-e44379d35fa0\",\"commentary\":[\"The weather report for the week: rain on Monday morning clearing by noon, a dry and windy Tuesday, fog on Wednesday until ten, then three warm days in a row with afternoon thunderstorms likely on Friday, and a cold front on Sunday that brings the first frost of the season to the low fields.\"],\"instructions\":[],\"timing_ms\":0,\"stamp\":\"auto-1797401028759\"}"
     }
   ],
   "said": [

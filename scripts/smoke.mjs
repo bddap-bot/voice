@@ -1,3 +1,4 @@
+import { speechFrame } from '../test/speech-fixture.js';
 import { execFile } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { HANG_MS, chromiumExecutable, launchChromium, livePageArgs, openPage } from './chromium.mjs';
@@ -42,6 +43,7 @@ const mockWasm = `
 const enc = new TextEncoder(); const dec = new TextDecoder(); const queue = [enc.encode('{"ok":true}')]; const waiting = [];
 const push = (value) => { const resolve = waiting.shift(); if (resolve) resolve(value); else queue.push(value); };
 export default async function wbgInit() {} export async function init() {} export async function connect() {}
+${speechFrame}
 export async function recv() { if (queue.length) return queue.shift(); return new Promise((resolve) => waiting.push(resolve)); }
 export async function send_only(bytes) {
   const value = dec.decode(bytes);
@@ -52,12 +54,10 @@ export async function send_only(bytes) {
   else if (value.startsWith('puppet-select\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('puppet-selected\\n'+JSON.stringify({id:request.id}))); }
   else if (value === 'wake-model') push(enc.encode('wake-model-none'));
   else if (value.startsWith('offer\\n')) { const offer=JSON.parse(value.slice(6)); push(enc.encode('answer\\n'+JSON.stringify({offer_id:offer.id,sdp:'answer',context_turns:20}))); }
-  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('hub\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
+  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('hub-end\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
   else if (value.startsWith('hub-ack\\n')) {
-    const { id, stamp, speech } = JSON.parse(value.slice(8));
-    if (!speech) throw new Error('fixture missing speech request');
-    const words = 'The fixture is complete.'.split(' ').map((word, i) => ({ word, start: i * 256, end: (i + 1) * 256 }));
-    push(enc.encode('speech\\n' + JSON.stringify({ id, stamp, rate: 22050, part: 0, offset: 0, words, pcm: btoa('\\0'.repeat(2048)) })));
+    const { id, stamp } = JSON.parse(value.slice(8));
+    push(enc.encode(speechFrame(id, stamp, 'The fixture is complete.', { level: 0 })));
     push(enc.encode('speech-end\\n' + JSON.stringify({ id, stamp, status: 'complete' })));
   }
   else if (value.startsWith('hub-heard\\n')) globalThis.__smokeReceipt = JSON.parse(value.slice(10));

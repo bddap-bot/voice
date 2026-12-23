@@ -18,14 +18,14 @@ let pumping = false;
 export async function recv() {
   if (!pumping) {
     pumping = true;
-    (async () => { for (;;) { const value = await mod.recv(); globalThis.__relayAt = Date.now(); if (value instanceof Uint8Array) keep('in', value, ['answer', 'offer-error', 'hub', 'hub-end', 'hub-error', 'error'], 16384); deliver(value); } })();
+    (async () => { for (;;) { const value = await mod.recv(); globalThis.__relayAt = Date.now(); if (value instanceof Uint8Array) keep('in', value, ['answer', 'offer-error', 'hub-end', 'hub-error', 'error'], 16384); deliver(value); } })();
   }
   return queue.length ? queue.shift() : new Promise((resolve) => { waiting = resolve; });
 }
 globalThis.__deliverHubReply = (reply, stamp, instructions = []) => {
   const request = globalThis.__lastHubRequest;
-  const value = enc.encode('hub\n' + JSON.stringify({ id: request?.id ?? stamp, commentary: [reply], instructions, timing_ms: 0, stamp }));
-  keep('in', value, ['hub'], 16384);
+  const value = enc.encode('hub-end\n' + JSON.stringify({ id: request?.id ?? stamp, commentary: [reply], instructions, timing_ms: 0, stamp }));
+  keep('in', value, ['hub-end'], 16384);
   deliver(value);
 };
 export async function send_only(bytes) {

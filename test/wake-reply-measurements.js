@@ -30,7 +30,7 @@ export function recordedFixture({ replies, capture }) {
     signOff: SIGN_OFF,
     capture: {
       marks: capture.marks,
-      frames: capture.frames.filter(({ dir, verb }) => verb === 'hub' || (dir === 'out' && verb === 'offer')).map((frame) => frame.verb === 'offer' ? { ...frame, text: offer(frame.text) } : frame),
+      frames: capture.frames.filter(({ dir, verb }) => verb === 'hub-end' || (dir === 'out' && verb === 'offer')).map((frame) => frame.verb === 'offer' ? { ...frame, text: offer(frame.text) } : frame),
       rt: recordedRows(capture.rt),
     },
   };

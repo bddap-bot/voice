@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
-use avatar_core::model::SourceFormat;
+use avatar_core::model::{BlendFactor, SourceFormat};
 use serde_json::Value;
 
 pub mod arms;
 pub mod expressions;
+pub mod look;
 pub mod material_records;
 pub mod menu_records;
 pub mod particle_records;
@@ -24,7 +25,7 @@ pub struct Image {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Alpha {
     Opaque,
-    Cutout(f32),
+    Cutout,
     Blend,
 }
 
@@ -48,9 +49,10 @@ pub struct Outline {
     pub width_image: Option<usize>,
     pub color: [f32; 3],
     pub lighting_mix: f32,
-    /// The width image is a looks outline layer: its RGB the hull's flat-lit colour, its alpha the width, rather than
-    /// MToon's width in green under `color`.
-    pub layered: bool,
+    /// An image of the looks drawn in place of MToon's colour and width: its RGB the hull's flat-lit colour under `color`, its alpha the width.
+    pub layer: Option<usize>,
+    /// How far the albedo tints a layer's colour.
+    pub tint: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +62,10 @@ pub struct Material {
     pub shade: [f32; 3],
     pub shade_image: Option<usize>,
     pub alpha: Alpha,
+    /// The alpha below which a cutout or a blended surface is not drawn.
+    pub cutoff: f32,
+    /// Whether its cutoff is ever above zero.
+    pub discards: bool,
     /// Poiyomi's alpha modifier, which it adds before its cutoff and blend read the alpha.
     pub alpha_add: f32,
     pub depth_write: bool,
@@ -69,22 +75,12 @@ pub struct Material {
     pub equalization: f32,
     pub queue: i32,
     pub outline: Option<Outline>,
-    /// The look it draws from its record, in place of the one the atlas index names.
-    pub own: Option<OwnLook>,
-    /// Its own lilToon shade layers, drawn in place of the looks' shades.
-    pub shades: Option<material_records::Shades>,
-}
-
-/// A material's own look: its entry in the model's looks and, over the material's UV, its emission map, its matcap
-/// masks, its Reflections & Specular map and its cube map mask and ambient occlusion (each white where none), each an
-/// image of the model.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OwnLook {
-    pub look: usize,
-    pub emission: Option<usize>,
-    pub matcap_mask: Option<usize>,
-    pub brdf_map: Option<usize>,
-    pub module_masks: Option<usize>,
+    /// How a blended one lays its colour over what is behind it.
+    pub blend: (BlendFactor, BlendFactor),
+    pub look: Box<look::Look>,
+    /// Each of `look::Map`'s textures it has, an image of the looks.
+    pub maps: [Option<usize>; look::MAPS],
+    pub features: look::Features,
 }
 
 struct Node {
@@ -115,7 +111,8 @@ struct Primitive {
     positions: Vec<Vec3>,
     normals: Vec<Vec3>,
     uvs: Vec<Vec2>,
-    coat_uvs: Option<Vec<Vec2>>,
+    /// Each vertex's place in the tangent space and its UV tile, as `Vertex::frame`.
+    frames: Vec<u32>,
     joints: Vec<[usize; 4]>,
     weights: Vec<[f32; 4]>,
     indices: Vec<u32>,
@@ -281,8 +278,10 @@ pub struct Model {
     pub spreads: bool,
     /// An exporter file's expression menu, whose parameters the core's evaluator holds.
     pub controls: Option<menu_records::Controls>,
-    /// An exporter file's looks, each material's own, which its materials name by `Material::look`.
-    pub looks: Option<expressions::Looks>,
+    /// The textures an exporter file's looks draw.
+    pub looks: material_records::Looks,
+    /// Each material a clip puts in a renderer's slot, by the renderer's node and the slot.
+    swaps: Vec<(usize, usize, usize)>,
     /// An exporter file, or a VRM file through the core's VRM importer, whose renderers the core's evaluator shows and hides: every one is
     /// drawn switchable.
     pub exporter: bool,
@@ -308,7 +307,9 @@ pub struct Vertex {
     pub uv: [f32; 2],
     pub joints: [u16; 4],
     pub weights: [f32; 4],
-    pub surface: u32,
+    /// The tangent and the UV tile: bit 0 has a tangent, bit 1 its bitangent's sign, 12 bits each of its octahedral
+    /// x and y, then the second UV's tile in Unity's UV plus one, zero past the four by four a Poiyomi material discards.
+    pub frame: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -317,79 +318,10 @@ pub struct Draw {
     pub count: u32,
     pub material: usize,
     pub switched: Option<usize>,
-    /// What the looks whose cells its triangles' UVs reach draw: only such draws pay for each feature.
-    pub features: Features,
-}
-
-/// Which of the looks' shading features some look draws. A pipeline is compiled for one, dropping the rest.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct Features {
-    /// A bit per decal slot a look lays a decal in.
-    pub decals: u32,
-    /// A bit per matcap slot a look draws.
-    pub matcaps: u32,
-    pub shadow: bool,
-    pub second_shadow: bool,
-    pub rim: bool,
-    pub rim_shade: bool,
-    pub emission: bool,
-    pub audio_link: bool,
-    pub flat: bool,
-    pub ramp: bool,
-    pub multilayer: bool,
-    pub coat: bool,
-    pub brdf: bool,
-    pub cube_map: bool,
-}
-
-impl Features {
-    pub fn of(look: &expressions::Look) -> Features {
-        let shadow = match &look.lighting {
-            expressions::Lighting::Flat { shadow, .. } => shadow.as_ref(),
-            expressions::Lighting::Lit { .. } | expressions::Lighting::Multilayer { .. } => None,
-        };
-        let slots = |present: [bool; 4]| present.iter().enumerate().fold(0, |bits, (slot, &on)| bits | (on as u32) << slot);
-        Features {
-            decals: slots(look.decals.each_ref().map(Option::is_some)),
-            matcaps: slots(look.matcaps.each_ref().map(Option::is_some)),
-            shadow: shadow.is_some(),
-            second_shadow: shadow.is_some_and(|shadow| shadow.second.is_some()),
-            rim: look.rim.is_some(),
-            rim_shade: look.rim_shade.is_some(),
-            emission: look.emission.is_some(),
-            audio_link: look.audio_link.is_some(),
-            flat: matches!(look.lighting, expressions::Lighting::Flat { .. }),
-            ramp: matches!(&look.lighting, expressions::Lighting::Lit { ramp: Some(ramp), .. } if ramp.len() >= 2),
-            multilayer: matches!(look.lighting, expressions::Lighting::Multilayer { .. }),
-            coat: look.clearcoat.is_some(),
-            brdf: look.brdf.is_some(),
-            cube_map: look.cube_map.is_some(),
-        }
-    }
-
-}
-
-impl std::ops::BitOr for Features {
-    type Output = Features;
-
-    fn bitor(self, other: Features) -> Features {
-        Features {
-            decals: self.decals | other.decals,
-            matcaps: self.matcaps | other.matcaps,
-            shadow: self.shadow || other.shadow,
-            second_shadow: self.second_shadow || other.second_shadow,
-            rim: self.rim || other.rim,
-            rim_shade: self.rim_shade || other.rim_shade,
-            emission: self.emission || other.emission,
-            audio_link: self.audio_link || other.audio_link,
-            flat: self.flat || other.flat,
-            ramp: self.ramp || other.ramp,
-            multilayer: self.multilayer || other.multilayer,
-            coat: self.coat || other.coat,
-            brdf: self.brdf || other.brdf,
-            cube_map: self.cube_map || other.cube_map,
-        }
-    }
+    /// The renderer's slot a clip puts other materials in, by its node and number: drawn only while `material` is there.
+    pub slot: Option<(usize, usize)>,
+    /// Where a blended draw is sorted from: a joint and a point it carries.
+    pub centre: Option<(u16, Vec3)>,
 }
 
 struct Delta {
@@ -410,30 +342,8 @@ struct Morph {
 const UNSEEN_MOVE: f32 = 1e-4;
 const UNSEEN_TURN: f32 = 1e-3;
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Surface {
-    pub hue: [f32; 4],
-    pub color: [f32; 4],
-    /// The tone, at rest (1, 0, 0, 1): Poiyomi's gamma, saturation and brightness offsets under the hue mask's alpha,
-    /// blue and green, lilToon's saturation scale under its red, as lilToon's own mask is.
-    pub tone: [f32; 4],
-    /// Each animated look field's value by slot, a row per field the shader names from `DECAL` to `BRIGHTNESS`; the
-    /// material's own where its bit in `animated` (row * 4 + slot) is clear.
-    pub look: [[f32; 4]; LOOK_FIELDS],
-    pub animated: [u32; 4],
-}
-
-const LOOK_FIELDS: usize = 18;
-
-impl Default for Surface {
-    fn default() -> Self { Self { hue: [0.0; 4], color: [1.0, 1.0, 1.0, 0.0], tone: [1.0, 0.0, 0.0, 1.0], look: [[0.0; 4]; LOOK_FIELDS], animated: [0; 4] } }
-}
-
 pub struct Skinned {
     pub vertices: Vec<Vertex>,
-    /// Each vertex's second UV, empty unless a draw is coated.
-    pub coat_uvs: Vec<[f32; 2]>,
     pub indices: Vec<u32>,
     pub draws: Vec<Draw>,
     joints: Vec<(usize, Mat4)>,
@@ -443,7 +353,6 @@ pub struct Skinned {
     stamps: Vec<u32>,
     stamp: u32,
     spans: HashMap<usize, std::ops::Range<usize>>,
-    pub surfaces: Vec<Surface>,
 }
 
 #[derive(Clone, Default)]
@@ -678,10 +587,6 @@ pub fn bone_one(name: &str) -> String {
     name.replace("ThumbProximal", "ThumbMetacarpal").replace("ThumbIntermediate", "ThumbProximal")
 }
 
-pub fn linear_to_srgb(value: f32) -> f32 {
-    if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
-}
-
 pub fn srgb_to_linear(value: f32) -> f32 {
     if value <= 0.04045 {
         value / 12.92
@@ -828,7 +733,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
     let base = floats(&pbr["baseColorFactor"], [1.0; 4]);
     let base_image = document.texture_image(&pbr["baseColorTexture"]["index"]);
     let alpha = match material["alphaMode"].as_str() {
-        Some("MASK") => Alpha::Cutout(number(&material["alphaCutoff"], 0.5)),
+        Some("MASK") => Alpha::Cutout,
         Some("BLEND") => Alpha::Blend,
         _ => Alpha::Opaque,
     };
@@ -838,7 +743,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
     let depth_write = alpha != Alpha::Blend || toon["transparentWithZWrite"].as_bool() == Some(true) || material["extras"]["depthWrite"].as_bool() == Some(true);
     let queue = match alpha {
         Alpha::Opaque => 2000,
-        Alpha::Cutout(_) => 2450,
+        Alpha::Cutout => 2450,
         Alpha::Blend => (if depth_write { 2501 } else { 3000 }) + toon["renderQueueOffsetNumber"].as_i64().unwrap_or(0) as i32,
     };
     let width = match toon["outlineWidthMode"].as_str() {
@@ -858,6 +763,8 @@ fn material_one(document: &Document, material: &Value) -> Material {
         shade: if lit { [base[0] * unlit, base[1] * unlit, base[2] * unlit] } else { floats(&toon["shadeColorFactor"], [0.0; 3]) },
         shade_image: if lit { base_image } else { document.texture_image(&toon["shadeMultiplyTexture"]["index"]) },
         alpha,
+        cutoff: if alpha == Alpha::Cutout { number(&material["alphaCutoff"], 0.5) } else { 0.0 },
+        discards: alpha == Alpha::Cutout,
         alpha_add: 0.0,
         depth_write,
         cull: if material["doubleSided"].as_bool() == Some(true) { Cull::None } else { Cull::Back },
@@ -871,10 +778,13 @@ fn material_one(document: &Document, material: &Value) -> Material {
             width_image: document.texture_image(&toon["outlineWidthMultiplyTexture"]["index"]),
             color: floats(&toon["outlineColorFactor"], [0.0; 3]),
             lighting_mix: number(&toon["outlineLightingMixFactor"], 1.0),
-            layered: false,
+            layer: None,
+            tint: 0.0,
         }),
-        own: None,
-        shades: None,
+        blend: (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha),
+        look: Box::new(look::Look::plain()),
+        maps: [None; look::MAPS],
+        features: look::Features::default(),
     }
 }
 
@@ -894,50 +804,47 @@ fn particle_mesh(meshes: &[Mesh], mesh: usize) -> Option<Value> {
     Some(serde_json::json!({"positions": positions, "uvs": uvs, "indices": indices}))
 }
 
-/// An exporter file's material: its base colour, alpha, cull, depth and queue from its record, the glTF fallback's
-/// colour where the record's shader declares none.
+/// An exporter file's material as its record holds it still: its main texture and pipeline state, the glTF fallback's
+/// colour and texture where the record's shader declares none.
 fn material_record(document: &Document, material: &Value, record: &avatar_core::model::Material) -> Material {
-    use avatar_core::model::{BlendFactor, MaterialProperty};
+    use avatar_core::model::{MaterialProperty, ShaderFamily};
     let fallback = material_one(document, material);
-    // Unity hands a shader its colour properties converted from sRGB in a linear-space project, as VRChat's are.
-    let base = match record.declared.get("_Color") {
-        Some(MaterialProperty::Color(color)) => [srgb_to_linear(color[0]), srgb_to_linear(color[1]), srgb_to_linear(color[2]), color[3]],
-        _ => fallback.base,
+    let texture = |name: &str| match record.property(name) {
+        Some(MaterialProperty::Texture(texture)) => texture.texture.and_then(|texture| document.texture_image(&Value::from(texture.0))),
+        _ => None,
     };
     let base_image = match record.declared.get("_MainTex") {
-        Some(MaterialProperty::Texture(texture)) => texture.texture.and_then(|texture| document.texture_image(&Value::from(texture.0))),
+        Some(MaterialProperty::Texture(_)) => texture("_MainTex"),
         _ => fallback.base_image,
     };
-    let blends = record.blend.as_ref().is_some_and(|blend| (blend.src_color, blend.dst_color) != (BlendFactor::One, BlendFactor::Zero));
-    let cutoff = match record.declared.get("_Cutoff") {
-        Some(MaterialProperty::Float(cutoff)) => *cutoff,
-        _ => 0.5,
-    };
-    let alpha = if blends {
+    let blend = record.blend.as_ref().map(|blend| (blend.src_color, blend.dst_color)).filter(|&factors| factors != (BlendFactor::One, BlendFactor::Zero));
+    let alpha = if blend.is_some() {
         Alpha::Blend
     } else if (2450..2500).contains(&record.render_queue) || record.keywords.iter().any(|keyword| keyword == "_ALPHATEST_ON") {
-        Alpha::Cutout(cutoff)
+        Alpha::Cutout
     } else {
         Alpha::Opaque
-    };
-    let alpha_add = match record.resolve("_AlphaMod") {
-        Some((_, MaterialProperty::Float(add))) if matches!(record.shader, avatar_core::model::ShaderFamily::Poiyomi) => *add,
-        _ => 0.0,
     };
     let cull = match record.cull {
         avatar_core::model::Cull::Off => Cull::None,
         avatar_core::model::Cull::Back => Cull::Back,
         avatar_core::model::Cull::Front => Cull::Front,
     };
-    let drawn = Material { base, base_image, shade: [0.0; 3], shade_image: base_image, alpha, alpha_add, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, ..fallback };
-    match record.shader {
-        avatar_core::model::ShaderFamily::Mtoon => mtoon(document, record, drawn),
-        _ => drawn,
+    let still = Material { base_image, shade: [0.0; 3], shade_image: base_image, alpha, depth_write: record.depth_write, cull, queue: record.render_queue, outline: None, blend: blend.unwrap_or(fallback.blend), discards: alpha == Alpha::Cutout, ..fallback };
+    if record.shader != ShaderFamily::Mtoon {
+        return still;
     }
+    let first = record.version.as_deref() == Some("0.x");
+    let mut still = Material { shade_image: texture(if first { "_ShadeTexture" } else { "_ShadeTex" }), ..mtoon(record, still) };
+    if let Some(outline) = &mut still.outline {
+        outline.width_image = texture(if first { "_OutlineWidthTexture" } else { "_OutlineWidthTex" });
+    }
+    still
 }
 
-/// An MToon record's shade and outline: VRM 1.0's `VRM10/MToon10` properties, or the `VRM/MToon` ones a VRM 0.x file saved.
-fn mtoon(document: &Document, record: &avatar_core::model::Material, material: Material) -> Material {
+/// `still` under an MToon record's shade and outline numbers: VRM 1.0's `VRM10/MToon10` properties, or the `VRM/MToon`
+/// ones a VRM 0.x file saved.
+fn mtoon(record: &avatar_core::model::Material, still: Material) -> Material {
     use avatar_core::model::MaterialProperty;
     let float = |name: &str, fallback: f32| match record.property(name) {
         Some(MaterialProperty::Float(value)) => *value,
@@ -948,51 +855,42 @@ fn mtoon(document: &Document, record: &avatar_core::model::Material, material: M
         Some(MaterialProperty::Color(colour)) => [0, 1, 2].map(|at| srgb_to_linear(colour[at])),
         _ => fallback,
     };
-    let texture = |name: &str| match record.property(name) {
-        Some(MaterialProperty::Texture(texture)) => texture.texture.and_then(|texture| document.texture_image(&Value::from(texture.0))),
-        _ => None,
-    };
-    let width = match float("_OutlineWidthMode", 0.0) as i32 {
+    let first = record.version.as_deref() == Some("0.x");
+    let width_image = still.outline.as_ref().and_then(|outline| outline.width_image);
+    let outline = match float("_OutlineWidthMode", 0.0) as i32 {
         1 => Some(OutlineWidth::World),
         2 => Some(OutlineWidth::Screen),
         _ => None,
-    };
-    if record.version.as_deref() == Some("0.x") {
+    }
+    .map(|width| Outline {
+        width,
+        factor: float("_OutlineWidth", 0.0) * if first { 0.01 } else { 1.0 },
+        width_image,
+        color: colour("_OutlineColor", [0.0; 3]),
+        lighting_mix: if first && float("_OutlineColorMode", 0.0) as i32 != 1 { 0.0 } else { float("_OutlineLightingMix", 1.0) },
+        layer: None,
+        tint: 0.0,
+    });
+    if first {
         let shade_shift = float("_ShadeShift", 0.0);
         let shading_toony = shade_shift.mul_add(0.5, 0.5) * (1.0 - float("_ShadeToony", 0.9)) + float("_ShadeToony", 0.9);
-        return Material {
-            shade: colour("_ShadeColor", [1.0; 3]),
-            shade_image: texture("_ShadeTexture"),
-            shading_shift: -shade_shift - (1.0 - shading_toony),
-            shading_toony,
-            equalization: 1.0 - float("_IndirectLightIntensity", 0.1),
-            outline: width.map(|width| Outline {
-                width,
-                factor: 0.01 * float("_OutlineWidth", 0.0),
-                width_image: texture("_OutlineWidthTexture"),
-                color: colour("_OutlineColor", [0.0; 3]),
-                lighting_mix: if float("_OutlineColorMode", 0.0) as i32 == 1 { float("_OutlineLightingMix", 1.0) } else { 0.0 },
-                layered: false,
-            }),
-            ..material
-        };
+        return Material { shade: colour("_ShadeColor", [1.0; 3]), shading_shift: -shade_shift - (1.0 - shading_toony), shading_toony, equalization: 1.0 - float("_IndirectLightIntensity", 0.1), outline, ..still };
     }
-    Material {
-        shade: colour("_ShadeColor", [0.0; 3]),
-        shade_image: texture("_ShadeTex"),
-        shading_shift: float("_ShadingShiftFactor", 0.0),
-        shading_toony: float("_ShadingToonyFactor", 0.9),
-        equalization: float("_GiEqualization", 0.9),
-        outline: width.map(|width| Outline {
-            width,
-            factor: float("_OutlineWidth", 0.0),
-            width_image: texture("_OutlineWidthTex"),
-            color: colour("_OutlineColor", [0.0; 3]),
-            lighting_mix: float("_OutlineLightingMix", 1.0),
-            layered: false,
-        }),
-        ..material
-    }
+    Material { shade: colour("_ShadeColor", [0.0; 3]), shading_shift: float("_ShadingShiftFactor", 0.0), shading_toony: float("_ShadingToonyFactor", 0.9), equalization: float("_GiEqualization", 0.9), outline, ..still }
+}
+
+/// `Vertex::frame` of a tangent, its bitangent's sign last, and a second UV.
+fn frame(tangent: Option<[f32; 4]>, second: Vec2) -> u32 {
+    let tangent = tangent.map(|[x, y, z, sign]| (Vec3::new(x, y, z).normalize_or_zero(), sign)).filter(|(tangent, _)| *tangent != Vec3::ZERO).map_or(0, |(tangent, sign)| {
+        let flat = tangent / (tangent.x.abs() + tangent.y.abs() + tangent.z.abs());
+        let folded = if flat.z < 0.0 { (1.0 - Vec2::new(flat.y, flat.x).abs()) * Vec2::new(1f32.copysign(flat.x), 1f32.copysign(flat.y)) } else { flat.truncate() };
+        let [x, y] = folded.to_array().map(|at| ((at + 1.0) * 2047.5).round() as u32);
+        1 | ((sign < 0.0) as u32) << 1 | x << 2 | y << 14
+    });
+    // glTF's V runs down from the top of Unity's.
+    let (column, row) = (second.x.floor(), (1.0 - second.y).floor());
+    let tile = if (0.0..4.0).contains(&column) && (0.0..4.0).contains(&row) { row as u32 * 4 + column as u32 + 1 } else { 0 };
+    tangent | tile << 26
 }
 
 fn is_vrm(json: &Value) -> bool {
@@ -1121,7 +1019,8 @@ impl Model {
                             Some(accessor) => document.vec2s(accessor)?,
                             None => vec![Vec2::ZERO; count],
                         };
-                        let coat_uvs = index(&attributes["TEXCOORD_1"]).map(|accessor| document.vec2s(accessor)).transpose()?;
+                        let second_uvs = index(&attributes["TEXCOORD_1"]).map(|accessor| document.vec2s(accessor)).transpose()?;
+                        let tangents = index(&attributes["TANGENT"]).map(|accessor| document.accessor(accessor)).transpose()?.map(|(values, _)| values);
                         let joints = match index(&attributes["JOINTS_0"]) {
                             Some(accessor) => document.accessor(accessor)?.0.chunks_exact(4).map(|v| std::array::from_fn(|i| v[i] as usize)).collect(),
                             None => Vec::new(),
@@ -1134,9 +1033,11 @@ impl Model {
                             Some(accessor) => document.accessor(accessor)?.0.into_iter().map(|value| value as u32).collect(),
                             None => (0..count as u32).collect(),
                         };
-                        if indices.iter().any(|&vertex| vertex as usize >= count) || normals.as_ref().is_some_and(|normals| normals.len() != count) || uvs.len() != count || coat_uvs.as_ref().is_some_and(|coat_uvs| coat_uvs.len() != count) {
+                        if indices.iter().any(|&vertex| vertex as usize >= count) || normals.as_ref().is_some_and(|normals| normals.len() != count) || uvs.len() != count || second_uvs.as_ref().is_some_and(|uvs| uvs.len() != count) || tangents.as_ref().is_some_and(|tangents| tangents.len() != 4 * count) {
                             return Err("primitive attributes disagree in length".to_owned());
                         }
+                        // Unity reads a UV a mesh has not as zero.
+                        let frames = (0..count).map(|vertex| frame(tangents.as_ref().map(|tangents| std::array::from_fn(|at| tangents[4 * vertex + at] as f32)), second_uvs.as_ref().map_or(Vec2::Y, |uvs| uvs[vertex]))).collect();
                         let normals = normals.unwrap_or_else(|| smooth_normals(&positions, &indices));
                         let targets = primitive["targets"]
                             .as_array()
@@ -1154,7 +1055,7 @@ impl Model {
                                 Ok(Target { positions, normals })
                             })
                             .collect::<Result<Vec<_>, String>>()?;
-                        Ok(Primitive { positions, normals, uvs, coat_uvs, joints, weights, indices, material: index(&primitive["material"]), targets })
+                        Ok(Primitive { positions, normals, uvs, frames, joints, weights, indices, material: index(&primitive["material"]), targets })
                     })
                     .collect::<Result<Vec<_>, String>>()?;
                 let targets = primitives.iter().map(|primitive| primitive.targets.len()).max().unwrap_or(0);
@@ -1253,17 +1154,8 @@ impl Model {
         if object && used.len() > OBJECT_IMAGES {
             return Err(format!("{} textures, over {OBJECT_IMAGES}", used.len()));
         }
-        // A main texture an exporter file's baked albedo replaces is never decoded, so it never holds memory beside the layers baked from it.
-        enum Texels {
-            Undecoded(usize),
-            Made(Image),
-        }
-        let mut decoded: HashMap<usize, usize> = HashMap::new();
-        let mut images = Vec::new();
-        for image in used {
-            decoded.insert(image, images.len());
-            images.push(Texels::Undecoded(image));
-        }
+        let decoded: HashMap<usize, usize> = used.iter().enumerate().map(|(at, &image)| (image, at)).collect();
+        let images = used.iter().map(|&image| document.image(image)).collect::<Result<Vec<Image>, String>>()?;
         for material in &mut materials {
             material.base_image = material.base_image.map(|image| decoded[&image]);
             material.shade_image = material.shade_image.map(|image| decoded[&image]);
@@ -1300,54 +1192,28 @@ impl Model {
         let controls = exporter.filter(|avatar| !avatar.menu.controls.is_empty()).map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
             document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a menu icon: {error}")).ok())
         }));
-        // A VRM file's MToon and glTF materials draw no look beyond their records' shade and outline.
-        let looks = match &exported {
-            Some(avatar) if !vrm => {
-                let (looks, layers) = material_records::read(&built, &|texture| document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()), &|cube| avatar.cube_texture(cube as usize));
-                for (material, layers) in materials.iter_mut().zip(layers) {
-                    let mut add = |image: Image| {
-                        images.push(Texels::Made(image));
-                        images.len() - 1
-                    };
-                    if let Some(base) = layers.base {
-                        let base = add(base);
-                        (material.base_image, material.shade_image) = (Some(base), Some(base));
-                        material.base = [1.0, 1.0, 1.0, material.base[3]];
-                    }
-                    if let Some(outline) = layers.outline {
-                        material.outline = Some(Outline { width: OutlineWidth::World, factor: outline.width, width_image: Some(add(outline.layer)), color: [1.0; 3], lighting_mix: 0.0, layered: true });
-                    }
-                    material.shades = layers.shades;
-                    material.own = layers.look.map(|look| OwnLook { look, emission: layers.emission.map(&mut add), matcap_mask: layers.matcap_mask.map(&mut add), brdf_map: layers.brdf_map.map(&mut add), module_masks: layers.module_masks.map(&mut add) });
-                }
-                let mut kept: Vec<Option<usize>> = vec![None; images.len()];
-                let mut drawn = Vec::new();
-                for material in &mut materials {
-                    let outline = material.outline.as_mut().and_then(|outline| outline.width_image.as_mut());
-                    let (emission, matcap_mask, brdf_map, module_masks) = material.own.as_mut().map_or((None, None, None, None), |own| (own.emission.as_mut(), own.matcap_mask.as_mut(), own.brdf_map.as_mut(), own.module_masks.as_mut()));
-                    for image in [material.base_image.as_mut(), material.shade_image.as_mut(), emission, matcap_mask, brdf_map, module_masks, outline].into_iter().flatten() {
-                        *image = *kept[*image].get_or_insert_with(|| {
-                            drawn.push(std::mem::replace(&mut images[*image], Texels::Made(Image { width: 0, height: 0, rgba: Vec::new() })));
-                            drawn.len() - 1
-                        });
-                    }
-                }
-                images = drawn;
-                Some(looks)
+        let (looks, styles) = match &exported {
+            Some(avatar) => {
+                let encoded: Option<HashSet<u32>> = (!avatar.model.srgb_images.is_empty()).then(|| avatar.model.srgb_images.iter().map(|image| image.0).collect());
+                let source = |texture: u32| document.texture_image(&Value::from(texture));
+                let sources = material_records::Sources {
+                    image: &|texture| source(texture).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a material's texture: {error}")).ok()),
+                    srgb: &|texture| Some(encoded.as_ref()?.contains(&(source(texture)? as u32))),
+                    cube: &|cube| avatar.cube_texture(cube as usize),
+                };
+                let (looks, styles) = material_records::read(avatar, built, materials[..fallback].to_vec(), &sources);
+                materials.splice(..fallback, styles.iter().map(material_records::Style::material));
+                (looks, styles)
             }
-            _ => None,
+            None => (material_records::Looks::default(), Vec::new()),
         };
-        let images = images.into_iter().map(|texels| match texels {
-            Texels::Undecoded(image) => document.image(image),
-            Texels::Made(image) => Ok(image),
-        }).collect::<Result<Vec<Image>, String>>()?;
-        let mut model = Model { nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), particles, program, spreads, controls, looks, exporter: exporter.is_some(), imported: vrm, arms };
+        let swaps = exported.as_ref().map_or_else(Vec::new, |avatar| material_records::swaps(avatar).collect());
+        let mut model = Model { nodes, meshes, skins, materials, images, humanoid, expressions, own, look_at, rest_turns: Vec::new(), rest_hips: None, rest: Pose::default(), particles, program, spreads, controls, looks, swaps, exporter: exporter.is_some(), imported: vrm, arms };
         model.settle_rest();
         let worn = match exported.filter(|_| moved) {
             Some(avatar) => {
                 let humanoid = model.humanoid.iter().map(|(_, node)| node).collect();
-                let built = if vrm { material_records::at_rest(&avatar) } else { built };
-                Some(crate::evaluated::Unbuilt::new(avatar, built, humanoid)?)
+                Some(crate::evaluated::Unbuilt::new(avatar, styles, humanoid)?)
             }
             None => None,
         };
@@ -1619,6 +1485,11 @@ impl Model {
         names.iter().filter_map(|&name| Some((name, worlds[self.humanoid.get(name)?].w_axis.truncate()))).collect()
     }
 
+    /// The material each slot a clip fills holds at rest.
+    pub fn slots(&self) -> HashMap<(usize, usize), usize> {
+        self.swaps.iter().filter_map(|&(node, slot, _)| Some(((node, slot), *self.nodes[node].slots.get(slot)?))).collect()
+    }
+
     /// An exporter file's renderers it holds inactive or disabled.
     pub fn hidden_at_rest(&self) -> HashSet<usize> {
         self.nodes.iter().enumerate().filter(|(_, node)| node.mesh.is_some() && node.undrawn).map(|(at, _)| at).collect()
@@ -1627,7 +1498,6 @@ impl Model {
     pub fn skinned(&self) -> Result<Skinned, String> {
         let palette_index = |index: usize| u16::try_from(index).map_err(|_| "the model has 65536 or more joints".to_owned());
         let mut vertices = Vec::new();
-        let mut coat_uvs = Vec::new();
         let mut indices = Vec::new();
         let mut draws = Vec::new();
         let mut joints = Vec::new();
@@ -1650,7 +1520,7 @@ impl Model {
         for (node, entry) in self.nodes.iter().enumerate() {
             let Some(mesh_index) = entry.mesh else { continue };
             let mesh = &self.meshes[mesh_index];
-            let start = vertices.len();
+            let (start, drawn_before) = (vertices.len(), draws.len());
             let own = slot(&mut joints, node, Mat4::IDENTITY)?;
             if let Some(skin) = entry.skin.filter(|skin| !skin_slots.contains_key(skin)) {
                 let listed = self.skins[skin].joints.iter().zip(&self.skins[skin].inverse_bind).map(|(&node, &inverse)| slot(&mut joints, node, inverse)).collect::<Result<_, _>>()?;
@@ -1664,8 +1534,7 @@ impl Model {
                         (Some(skin), Some(slots), Some(weights)) if weights.iter().any(|&weight| weight > 0.0) => (slots.map(|slot| skin[slot as usize]), *weights),
                         _ => ([own; 4], [1.0, 0.0, 0.0, 0.0]),
                     };
-                    vertices.push(Vertex { position: primitive.positions[vertex].into(), normal: primitive.normals[vertex].into(), uv: primitive.uvs[vertex].into(), joints: slots, weights, surface: 0 });
-                    coat_uvs.push(primitive.coat_uvs.as_ref().map_or([0.0; 2], |uvs| uvs[vertex].into()));
+                    vertices.push(Vertex { position: primitive.positions[vertex].into(), normal: primitive.normals[vertex].into(), uv: primitive.uvs[vertex].into(), joints: slots, weights, frame: primitive.frames[vertex] });
                 }
                 for (target, data) in primitive.targets.iter().enumerate() {
                     let deltas: Vec<Delta> = (0..primitive.positions.len()).filter(|&vertex| data.positions[vertex] != Vec3::ZERO || data.normals[vertex] != Vec3::ZERO).map(|vertex| Delta { slot: base + vertex as u32, position: data.positions[vertex], normal: data.normals[vertex] }).collect();
@@ -1673,8 +1542,26 @@ impl Model {
                         morphs.push(Morph { mesh: mesh_index, target, deltas, unseen_step: 0.0 });
                     }
                 }
-                draws.push(Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material: entry.slots.get(slot).copied().or(primitive.material).unwrap_or(self.materials.len() - 1), switched: switched.contains(&node).then_some(node), features: Features::default() });
+                let rest = entry.slots.get(slot).copied().or(primitive.material).unwrap_or(self.materials.len() - 1);
+                let mut fills: Vec<usize> = self.swaps.iter().filter(|&&(at, of, _)| (at, of) == (node, slot)).map(|&(_, _, material)| material).collect();
+                let swapped = (!fills.is_empty()).then_some((node, slot));
+                fills.push(rest);
+                fills.sort_unstable();
+                fills.dedup();
+                draws.extend(fills.into_iter().map(|material| Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material, switched: switched.contains(&node).then_some(node), slot: swapped, centre: None }));
                 indices.extend(primitive.indices.iter().map(|&vertex| vertex + base));
+            }
+            // Unity sorts a blended renderer whole, from the middle of its bounds, by queue past its opaque ones.
+            let drawn: &[Vertex] = &vertices[start..];
+            if let Some((low, high)) = (!drawn.is_empty()).then(|| bounds(&drawn.iter().map(|vertex| vertex.position.into()).collect::<Vec<Vec3>>())) {
+                let mut carried: HashMap<u16, f32> = HashMap::new();
+                for (joint, weight) in drawn.iter().flat_map(|vertex| vertex.joints.into_iter().zip(vertex.weights)) {
+                    *carried.entry(joint).or_default() += weight;
+                }
+                let joint = carried.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map_or(own, |(joint, _)| joint);
+                for draw in draws[drawn_before..].iter_mut().filter(|draw: &&mut Draw| self.materials[draw.material].alpha == Alpha::Blend && self.materials[draw.material].queue > 2500) {
+                    draw.centre = Some((joint, (low + high) * 0.5));
+                }
             }
             spans.insert(node, start..vertices.len());
         }
@@ -1696,47 +1583,12 @@ impl Model {
             .collect();
         let indices = grouped;
         draws.dedup_by(|next, run| {
-            let joins = next.material == run.material && next.switched == run.switched && run.first + run.count == next.first;
+            let joins = next.material == run.material && next.switched == run.switched && next.slot == run.slot && run.first + run.count == next.first;
             if joins {
                 run.count += next.count;
             }
             joins
         });
-        if let Some((index, looks)) = self.looks.as_ref().and_then(|looks| Some((looks.index.as_ref()?, looks))) {
-            let by_value: Vec<Features> = std::iter::once(Features::default()).chain(looks.materials.iter().map(Features::of)).collect();
-            let every = by_value.iter().fold(Features::default(), |all, &features| all | features);
-            let size = Vec2::new(index.width as f32, index.height as f32);
-            let texel = |uv: Vec2| (uv * size).clamp(Vec2::ZERO, size - 1.0).as_uvec2();
-            for draw in &mut draws {
-                for triangle in indices[draw.first as usize..(draw.first + draw.count) as usize].chunks_exact(3) {
-                    let uvs = triangle.iter().map(|&vertex| Vec2::from(vertices[vertex as usize].uv));
-                    let (low, high) = uvs.fold((Vec2::INFINITY, Vec2::NEG_INFINITY), |(low, high), uv| (low.min(uv), high.max(uv)));
-                    // A pixel its edge only grazes is shaded at its centre, past the triangle: its UVs run on
-                    // about one triangle further, so the looks found there are counted too.
-                    let reach = high - low + 1.0 / size;
-                    let (from, to) = (texel(low - reach), texel(high + reach));
-                    for y in from.y..=to.y {
-                        for x in from.x..=to.x {
-                            let value = index.rgba[((y * index.width + x) * 4) as usize] as usize;
-                            draw.features = draw.features | by_value.get(value).copied().unwrap_or_default();
-                        }
-                    }
-                    if draw.features == every {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(looks) = &self.looks {
-            for draw in &mut draws {
-                if let Some(own) = self.materials[draw.material].own {
-                    draw.features = Features::of(&looks.materials[own.look]);
-                }
-            }
-        }
-        if !draws.iter().any(|draw| draw.features.coat) {
-            coat_uvs.clear();
-        }
         let mut touched: Vec<u32> = morphs.iter().flat_map(|morph| morph.deltas.iter().map(|delta| delta.slot)).collect();
         touched.sort_unstable();
         touched.dedup();
@@ -1751,53 +1603,10 @@ impl Model {
             let reach = morph.deltas.iter().fold(0.0f32, |reach, delta| reach.max(shares[delta.slot as usize] as f32 * (delta.position.length() / UNSEEN_MOVE).max(delta.normal.length() / UNSEEN_TURN)));
             morph.unseen_step = 1.0 / reach;
         }
-        let mut skinned = Skinned { vertices, coat_uvs, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans, surfaces: vec![Surface::default()] };
+        let mut skinned = Skinned { vertices, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans };
         skinned.morph(&self.rest().weights);
         Ok(skinned)
     }
-}
-
-/// The shader's `hue`, on one colour.
-fn hue(color: [f32; 3], [shift, space, select, on]: [f32; 4]) -> [f32; 3] {
-    if on == 0.0 {
-        return color;
-    }
-    let [r, g, b] = color;
-    if space > 1.5 {
-        let axis = 0.57735026919;
-        let (sine, cosine) = shift.sin_cos();
-        let cross = [axis * (b - g), axis * (r - b), axis * (g - r)];
-        let along = axis * (r + g + b) * axis * (1.0 - cosine);
-        return std::array::from_fn(|c| color[c] * cosine + cross[c] * sine + along);
-    }
-    if space > 0.5 {
-        let (high, low) = (r.max(g).max(b), r.min(g).min(b));
-        let delta = high - low;
-        if delta < 1e-7 {
-            return color;
-        }
-        let mut angle = (g - b) / delta;
-        if high == g {
-            angle = (b - r) / delta + 2.0;
-        } else if high == b {
-            angle = (r - g) / delta + 4.0;
-        }
-        let angle = (angle / 6.0 * select + shift).rem_euclid(1.0);
-        return [0.0, 2.0 / 3.0, 1.0 / 3.0].map(|offset: f32| low + (((angle + offset).rem_euclid(1.0) * 6.0 - 3.0).abs() - 1.0).clamp(0.0, 1.0) * delta);
-    }
-    let lms = [[0.4122214708, 0.5363325363, 0.0514459929], [0.2119034982, 0.6806995451, 0.1073969566], [0.0883024619, 0.2817188376, 0.6299787005]]
-        .map(|row: [f32; 3]| (row[0] * r + row[1] * g + row[2] * b).max(0.0).cbrt());
-    let dot = |row: [f32; 3]| row[0] * lms[0] + row[1] * lms[1] + row[2] * lms[2];
-    let light = dot([0.2104542553, 0.7936177850, -0.0040720468]);
-    let mut ab = [dot([1.9779984951, -2.4285922050, 0.4505937099]), dot([0.0259040371, 0.7827717662, -0.8086757660])];
-    if select < 0.5 {
-        ab = [ab[0].hypot(ab[1]), 0.0];
-    }
-    let (sine, cosine) = (shift * std::f32::consts::TAU).sin_cos();
-    let [a, b] = [cosine * ab[0] - sine * ab[1], sine * ab[0] + cosine * ab[1]];
-    let cubes = [light + 0.3963377774 * a + 0.2158037573 * b, light - 0.1055613458 * a - 0.0638541728 * b, light - 0.0894841775 * a - 1.2914855480 * b].map(|root| root * root * root);
-    [[4.0767416621, -3.3077115913, 0.2309699292], [-1.2684380046, 2.6097574011, -0.3413193965], [-0.0041960863, -0.7034186147, 1.7076147010]]
-        .map(|row: [f32; 3]| (row[0] * cubes[0] + row[1] * cubes[1] + row[2] * cubes[2]).max(0.0))
 }
 
 impl Skinned {
@@ -2171,7 +1980,7 @@ pub mod tests {
             assert_eq!((model.images[0].width, model.images[0].height), (2, 2));
             assert_eq!(model.images[0].rgba, checker(), "lossless WebP decodes to the packed pixels");
             assert_eq!(model.materials[0].base_image, Some(0));
-            assert!(matches!(model.materials[0].alpha, Alpha::Cutout(cutoff) if (cutoff - 0.5).abs() < 1e-6));
+            assert!(model.materials[0].alpha == Alpha::Cutout && (model.materials[0].cutoff - 0.5).abs() < 1e-6);
         }
     }
 
@@ -2534,7 +2343,7 @@ pub mod tests {
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "material": 0 }] }]));
         builder.set("materials", serde_json::json!([{}, {}, {}, {}]));
         let model = Model::parse(&builder.glb()).unwrap();
-        assert!(matches!(model.materials[3].alpha, Alpha::Cutout(cutoff) if (cutoff - 0.3).abs() < 1e-6), "the keywords decide the alpha mode, not _BlendMode");
+        assert!(model.materials[3].alpha == Alpha::Cutout && (model.materials[3].cutoff - 0.3).abs() < 1e-6, "the keywords decide the alpha mode, not _BlendMode");
         let [zwrite, plain, cutout] = [0, 1, 2].map(|at| model.materials[at].clone());
         assert!(zwrite.alpha == Alpha::Blend && zwrite.depth_write);
         assert!(plain.alpha == Alpha::Blend && !plain.depth_write && plain.outline.is_none());
@@ -2607,9 +2416,12 @@ pub mod tests {
         let skinned = model.skinned().unwrap();
         let renderer = avatar.renderers.iter().find(|renderer| model.nodes[renderer.node.0 as usize].mesh.is_some()).unwrap();
         let slots: Vec<usize> = renderer.materials.iter().map(|material| material.0 as usize).collect();
-        let mut drawn: Vec<usize> = skinned.draws.iter().map(|draw| draw.material).collect();
+        let shown = model.slots();
+        let mut drawn: Vec<usize> = skinned.draws.iter().filter(|draw| draw.slot.is_none_or(|slot| shown[&slot] == draw.material)).map(|draw| draw.material).collect();
         drawn.sort_unstable();
-        assert_eq!(drawn, slots, "one draw per material slot");
+        assert_eq!(drawn, slots, "one draw per material slot at rest");
+        let swapped: Vec<usize> = skinned.draws.iter().filter_map(|draw| draw.slot.map(|_| draw.material)).collect();
+        assert!(swapped.len() == 2 && swapped.iter().any(|material| !slots.contains(material)), "and one per material a clip puts in a slot: {swapped:?}");
         for &slot in &slots {
             let (record, material) = (&records[slot], &model.materials[slot]);
             assert_eq!(material.queue, record.render_queue);
@@ -2640,7 +2452,7 @@ pub mod tests {
             let bytes = exporter_edited(|avatar| {
                 for record in avatar["materials"].as_array_mut().unwrap() {
                     record["shader"] = serde_json::json!(shader);
-                    record["properties"]["_AlphaMod"] = serde_json::json!({"float": if shader == "poiyomi" { 0.5 } else { -0.25 }});
+                    put(record, "_AlphaMod", serde_json::json!({"float": if shader == "poiyomi" { 0.5 } else { -0.25 }}));
                     record["declared"].as_object_mut().unwrap().remove("_AlphaMod");
                     record["declared"]["_AlphaMod_Locked"] = serde_json::json!({"float": -0.25});
                 }
@@ -2669,294 +2481,375 @@ pub mod tests {
         assert!(error.contains("more than one renderer"), "{error}");
     }
 
-    #[test]
-    fn an_exporter_files_looks_come_from_its_material_records() {
-        use expressions::{DecalBlend, Lighting, Mapping};
+    /// The fixture with its first record of `shader` edited, and that material's index.
+    fn recorded(shader: &str, edit: impl FnOnce(&mut Value)) -> (Model, usize) {
+        let mut at = 0;
         let bytes = exporter_edited(|avatar| {
-            let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
-            let properties = &mut avatar["materials"][poiyomi]["properties"];
-            properties["_LightingMode"] = serde_json::json!({"float": 5.0});
-            properties["_EmissionStrength"] = serde_json::json!({"float": 2.0});
-            properties["_EmissionColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
-            properties["_MatcapEnable"] = serde_json::json!({"float": 1.0});
-            properties["_MatcapUVMode"] = serde_json::json!({"float": 2.0});
-            properties["_MatcapAdd"] = serde_json::json!({"float": 0.5});
-            properties["_Matcap2Enable"] = serde_json::json!({"float": 1.0});
-            properties["_Matcap2Rotation"] = serde_json::json!({"float": 0.5});
-            properties["_DecalEnabled"] = serde_json::json!({"float": 1.0});
-            properties["_DecalBlendType"] = serde_json::json!({"float": 2.0});
-            properties["_DecalPosition"] = serde_json::json!({"vector": [0.5, 0.5, 0.0, 0.0]});
-            properties["_DecalScale"] = serde_json::json!({"vector": [1.0, 1.0, 0.0, 0.0]});
-            properties["_DecalEnabled1"] = serde_json::json!({"float": 1.0});
+            let records = avatar["materials"].as_array_mut().unwrap();
+            at = records.iter().position(|record| record["shader"] == shader).unwrap();
+            edit(&mut records[at]);
         });
-        let avatar = avatar_core::read(&bytes).unwrap().model;
-        let model = Model::parse(&bytes).unwrap();
-        let looks = model.looks.as_ref().unwrap();
-        let look_of = |shader: &str| {
-            let at = avatar.materials.iter().position(|record| record.shader_name == shader).unwrap();
-            model.materials[at].own.map(|own| &looks.materials[own.look])
+        (Model::parse(&bytes).unwrap(), at)
+    }
+
+    fn put(record: &mut Value, name: &str, value: Value) {
+        if let Some(declared) = record["declared"].get_mut(name) {
+            *declared = value.clone();
+        }
+        record["properties"][name] = value;
+    }
+
+    fn floats_of(record: &mut Value, values: &[(&str, f64)]) {
+        for &(name, value) in values {
+            put(record, name, serde_json::json!({"float": value}));
+        }
+    }
+
+    fn colour_of(record: &mut Value, name: &str, colour: [f64; 4]) {
+        put(record, name, serde_json::json!({"color": colour}));
+    }
+
+    /// The property of the fixture's one main texture.
+    fn textured() -> Value {
+        let mut main = Value::Null;
+        exporter_edited(|avatar| main = avatar["materials"].as_array().unwrap().iter().find_map(|record| record["properties"].get("_MainTex").cloned()).unwrap());
+        main
+    }
+
+    fn held<'a>(model: &'a Model, material: usize, map: look::Map) -> Option<&'a material_records::MapImage> {
+        model.materials[material].maps[map as usize].map(|at| &model.looks.images[at])
+    }
+
+    #[test]
+    fn a_poiyomi_record_draws_its_light_emission_matcaps_and_decals_from_its_properties() {
+        use look::{ColorBlend, Lighting, Map};
+        let (model, at) = recorded("poiyomi", |record| {
+            floats_of(record, &[("_LightingMode", 5.0), ("_EnableEmission1", 1.0), ("_EmissionStrength1", 2.0), ("_EmissionHueShiftEnabled1", 1.0), ("_EmissionHueShift1", 0.25), ("_EmissionHueShiftSpeed1", 0.5), ("_MatcapEnable", 1.0), ("_MatcapUVMode", 2.0), ("_MatcapAdd", 0.5), ("_Matcap2Enable", 1.0), ("_Matcap2Rotation", 0.5), ("_Matcap2MaskInvert", 1.0), ("_DecalEnabled", 1.0), ("_DecalBlendType", 2.0), ("_DecalRotation", 90.0), ("_DecalEnabled1", 1.0), ("_DecalBlendType1", 3.0)]);
+            colour_of(record, "_EmissionColor1", [1.0, 0.5, 0.0, 1.0]);
+            put(record, "_DecalPosition", serde_json::json!({"vector": [0.75, 0.5, 0.0, 0.0]}));
+            put(record, "_DecalScale", serde_json::json!({"vector": [0.5, 1.0, 0.0, 0.0]}));
+            put(record, "_DecalTexture", textured());
+            put(record, "_DecalMask", textured());
+        });
+        let (look, features) = (*model.materials[at].look, model.materials[at].features);
+        assert_eq!((features.lighting, look.light_cap), (Lighting::Flat, 1.0), "Poiyomi's Flat lighting, capped at its default Max Brightness");
+        let emission = look.emissions[1];
+        assert_eq!((emission.color, emission.hued, emission.hue.shift, emission.hue.speed), ([1.0, srgb_to_linear(0.5), 0.0, 2.0], 1, 0.25, 0.5), "its emission colour in linear light, its hue turning");
+        let matcap = look.matcaps[0];
+        assert_eq!((matcap.reflection, matcap.add, matcap.texture), (1, 0.5, -1), "a matcap with no texture draws white");
+        assert_eq!(look.matcaps[1].rotation, 0.5);
+        assert_eq!(held(&model, at, Map::MatcapMasks).map(|masks| &masks.image.rgba[..]), Some(&[255, 0, 255, 255][..]), "a mask of no texture inverted covers none, in its own channel");
+        let decal = look.decals[0];
+        assert_eq!((decal.blend, decal.place, decal.centre, decal.angle), (ColorBlend::Multiply as u32, [0.5, 0.0, 0.5, 1.0], [0.75, 0.5], std::f32::consts::FRAC_PI_2), "where its position, scale and rotation lay it");
+        assert_eq!(look.decals[1].on, 0, "a blend Poiyomi draws black is not laid");
+        assert_eq!([Map::Decal0, Map::DecalMasks].map(|map| held(&model, at, map).map(|held| held.srgb)), [Some(true), Some(false)], "a colour is decoded by its sampler, a mask read as it is");
+        assert_eq!((features.emissions, features.matcaps, features.decals, features.rims), (0b11, 0b11, 0b1, 0), "it compiles only what it draws");
+        let (standard, _) = recorded("poiyomi", |_| ());
+        let avatar = avatar_core::read(&exporter_fixture()).unwrap().model;
+        let at = avatar.materials.iter().position(|record| record.shader_name == "Standard").unwrap();
+        assert_eq!(standard.materials[at].features, look::Features { lighting: Lighting::Lambert, brdf: true, ..Default::default() }, "Standard is lit by angle with its highlight");
+    }
+
+    #[test]
+    fn a_poiyomi_records_adjustments_alpha_and_layers_are_read_from_its_properties() {
+        use look::{Hue, Lighting, Map, Ramp, Rim, PLAIN_ST};
+        let floats = |values: &[(&str, f64)], edit: &dyn Fn(&mut Value)| {
+            let (model, at) = recorded("poiyomi", |record| {
+                floats_of(record, values);
+                edit(record);
+            });
+            (*model.materials[at].look, model.materials[at].features, held(&model, at, Map::RimMasks).is_some())
         };
-        let poiyomi = look_of(".poiyomi/Poiyomi Toon").unwrap();
-        assert_eq!(poiyomi.lighting, Lighting::Flat { cap: Some(1.0), shadow: None }, "Poiyomi's Flat lighting, capped at its default Max Brightness");
-        let emission = poiyomi.emission.as_ref().unwrap();
-        assert_eq!((emission.color, emission.strength), ([1.0, srgb_to_linear(0.5), 0.0], 2.0), "its emission colour in linear light");
-        let matcap = poiyomi.matcaps[0].as_ref().unwrap();
-        assert_eq!((matcap.mode, matcap.add, matcap.texture), (Mapping::Reflection, 0.5, None), "a matcap with no texture draws white");
-        assert!(poiyomi.matcaps[1].is_none(), "a rotated matcap is not drawn");
-        let decal = poiyomi.decals[0].as_ref().unwrap();
-        assert_eq!(decal.color_blend, DecalBlend::Multiply);
-        assert!(poiyomi.decals[1].is_none(), "a decal placed by the shader's default position, off the material's middle, is not drawn");
-        assert_eq!(look_of("VRChat/Mobile/Toon Lit").unwrap().lighting, Lighting::Flat { cap: None, shadow: None });
-        assert!(look_of("Standard").is_none(), "Standard is lit by angle with no look");
-        let skinned = model.skinned().unwrap();
-        let poiyomi_at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
-        let features = skinned.draws.iter().find(|draw| draw.material == poiyomi_at).unwrap().features;
-        assert_eq!((features.flat, features.emission, features.matcaps, features.decals), (true, true, 1, 1), "its draw compiles only what its look reaches");
+        let (look, features, _) = floats(&[("_MainColorAdjustToggle", 1.0), ("_MainHueShiftToggle", 1.0), ("_MainHueShiftReplace", 0.0), ("_MainHueShift", 0.25), ("_MainHueShiftSpeed", 0.5), ("_MainHueShiftColorSpace", 1.0), ("_MainHueShiftSelectOrShift", 0.0), ("_MainGamma", 2.0), ("_Saturation", -0.5), ("_MainBrightness", 0.25)], &|_| ());
+        assert_eq!((look.hued, look.hue, look.gamma, look.greyed, look.brightness, features.adjust), (2, Hue { shift: 0.25, speed: 0.5, space: 1.0, select: 0.0 }, 2.0, 0.5, 0.25, true), "its colour adjustments");
+        let (look, features, _) = floats(&[("_MainAlphaMaskMode", 2.0), ("_AlphaMaskBlendStrength", 0.5), ("_AlphaMaskValue", 0.25), ("_AlphaMaskInvert", 1.0), ("_AlphaDithering", 1.0), ("_AlphaDitherGradient", 0.75), ("_AlphaDitherBias", 0.125), ("_AlphaForceOpaque", 1.0)], &|_| ());
+        assert_eq!((look.alpha_mask, look.alpha_mask_strength, look.alpha_mask_value, look.alpha_mask_inverted), (2, 0.5, 0.25, 1), "its alpha mask");
+        assert_eq!((look.dithered, look.dither_gradient, look.dither_bias, look.forced_opaque, features.alpha), (1, 0.75, 0.125, 1, true), "its dither, and its forced opacity");
+        let tiles = |uv: f64| floats(&[("_EnableUDIMDiscardOptions", 1.0), ("_UDIMDiscardUV", uv), ("_UDIMDiscardRow0_1", 1.0), ("_UDIMDiscardRow2_3", 1.0)], &|_| ()).0.dropped;
+        assert_eq!([tiles(1.0), tiles(0.0)], [1 << 1 | 1 << 11, 0], "the tiles of the second UV it drops");
+        let painted = floats(&[("_DecalEnabled", 1.0)], &|_| ()).1;
+        let (look, features, _) = floats(&[("_DecalEnabled", 1.0), ("_DecalRotationSpeed", 90.0), ("_DecalHueShiftEnabled", 1.0), ("_DecalHueShift", 0.25), ("_DecalHueShiftSelectOrShift", 0.0), ("_DecalTiled", 1.0), ("_Decal0FaceMask", 2.0), ("_DecalSymmetryMode", 1.0), ("_DecalOverrideAlpha", 3.0), ("_Decal0OverrideAlphaMode", 2.0), ("_DecalBlendAlpha", 0.5), ("_DecalAlphaIntensity", 0.75), ("_DecalEmissionStrength", 2.0)], &|record| put(record, "_DecalSideOffset", serde_json::json!({"vector": [0.25, 0.0, 0.0, 0.5]})));
+        let decal = look.decals[0];
+        assert_eq!((decal.spin, decal.hued, decal.hue.shift, decal.hue.select, decal.tiled, decal.faces, decal.symmetry), (std::f32::consts::PI, 1, 0.25, 0.0, 1, 2, 1));
+        assert_eq!((decal.cuts, decal.cut_bounds, decal.alpha, decal.intensity, decal.emission), (3, 2, 0.5, 0.75, 2.0));
+        assert_eq!((features.decals, features.cutting, features.covering().decals), (1, 1, 1), "one that sets the alpha is drawn into the depth");
+        assert_eq!((painted.decals, painted.covering().decals), (1, 0), "and one that does not is left out of it");
+        assert_eq!((decal.place, decal.centre), ([-0.25, 0.0, 1.25, 1.5], [0.375, 0.75]), "its sides moved out, and its centre with them");
+        let (look, ..) = floats(&[("_MatcapEnable", 1.0), ("_Matcap0CircleMaskEnabled", 1.0), ("_Matcap0CircleMaskBorder", 0.25), ("_Matcap0CircleMaskBlur", 0.5), ("_MatcapColorThemeIndex", 4.0), ("_MatcapAlphaOverride", 0.5), ("_MatcapHueShiftEnabled", 1.0), ("_MatcapHueSelectOrShift", 0.0), ("_EnableEmission", 1.0), ("_EmissionColorThemeIndex", 5.0), ("_EmissionBlinkingEnabled", 1.0), ("_EmissiveBlink_Max", 0.5)], &|_| ());
+        let matcap = look.matcaps[0];
+        assert_eq!((matcap.circled, matcap.circle_border, matcap.circle_blur, matcap.theme, matcap.alpha_override, matcap.hued, matcap.hue.select), (1, 0.25, 0.5, 4, 0.5, 1, 0.0));
+        assert_eq!((look.emissions[0].theme, look.emissions[0].blink), (0, [0.0, 0.5, 4.0, 0.0]), "a theme past the fourth is none of them");
+        let (look, features, masked) = floats(&[("_EnableDissolve", 1.0), ("_DissolveType", 1.0), ("_DissolveAlpha", 0.25), ("_DissolveAlpha3", 0.5), ("_DissolveDetailStrength", 0.5), ("_DissolveEdgeWidth", 0.125), ("_DissolveInvertNoise", 1.0), ("_DissolveEdgeColorThemeIndex", 2.0)], &|_| ());
+        let dissolve = look.dissolve;
+        assert_eq!((dissolve.amount, dissolve.detail, dissolve.width, dissolve.noise_inverted, dissolve.edge_theme, features.dissolve, masked), (0.75, 0.0, 0.125, 1, 2, true, false), "its amounts summed, with no detail where it has no noise");
+        let (look, features, _) = floats(&[("_LightingType", 3.0), ("_LightingGradientStart", 0.25), ("_LightingIndirectContribution", 0.5), ("_ShadowOffset", 0.125), ("_EnableRimLighting", 1.0), ("_RimWidth", 0.5), ("_RimWidthNoiseStrength", 0.2), ("_RimSharpness", 0.25), ("_RimLightColorBias", 0.75), ("_RimBrighten", 0.5)], &|record| {
+            for held in ["properties", "declared"] {
+                record[held].as_object_mut().unwrap().remove("_LightingMode");
+            }
+        });
+        let ramp = Ramp { start: [1.0; 4], end: [1.0; 4], offset: 0.125, strength: 1.0, indirect: 0.5, least: look.light_floor, dark: [0.01, 0.5], gradient: [0.25, 0.5], kind: 3, ..Ramp::default() };
+        assert_eq!((features.lighting, look.ramp), (Lighting::Ramp, ramp), "Poiyomi 6 and 7's ramp, told by the lighting type they name");
+        assert_eq!(look.rims[0], Rim { color: [1.0; 4], st: PLAIN_ST, low: 0.25, high: 0.6, power: 1.0, legacy: 1, strength: 0.75, brightness: 0.5, normal: 1.0, on: 1, ..Rim::default() }, "and their rim");
+    }
+
+    #[test]
+    fn a_record_draws_both_faces_and_blends_as_its_render_state_says() {
+        let drawn = |cull: &str| {
+            let (model, at) = recorded("standard", |record| {
+                record["cull"] = cull.into();
+                record["renderQueue"] = 3000.into();
+                record["blend"] = serde_json::json!({"srcColor": "srcAlpha", "dstColor": "oneMinusSrcAlpha", "srcAlpha": "one", "dstAlpha": "oneMinusSrcAlpha", "colorOp": "add", "alphaOp": "add"});
+            });
+            let material = &model.materials[at];
+            (material.cull, material.alpha, material.blend)
+        };
+        let blend = (avatar_core::model::BlendFactor::SrcAlpha, avatar_core::model::BlendFactor::OneMinusSrcAlpha);
+        assert_eq!(drawn("off"), (Cull::None, Alpha::Blend, blend));
+        assert_eq!(drawn("front"), (Cull::Front, Alpha::Blend, blend));
+        let premultiplied = |src: &str, dst: &str| {
+            let (model, at) = recorded("standard", |record| record["blend"] = serde_json::json!({"srcColor": src, "dstColor": dst, "srcAlpha": "one", "dstAlpha": "oneMinusSrcAlpha", "colorOp": "add", "alphaOp": "add"}));
+            model.materials[at].look.premultiplied
+        };
+        assert_eq!([premultiplied("one", "oneMinusSrcAlpha"), premultiplied("srcAlpha", "oneMinusSrcAlpha"), premultiplied("one", "one")], [1, 0, 0], "a colour blended whole over what its alpha leaves is scaled by it first");
     }
 
     #[test]
     fn a_tinted_multilayer_poiyomi_record_draws_its_shadow_layers() {
-        use expressions::{Lighting, Multilayer, ShadowEdge, ShadowLayer};
+        use look::{Lighting, Multilayer};
         let lighting_of = |edit: &dyn Fn(&mut Value)| {
-            let bytes = exporter_edited(|avatar| {
-                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
-                let record = &mut avatar["materials"][poiyomi];
-                let properties = &mut record["properties"];
-                for (name, value) in [("_LightingMode", 1.0), ("_ShadowStrength", 0.6), ("_LightingIgnoreAmbientColor", 0.0), ("_ShadowBorderRange", 0.05), ("_ShadowMainStrength", 0.3), ("_ShadowEnvStrength", 0.2)] {
-                    properties[name] = serde_json::json!({"float": value});
-                }
-                properties["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 1.0]});
-                properties["_Shadow2ndColor"] = serde_json::json!({"color": [1.0, 0.0, 0.0, 0.5]});
-                properties["_ShadowBorderColor"] = serde_json::json!({"color": [1.0, 1.0, 0.0, 0.5]});
+            let (model, at) = recorded("poiyomi", |record| {
+                floats_of(record, &[("_LightingMode", 1.0), ("_ShadowStrength", 0.6), ("_LightingIgnoreAmbientColor", 0.0), ("_ShadowBorderRange", 0.05), ("_ShadowMainStrength", 0.3), ("_ShadowEnvStrength", 0.2)]);
+                colour_of(record, "_ShadowColor", [0.5, 0.5, 0.5, 1.0]);
+                colour_of(record, "_Shadow2ndColor", [1.0, 0.0, 0.0, 0.5]);
+                colour_of(record, "_ShadowBorderColor", [1.0, 1.0, 0.0, 0.5]);
                 edit(record);
             });
-            let avatar = avatar_core::read(&bytes).unwrap().model;
-            let model = Model::parse(&bytes).unwrap();
-            let at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
-            model.materials[at].own.map(|own| model.looks.as_ref().unwrap().materials[own.look].lighting.clone())
+            (model.materials[at].features.lighting, model.materials[at].look.multilayer)
         };
         let grey = srgb_to_linear(0.5);
-        let expected = Lighting::Multilayer {
-            cap: Some(1.0),
-            shadow: Multilayer {
-                eased: true,
-                tint: [grey; 3],
-                border: 0.5,
-                blur: 0.1,
-                deeper: [Some(ShadowLayer { tint: [1.0, 0.0, 0.0], weight: 0.5, border: 0.5, blur: 0.3 }), None],
-                main: 0.3,
-                edge: Some(ShadowEdge { color: [0.5, 0.5, 0.0], range: 0.05 }),
-                ignore_ambient: 0.0,
-                environment: 0.2,
-                strength: 0.6,
-                nonlinear: true,
-            },
-        };
-        assert_eq!(lighting_of(&|_| {}), Some(expected), "its layers in linear light, the border colour by its alpha, at the shader's defaults where unset");
-        assert_eq!(lighting_of(&|record| record["properties"]["_LightingColorMode"] = serde_json::json!({"float": 1.0})), None, "a light colour mode other than Poiyomi's own is lit by angle with no look");
-        assert!(matches!(lighting_of(&|record| record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 1.0})), Some(Lighting::Multilayer { shadow: Multilayer { eased: false, .. }, .. })), "a normalized light map is the half-Lambert term itself");
-        assert_eq!(lighting_of(&|record| record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 2.0})), None, "a saturated light map is not drawn as layers");
-        let later = |record: &mut Value| record["declared"]["_ShadowNormalStrength"] = serde_json::json!({"float": 1.0});
-        assert!(matches!(lighting_of(&later), Some(Lighting::Multilayer { shadow: Multilayer { eased: false, .. }, .. })), "a shader that blends each layer's normal steps its borders over the half-Lambert term");
-        assert!(matches!(lighting_of(&|record| { later(record); record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 2.0}) }), Some(Lighting::Multilayer { .. })), "and reads no light map");
-        assert_eq!(lighting_of(&|record| { later(record); record["properties"]["_LightingMapMode"] = serde_json::json!({"float": 4.0}) }), None, "unless it is a signed distance field's");
-        assert!(matches!(lighting_of(&|record| record["properties"]["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 0.0]})), Some(Lighting::Multilayer { shadow: Multilayer { tint: [1.0, 1.0, 1.0], .. }, .. })), "a first colour with no alpha tints white");
-        assert_eq!(lighting_of(&|record| record["properties"]["_ShadowStrength"] = serde_json::json!({"float": 0.0})), Some(Lighting::Flat { cap: Some(1.0), shadow: None }), "no shadow strength lights it flat");
+        let expected = Multilayer { first: [grey, grey, grey, 1.0], second: [1.0, 0.0, 0.0, 0.5], third: [0.0; 4], edge: [0.5, 0.5, 0.0, 0.0], borders: [0.5, 0.5, 0.25, 0.0], blurs: [0.1, 0.3, 0.1, 0.0], edge_range: 0.05, main: 0.3, strength: 0.6, ignore_ambient: 0.0, environment: 0.2, nonlinear: 1, eased: 1, pad: 0 };
+        assert_eq!(lighting_of(&|_| {}), (Lighting::Multilayer, expected), "its layers in linear light, the border colour by its alpha, at the shader's defaults where unset");
+        assert_eq!(lighting_of(&|record| floats_of(record, &[("_LightingMapMode", 1.0)])).1.eased, 0, "a normalized light map is the half-Lambert term itself");
+        assert_eq!(lighting_of(&|record| record["declared"]["_ShadowNormalStrength"] = serde_json::json!({"float": 1.0})).1.eased, 0, "as is one of a shader that blends each layer's normal");
+        assert_eq!(lighting_of(&|record| colour_of(record, "_ShadowColor", [0.5, 0.5, 0.5, 0.0])).1.first, [1.0; 4], "a first colour with no alpha tints white");
+        assert_eq!(lighting_of(&|record| floats_of(record, &[("_ShadowStrength", 0.0)])).0, Lighting::Flat, "no shadow strength lights it flat");
     }
 
     #[test]
     fn a_poiyomi_record_draws_its_reflections_specular_and_cube_map_from_its_properties() {
-        use expressions::{Brdf, BrdfForm, CubeBlend, CubeDirection, CubeMap};
+        use look::{Brdf, BrdfForm, ColorBlend, CubeMap, Map};
         let model_of = |edit: &dyn Fn(&mut Value)| {
-            let bytes = exporter_edited(|avatar| {
-                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
-                avatar["materials"][poiyomi]["keywords"] = serde_json::json!(["MOCHIE_PBR", "_CUBEMAP"]);
-                let record = &mut avatar["materials"][poiyomi];
-                let properties = &mut record["properties"];
-                for (name, value) in [("_MochieBRDF", 1.0), ("_MochieMetallicMultiplier", 0.5), ("_MochieRoughnessMultiplier", 0.8), ("_MochieReflectionStrength", 0.2), ("_MochieSpecularStrength", 0.7), ("_MochieRoughnessMapInvert", 1.0), ("_MochieGSAAEnabled", 0.0), ("_MochieLitFallback", 0.0)] {
-                    properties[name] = serde_json::json!({"float": value});
-                }
-                properties["_MochieSpecularTint"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
-                for (name, value) in [("_CubeMapEnabled", 1.0), ("_CubeMapIntensity", 0.5), ("_CubemapBlendType", 1.0), ("_CubeMapBlendAmount", 0.25), ("_CubeMapSmoothness", 0.5), ("_CubeMapEmissionStrength", 2.0), ("_CubeMapUVMode", 0.0), ("_CubeMapLightMask", 1.0)] {
-                    properties[name] = serde_json::json!({"float": value});
-                }
-                properties["_CubeMapColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 1.0]});
-                properties["_LightingAOMaps"] = properties["_MainTex"].clone();
-                properties["_LightDataAOStrengthG"] = serde_json::json!({"float": 0.5});
+            recorded("poiyomi", |record| {
+                floats_of(record, &[("_MochieBRDF", 1.0), ("_MochieMetallicMultiplier", 0.5), ("_MochieRoughnessMultiplier", 0.8), ("_MochieReflectionStrength", 0.2), ("_MochieSpecularStrength", 0.7), ("_MochieRoughnessMapInvert", 1.0), ("_MochieGSAAEnabled", 0.0), ("_MochieLitFallback", 0.0)]);
+                floats_of(record, &[("_CubeMapEnabled", 1.0), ("_CubeMapIntensity", 0.5), ("_CubemapBlendType", 1.0), ("_CubeMapBlendAmount", 0.25), ("_CubeMapSmoothness", 0.5), ("_CubeMapEmissionStrength", 2.0), ("_CubeMapUVMode", 0.0), ("_CubeMapLightMask", 1.0), ("_LightDataAOStrengthG", 0.5)]);
+                colour_of(record, "_MochieSpecularTint", [1.0, 0.5, 0.0, 1.0]);
+                colour_of(record, "_CubeMapColor", [1.0, 0.5, 0.0, 1.0]);
+                put(record, "_LightingAOMaps", textured());
                 edit(record);
-            });
-            let avatar = avatar_core::read(&bytes).unwrap().model;
-            let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Poiyomi).unwrap();
-            (Model::parse(&bytes).unwrap(), at)
+            })
         };
         let (model, at) = model_of(&|_| ());
-        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
         let half = srgb_to_linear(0.5);
-        assert_eq!(look.brdf, Some(Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [false, true, false, false], specular_tint: [1.0, half, 0.0], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene: true, form: BrdfForm::Grazing }), "its levels, inversions and tints in linear light, reflecting the unassigned cube");
-        assert_eq!(look.cube_map, Some(CubeMap { color: [0.5, 0.5 * half, 0.0], cube: None, lod: 2.0, direction: CubeDirection::View, blend: CubeBlend::Multiply, amount: 0.25, emission: 2.0, light_mask: 1.0 }), "its colour by its brightness, at the level its smoothness takes");
-        let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
-        assert!(features.brdf && features.cube_map, "its draw compiles both");
-        let masks = |model: &Model, at: usize| model.images[model.materials[at].own.unwrap().module_masks.unwrap()].rgba.chunks_exact(4).map(|texel| [texel[0], texel[1]]).collect::<Vec<_>>();
-        let occluded = masks(&model, at);
-        assert_eq!(occluded, vec![[255, 128]], "the red map's green, at half strength, occludes its reflections by half; its red occludes none, and no cube mask covers red");
-        let (unoccluding, at) = model_of(&|record| record["properties"]["_LightDataAOStrengthG"] = serde_json::json!({"float": 0.0}));
-        assert_eq!(masks(&unoccluding, at), vec![[255, 255]], "an occlusion of no strength leaves its reflections whole");
-        let form = |declared: &[(&str, f32)], saved: &[(&str, f32)]| {
+        let (look, features) = (*model.materials[at].look, model.materials[at].features);
+        assert_eq!(look.brdf, Brdf { levels: [0.5, 0.8, 0.2, 0.7], inverts: [0.0, 1.0, 0.0, 0.0], specular_tint: [1.0, half, 0.0, 1.0], reflection_tint: [1.0; 4], gsaa: [0.0; 2], fresnel: [1.0; 2], lit_cube: 0, cube: -1, form: BrdfForm::Grazing as u32, ..Brdf::default() }, "its levels, inversions and tints in linear light, reflecting the unassigned cube");
+        assert_eq!(look.cube_map, CubeMap { color: [1.0, half, 0.0, 1.0], intensity: 0.5, lod: 2.0, direction: 0, blend: ColorBlend::Multiply as u32, amount: 0.25, emission: 2.0, light_mask: 1.0, cube: -1, normal: 1.0, ..CubeMap::default() }, "its colour and brightness, at the level its smoothness takes");
+        assert!(features.brdf && features.cube_map, "it compiles both");
+        let occlusion = |(model, at): &(Model, usize)| held(model, *at, Map::Masks).map(|masks| masks.image.rgba[..2].to_vec());
+        assert_eq!(occlusion(&(model, at)), Some(vec![255, 128]), "the red map's green, at half strength, occludes its reflections by half; its red occludes none, and no cube mask covers red");
+        assert_eq!(occlusion(&model_of(&|record| floats_of(record, &[("_LightDataAOStrengthG", 0.0)]))), Some(vec![255, 255]), "an occlusion of no strength leaves its reflections whole");
+        let form = |declared: &[(&str, f32)], saved: &[(&str, f64)]| {
             let (model, at) = model_of(&|record| {
                 for &(name, value) in declared {
                     record["declared"][name] = serde_json::json!({"float": value});
                 }
-                for &(name, value) in saved {
-                    record["properties"][name] = serde_json::json!({"float": value});
-                }
+                floats_of(record, saved);
             });
-            model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look].brdf.as_ref().unwrap().form
+            let brdf = model.materials[at].look.brdf;
+            (brdf.form, brdf.fresnel, brdf.exposure_occlusion)
         };
-        assert_eq!(form(&[("_SFExposureOcclusion", 0.0), ("_RefSpecFresnel", 1.0)], &[("_SFExposureOcclusion", 0.25)]), BrdfForm::Exposed { exposure_occlusion: 0.25 }, "a shader declaring exposure occlusion draws as 9.2 with it does, at the material's value");
-        assert_eq!(form(&[("_RefSpecFresnel", 1.0), ("_RefSpecFresnelBack", 1.0)], &[("_RefSpecFresnel", 0.5), ("_RefSpecFresnelBack", 0.75)]), BrdfForm::Fresnel { front: 0.5, back: 0.75 }, "one declaring the Fresnel strengths draws as 9.1 does");
-        assert_eq!(form(&[("_RefSpecFresnel_Locked", 1.0), ("_RefSpecFresnelBack", 1.0)], &[]), BrdfForm::Fresnel { front: 1.0, back: 1.0 }, "a locked shader keeping a strength animatable declares it under its suffixed name");
-        assert_eq!(form(&[], &[("_SFExposureOcclusion", 0.25), ("_RefSpecFresnel", 0.5)]), BrdfForm::Grazing, "a value the material kept from another shader does not change its form");
-        let (turned, at) = model_of(&|record| record["properties"]["_CubeMapRotation"] = serde_json::json!({"vector": [0.0, 90.0, 0.0, 0.0]}));
-        let look = &turned.looks.as_ref().unwrap().materials[turned.materials[at].own.unwrap().look];
-        assert!(look.cube_map.is_none() && look.brdf.is_some(), "a turned cube map is not drawn");
-        let (unbuilt, at) = model_of(&|record| record["keywords"] = serde_json::json!(["_CUBEMAP"]));
-        let look = &unbuilt.looks.as_ref().unwrap().materials[unbuilt.materials[at].own.unwrap().look];
-        assert!(look.brdf.is_none() && look.cube_map.is_some(), "a shader built without the reflections' keyword draws none");
-        assert!(unbuilt.materials[at].own.unwrap().module_masks.is_none(), "and an unmasked cube map with nothing reflecting carries no masks");
+        assert_eq!(form(&[("_SFExposureOcclusion", 0.25), ("_RefSpecFresnel", 1.0)], &[]), (BrdfForm::Exposed as u32, [1.0; 2], 0.25), "a shader declaring exposure occlusion draws as 9.2 with it does, at the material's value");
+        assert_eq!(form(&[("_RefSpecFresnel", 0.5), ("_RefSpecFresnelBack", 0.75)], &[]), (BrdfForm::Fresnel as u32, [0.5, 0.75], 0.0), "one declaring the Fresnel strengths draws as 9.1 does");
+        assert_eq!(form(&[("_RefSpecFresnel_Locked", 1.0), ("_RefSpecFresnelBack", 1.0)], &[]).0, BrdfForm::Fresnel as u32, "a locked shader keeping a strength animatable declares it under its suffixed name");
+        assert_eq!(form(&[], &[("_SFExposureOcclusion", 0.25), ("_RefSpecFresnel", 0.5)]).0, BrdfForm::Grazing as u32, "a value the material kept from another shader does not change its form");
+        let (turned, at) = model_of(&|record| put(record, "_CubeMapRotation", serde_json::json!({"vector": [0.0, 90.0, 0.0, 0.0]})));
+        let features = turned.materials[at].features;
+        assert!(!features.cube_map && features.brdf, "a turned cube map is not drawn");
     }
 
     #[test]
-    fn a_liltoon_multi_record_draws_only_what_its_keywords_compile_and_a_shadow_without_a_texture_shades_its_colour() {
-        let model_of = |shader: &str, keywords: &[&str]| {
-            let bytes = exporter_edited(|avatar| {
-                let lil = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "liltoon").unwrap();
-                let record = &mut avatar["materials"][lil];
-                record["shaderName"] = serde_json::json!(shader);
+    fn a_liltoon_multi_record_draws_only_what_its_keywords_compile() {
+        let of = |keywords: &[&str]| {
+            let (model, at) = recorded("liltoon", |record| {
+                record["shaderName"] = "_lil/lilToonMulti".into();
                 record["keywords"] = serde_json::json!(keywords);
-                for (name, value) in [("_UseShadow", 1.0), ("_UseEmission", 1.0), ("_UseRim", 1.0)] {
-                    record["properties"][name] = serde_json::json!({"float": value});
-                }
-                record["properties"]["_Color"] = serde_json::json!({"color": [0.5, 0.5, 0.5, 1.0]});
-                record["properties"]["_Shadow2ndColor"] = serde_json::json!({"color": [0.0, 0.0, 0.0, 0.0]});
+                floats_of(record, &[("_UseShadow", 1.0), ("_UseEmission", 1.0), ("_UseRim", 1.0)]);
+                colour_of(record, "_Shadow2ndColor", [0.0; 4]);
             });
-            let avatar = avatar_core::read(&bytes).unwrap().model;
-            let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Liltoon).unwrap();
-            (Model::parse(&bytes).unwrap(), at)
+            let look::Features { shadow, second_shadow, emissions, lil_rim, .. } = model.materials[at].features;
+            (shadow, second_shadow, emissions, lil_rim, held(&model, at, look::Map::Shade).map(|shade| shade.image.rgba.clone()))
         };
-        let (model, at) = model_of("_lil/lilToonMulti", &[]);
-        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
-        assert!(matches!(look.lighting, expressions::Lighting::Flat { shadow: None, .. }) && look.emission.is_none() && look.rim.is_none() && model.materials[at].shades.is_none(), "Multi compiles none of them without their keywords");
-        let (model, at) = model_of("_lil/lilToonMulti", &["_REQUIRE_UV2", "_EMISSION", "_METALLICGLOSSMAP"]);
-        let look = &model.looks.as_ref().unwrap().materials[model.materials[at].own.unwrap().look];
-        assert!(look.emission.is_some() && look.rim.is_some());
-        let shades = model.materials[at].shades.as_ref().expect("a shadow without a main texture shades its colour");
-        assert!(shades.second.is_none(), "a transparent second shadow colour draws no second band");
-        let base = &model.images[model.materials[at].base_image.unwrap()];
-        assert_eq!((base.width, base.height, &base.rgba[..]), (1, 1, &[128, 128, 128, 255][..]), "the albedo is its colour");
-        let expected = srgb_to_linear(0.5) * srgb_to_linear(0.82);
-        assert!((srgb_to_linear(shades.first.rgba[0] as f32 / 255.0) - expected).abs() < 0.01, "the shade is that colour under the default shadow colour");
+        assert_eq!(of(&[]), (false, false, 0, false, None), "Multi compiles none of them without their keywords");
+        assert_eq!(of(&["_REQUIRE_UV2", "_EMISSION", "_METALLICGLOSSMAP"]), (true, false, 1, true, Some(vec![0; 4])), "a transparent second shadow colour draws no second band, and a shadow with no texture shades the albedo");
     }
+
     #[test]
-    fn a_liltoon_record_draws_its_light_shadow_rim_emission_and_outline_over_its_laid_layers() {
-        use expressions::{Lighting, SecondShadow, Shadow};
+    fn a_liltoon_record_draws_its_light_shadow_rim_emission_layer_and_outline() {
+        use look::{ColorBlend, LilRim, Lighting, Shadow, PLAIN_ST};
+        let (model, at) = recorded("liltoon", |record| {
+            put(record, "_Main2ndTex", textured());
+            floats_of(record, &[("_UseShadow", 1.0), ("_ShadowBorder", 0.6), ("_ShadowBlur", 0.2), ("_ShadowStrength", 0.5), ("_LightMaxLimit", 0.8), ("_UseMain2ndTex", 1.0), ("_Main2ndTexBlendMode", 3.0), ("_UseEmission", 1.0), ("_EmissionBlend", 0.5), ("_UseRim", 1.0), ("_RimBorder", 0.3), ("_OutlineWidth", 0.2)]);
+            colour_of(record, "_ShadowColor", [0.5, 0.25, 1.0, 1.0]);
+            colour_of(record, "_EmissionColor", [1.0, 0.5, 0.0, 0.5]);
+            record["shaderName"] = "Hidden/lilToonOutline".into();
+        });
+        let material = &model.materials[at];
+        let look = &material.look;
+        assert_eq!((material.features.lighting, look.light_floor, look.light_cap), (Lighting::Flat, 0.05, 0.8), "lilToon lights flat between its light limits");
+        let [half, quarter] = [0.5, 0.25].map(srgb_to_linear);
+        let expected = Shadow { color: [half, quarter, 1.0, 1.0], second: [srgb_to_linear(0.68), srgb_to_linear(0.66), srgb_to_linear(0.79), 1.0], edge: [1.0, srgb_to_linear(0.1), 0.0, 0.0], st: look.st, second_st: look.st, border: 0.6, blur: 0.2, strength: 0.5, main: 0.0, second_border: 0.15, second_blur: 0.1, edge_range: 0.08, normal: 1.0, on: 1, ..Shadow::default() };
+        assert_eq!((look.shadow, material.features.second_shadow), (expected, true), "its shadow at lilToon's defaults but where set");
+        let outline = material.outline.as_ref().unwrap();
+        assert!(outline.factor == 0.002 && outline.layer.is_some(), "an outline shader's hull as wide as its width in centimetres: {}", outline.factor);
+        let LilRim { border, color, backface, .. } = look.lil_rim;
+        assert_eq!((border, color, backface), (0.3, [srgb_to_linear(0.66), half, srgb_to_linear(0.48), 1.0], 0), "its rim light at lilToon's defaults but where set");
+        assert!(material.features.lil_rim && !material.features.rim_shade, "no rim shade where it is off");
+        assert_eq!(look.emissions[0].color, [0.5, half * 0.5, 0.0, 0.5], "its emission colour in linear light under its alpha, by its blend");
+        let layer = look.decals[0];
+        assert_eq!((layer.blend, layer.place, layer.st, layer.tiled), (ColorBlend::Multiply as u32, [0.0, 0.0, 1.0, 1.0], PLAIN_ST, 1), "its second texture multiplied over the first");
+    }
+
+    /// As `recorded`, with a clip that holds the first renderer drawing the material at `ends` of its properties.
+    fn moved(shader: &str, ends: &[(&str, [f64; 2])], edit: impl FnOnce(&mut Value)) -> (Model, usize) {
+        let mut at = 0;
         let bytes = exporter_edited(|avatar| {
-            let records = avatar["materials"].as_array().unwrap();
-            let main = records.iter().find_map(|record| record["properties"].get("_MainTex").cloned()).unwrap();
-            let lil = records.iter().position(|record| record["shader"] == "liltoon").unwrap();
-            let properties = &mut avatar["materials"][lil]["properties"];
-            properties["_MainTex"] = main.clone();
-            properties["_Main2ndTex"] = main;
-            for (name, value) in [("_UseShadow", 1.0), ("_ShadowBorder", 0.6), ("_ShadowBlur", 0.2), ("_ShadowStrength", 0.5), ("_LightMaxLimit", 0.8), ("_UseMain2ndTex", 1.0), ("_Main2ndTexBlendMode", 3.0), ("_UseEmission", 1.0), ("_EmissionBlend", 0.5), ("_UseRim", 1.0), ("_RimBorder", 0.3)] {
-                properties[name] = serde_json::json!({"float": value});
+            let records = avatar["materials"].as_array_mut().unwrap();
+            at = records.iter().position(|record| record["shader"] == shader).unwrap();
+            for (name, [rest, _]) in ends {
+                records[at]["declared"][name] = serde_json::json!({"float": rest});
             }
-            properties["_ShadowColor"] = serde_json::json!({"color": [0.5, 0.25, 1.0, 1.0]});
-            properties["_EmissionColor"] = serde_json::json!({"color": [1.0, 0.5, 0.0, 0.5]});
-            properties["_OutlineWidth"] = serde_json::json!({"float": 0.2});
-            avatar["materials"][lil]["shaderName"] = serde_json::json!("Hidden/lilToonOutline");
+            edit(&mut records[at]);
+            avatar["renderers"][0]["materials"][0] = at.into();
+            let node = avatar["renderers"][0]["node"].clone();
+            let mut clip = avatar["clips"][0].clone();
+            clip["name"] = "moves".into();
+            clip["slotCurves"] = serde_json::json!([]);
+            let mut curve = clip["curves"][0].clone();
+            clip["curves"] = ends.iter().map(|(name, [rest, end])| {
+                curve["binding"] = serde_json::json!({"type": "materialProperty", "node": node, "property": name});
+                curve["curve"]["keys"] = [(0.0, rest), (1.0, end)].iter().map(|(time, value)| serde_json::json!({"time": time, "value": value, "inTangent": 0.0, "outTangent": 0.0, "inWeight": 0.0, "outWeight": 0.0, "weightedMode": "none"})).collect();
+                curve.clone()
+            }).collect();
+            avatar["clips"].as_array_mut().unwrap().push(clip);
         });
-        let avatar = avatar_core::read(&bytes).unwrap().model;
-        let model = Model::parse(&bytes).unwrap();
-        let at = avatar.materials.iter().position(|record| record.shader == avatar_core::model::ShaderFamily::Liltoon).unwrap();
-        let own = model.materials[at].own.unwrap();
-        let look = &model.looks.as_ref().unwrap().materials[own.look];
-        let second = SecondShadow { border: 0.15, blur: 0.1, weight: 1.0 };
-        assert_eq!(look.lighting, Lighting::Flat { cap: Some(0.8), shadow: Some(Shadow { border: 0.6, blur: 0.2, strength: 0.5, second: Some(second), edge: Some(expressions::ShadowEdge { color: [1.0, srgb_to_linear(0.1), 0.0], range: 0.08 }) }) }, "lilToon lights flat under its light limit, shaded by its toon shadow");
-        let outline = model.materials[at].outline.as_ref().unwrap();
-        assert_eq!((outline.factor, outline.layered), (0.002, true), "an outline shader's hull as wide as its width in centimetres");
-        let rim = look.rim.as_ref().unwrap();
-        assert_eq!((rim.border, rim.color, rim.backface), (0.3, [srgb_to_linear(0.66), srgb_to_linear(0.5), srgb_to_linear(0.48)], false), "its rim light at lilToon's defaults but where set");
-        assert!(look.rim_shade.is_none(), "no rim shade where it is off");
-        let emission = look.emission.as_ref().unwrap();
-        assert_eq!((emission.color, emission.strength), ([0.5, srgb_to_linear(0.5) * 0.5, 0.0], 0.5), "its emission colour in linear light under its alpha, by its blend");
-        let base = &model.images[model.materials[at].base_image.unwrap()];
-        let shades = model.materials[at].shades.as_ref().unwrap();
-        assert!(shades.second.is_some(), "the default second shade colour is opaque, so a second band is drawn");
-        let first = &shades.first;
-        assert_eq!((first.width, first.height), (base.width, base.height), "each shade lies over the laid albedo");
-        let texel = |image: &Image, at: usize, k: usize| srgb_to_linear(image.rgba[at * 4 + k] as f32 / 255.0);
-        let lit = (0..base.rgba.len() / 4).max_by_key(|&at| (0..3).map(|k| base.rgba[at * 4 + k] as u32).sum::<u32>()).unwrap();
-        assert!((0..3).any(|k| texel(base, lit, k) > 0.05), "a lit texel to compare");
-        for (k, tint) in [0.5, 0.25, 1.0].into_iter().enumerate() {
-            let shaded = texel(base, lit, k) * srgb_to_linear(tint);
-            assert!((texel(first, lit, k) - shaded).abs() < 0.02, "channel {k}: the shade is the albedo times the shadow colour");
-        }
-        assert_eq!(first.rgba[lit * 4 + 3], 255, "no strength mask, so the shadow's strength is whole");
+        (Model::parse(&bytes).unwrap(), at)
     }
+
+    /// The cutoff of a blended lilToon Multi record of that transparent mode.
+    fn cut_multi(mode: f64) -> f32 {
+        let (model, at) = recorded("liltoon", |record| {
+            record["shaderName"] = "_lil/lilToonMulti".into();
+            record["blend"] = serde_json::json!({"srcColor": "srcAlpha", "dstColor": "oneMinusSrcAlpha", "srcAlpha": "one", "dstAlpha": "oneMinusSrcAlpha", "colorOp": "add", "alphaOp": "add"});
+            floats_of(record, &[("_TransparentMode", mode), ("_Cutoff", 0.5)]);
+        });
+        model.materials[at].cutoff
+    }
+
     #[test]
-    fn an_exporter_files_audio_link_terms_reach_the_looks_that_draw_them() {
-        let looks_of = |edit: &dyn Fn(&mut Value)| {
-            let bytes = exporter_edited(|avatar| {
-                let poiyomi = avatar["materials"].as_array().unwrap().iter().position(|record| record["shader"] == "poiyomi").unwrap();
-                let properties = &mut avatar["materials"][poiyomi]["properties"];
-                for (name, value) in [("_EnableAudioLink", 1.0), ("_EnableEmission", 1.0), ("_EmissionStrength", 0.0), ("_EmissionAL0Enabled", 1.0), ("_EmissionAL0StrengthBand", 4.0), ("_MatcapEnable", 1.0), ("_Matcap0ALEnabled", 1.0), ("_Matcap2Enable", 1.0), ("_Matcap2Rotation", 0.5), ("_Matcap1ALEnabled", 1.0)] {
-                    properties[name] = serde_json::json!({"float": value});
-                }
-                for (name, value) in [("_EmissionColor", [1.0, 1.0, 1.0, 1.0]), ("_EmissionAL0StrengthMod", [0.0, 2.0, 0.0, 0.0]), ("_Matcap0ALIntensityAdd", [0.0, 1.0, 0.0, 0.0]), ("_Matcap1ALIntensityAdd", [0.0, 1.0, 0.0, 0.0])] {
-                    properties[name] = serde_json::json!({"vector": value});
-                }
-                edit(properties);
-            });
-            let avatar = avatar_core::read(&bytes).unwrap().model;
-            let model = Model::parse(&bytes).unwrap();
-            let at = avatar.materials.iter().position(|record| record.shader_name == ".poiyomi/Poiyomi Toon").unwrap();
-            let look = model.materials[at].own.map(|own| model.looks.as_ref().unwrap().materials[own.look].clone());
-            let features = model.skinned().unwrap().draws.iter().find(|draw| draw.material == at).unwrap().features;
-            (look, model.looks.as_ref().unwrap().hears(), features.audio_link, avatar_core::audio_link::poiyomi::terms(&avatar.materials[at]))
+    fn what_a_clip_turns_on_is_compiled_and_drawn_only_while_it_is_on() {
+        let (model, at) = moved("liltoon", &[("_UseShadow", [0.0, 1.0]), ("_UseRim", [0.0, 1.0]), ("_UseRimShade", [0.0, 1.0]), ("_UseBumpMap", [0.0, 1.0])], |record| put(record, "_BumpMap", textured()));
+        let (features, look) = (model.materials[at].features, &model.materials[at].look);
+        assert!(features.shadow && features.lil_rim && features.rim_shade && features.normal, "{features:?}");
+        assert_eq!((look.shadow.on, look.lil_rim.color[3], look.lil_rim.shade[3], look.normal_scale), (0, 0.0, 0.0, 0.0), "at rest none of them draws");
+        let (model, at) = moved("poiyomi", &[("_MainColorAdjustToggle", [0.0, 1.0]), ("_MainHueShiftToggle", [0.0, 1.0])], |_| ());
+        assert!(model.materials[at].features.adjust && model.materials[at].look.hued == 0, "two properties one clip moves together, neither of which does anything alone");
+        let (model, at) = moved("poiyomi", &[("_MainColorAdjustToggle", [0.0, 1.0]), ("_MainHueShiftToggle", [1.0, 0.0]), ("_MainAlphaMaskMode", [0.0, 3.0])], |record| floats_of(record, &[("_AlphaMaskValue", 0.5)]));
+        assert!(model.materials[at].features.adjust && model.materials[at].features.alpha, "one a clip raises while it lowers what it needs");
+        assert_eq!([0.0, 1.0, 2.0, 3.0].map(cut_multi), [0.0, 0.5, 0.5, 0.0], "Multi's transparent modes name the ones that cut");
+        let blended = |record: &mut Value| {
+            record["blend"] = serde_json::json!({"srcColor": "srcAlpha", "dstColor": "oneMinusSrcAlpha", "srcAlpha": "one", "dstAlpha": "oneMinusSrcAlpha", "colorOp": "add", "alphaOp": "add"});
         };
-        let (look, hears, compiled, terms) = looks_of(&|_| {});
-        let (look, terms) = (look.unwrap(), terms.unwrap());
-        assert_eq!(look.emission.as_ref().map(|emission| emission.strength), Some(0.0), "an emission AudioLink lights is drawn though it rests dark");
-        let heard = look.audio_link.as_ref().unwrap();
-        assert_eq!(heard.terms.emission, terms.emission, "its emission terms as avatar-core reads them");
-        assert_eq!(heard.terms.matcaps[0], terms.matcaps[0]);
-        assert!(terms.matcaps[1].is_some() && heard.terms.matcaps[1].is_none(), "a matcap the look does not draw keeps no terms");
-        assert_eq!(heard.overrides, None);
-        assert!(hears && compiled, "the figure listens and its draw compiles AudioLink");
-        let (look, _, _, _) = looks_of(&|properties| {
-            properties["_AudioLinkBandOverridesEnabled"] = serde_json::json!({"float": 1.0});
-            properties["_AudioLinkBandOverrideSliders"] = serde_json::json!({"vector": [0.1, 0.2, 0.3, 0.4]});
+        let cut = |shader: &str, clip: &[(&str, [f64; 2])], edit: &dyn Fn(&mut Value)| {
+            let (model, at) = moved(shader, clip, |record| {
+                blended(record);
+                edit(record);
+            });
+            (model.materials[at].cutoff, model.materials[at].discards)
+        };
+        assert_eq!(cut("poiyomi", &[("_Cutoff", [0.0, 1.0])], &|_| ()), (0.0, true), "a blended surface a clip cuts away");
+        assert_eq!(cut("poiyomi", &[("_Cutoff", [0.0, 0.0])], &|_| ()), (0.0, false));
+        assert_eq!(cut("poiyomi", &[("_Clip", [0.25, 0.25])], &|record| floats_of(record, &[("_Cutoff", 0.5)])), (0.25, true), "Poiyomi 6 cuts at its own");
+        assert_eq!(["Hidden/lilToonTransparent", "_lil/[Optional] lilToonOverlay", "Hidden/lilToonGem"].map(|name| cut("liltoon", &[("_Cutoff", [0.5, 0.5])], &|record| record["shaderName"] = name.into())), [(0.5, true), (0.5, true), (0.0, false)], "lilToon cuts its transparent surfaces and not its gems");
+    }
+
+    #[test]
+    fn what_a_material_holds_while_no_clip_writes_it_is_compiled() {
+        // The renderer's first material saves both a decal and the alpha it sets at 1, its second at 0; the clip playing
+        // at rest writes 0, and another the decal at 1 where it writes one.
+        let cutting = |names: &[&str], other: &[&str]| {
+            let mut second = 0;
+            let bytes = exporter_edited(|avatar| {
+                let records = avatar["materials"].as_array_mut().unwrap();
+                let first = records.iter().position(|record| record["shader"] == "poiyomi").unwrap();
+                second = (first + 1) % records.len();
+                records[second] = records[first].clone();
+                for (at, value) in [(first, 1.0), (second, 0.0)] {
+                    for name in ["_DecalEnabled", "_DecalOverrideAlpha"] {
+                        records[at]["declared"][name] = serde_json::json!({"float": value});
+                    }
+                }
+                avatar["renderers"][0]["materials"] = serde_json::json!([first, second]);
+                let node = avatar["renderers"][0]["node"].clone();
+                let curve = avatar["clips"][0]["curves"][0].clone();
+                let mut hold = |clip: usize, name: &str, value: f64| {
+                    let mut curve = curve.clone();
+                    curve["binding"] = serde_json::json!({"type": "materialProperty", "node": node, "property": name});
+                    curve["curve"]["keys"].as_array_mut().unwrap().iter_mut().for_each(|key| key["value"] = value.into());
+                    avatar["clips"][clip]["curves"].as_array_mut().unwrap().push(curve);
+                };
+                names.iter().for_each(|name| hold(0, name, 0.0));
+                other.iter().for_each(|name| hold(1, name, 1.0));
+            });
+            Model::parse(&bytes).unwrap().materials[second].features.cutting
+        };
+        let both = ["_DecalEnabled", "_DecalOverrideAlpha"];
+        assert_eq!(cutting(&both, &[]), 1, "the renderer's first material sets what its others hold");
+        assert_eq!(cutting(&both, &both[..1]), 1, "and what they hold beside what a clip writes");
+        assert_eq!(cutting(&[], &[]), 0, "a property no clip writes is each material's own");
+    }
+
+    #[test]
+    fn a_records_audio_link_terms_reach_what_it_draws() {
+        let of = |edit: &dyn Fn(&mut Value)| {
+            let (model, at) = recorded("poiyomi", |record| {
+                record["keywords"] = serde_json::json!([]);
+                floats_of(record, &[("_EnableAudioLink", 1.0), ("_EnableEmission", 1.0), ("_EmissionStrength", 0.0), ("_EmissionAL0Enabled", 1.0), ("_EmissionAL0StrengthBand", 4.0), ("_MatcapEnable", 1.0), ("_Matcap0ALEnabled", 1.0), ("_Matcap1ALEnabled", 1.0)]);
+                for (name, value) in [("_EmissionAL0StrengthMod", [0.0, 2.0, 0.0, 0.0]), ("_Matcap0ALIntensityAdd", [0.0, 1.0, 0.0, 0.0]), ("_Matcap1ALIntensityAdd", [0.0, 1.0, 0.0, 0.0])] {
+                    put(record, name, serde_json::json!({"vector": value}));
+                }
+                edit(record);
+            });
+            (model.materials[at].look.heard, model.materials[at].features)
+        };
+        let (heard, features) = of(&|_| {});
+        assert_eq!((heard.add.range, heard.add.band, heard.add.present), ([0.0, 2.0], avatar_core::audio_link::poiyomi::Band::Volume as u32, 1), "an emission AudioLink lights is heard though it rests dark");
+        assert_eq!(heard.matcap_intensity.map(|term| term.present), [1, 0, 0, 0], "a matcap it does not draw keeps no terms");
+        assert!(features.audio_link && features.emissions == 1 && heard.overridden == 0);
+        let (heard, _) = of(&|record| {
+            floats_of(record, &[("_AudioLinkBandOverridesEnabled", 1.0)]);
+            put(record, "_AudioLinkBandOverrideSliders", serde_json::json!({"vector": [0.1, 0.2, 0.3, 0.4]}));
         });
-        assert_eq!(look.unwrap().audio_link.unwrap().overrides, Some([0.1, 0.2, 0.3, 0.4]));
-        let (look, _, _, _) = looks_of(&|properties| {
-            properties["_EnableEmission"] = serde_json::json!({"float": 0.0});
-            properties["_EnableEmission1"] = serde_json::json!({"float": 1.0});
-            properties["_EmissionStrength1"] = serde_json::json!({"float": 1.0});
-        });
-        let look = look.unwrap();
-        assert!(look.emission.is_some() && look.audio_link.unwrap().terms.emission.is_none(), "AudioLink moves only the first emission");
-        let (look, _, _, _) = looks_of(&|properties| {
-            properties["_EnableEmission1"] = serde_json::json!({"float": 1.0});
-            properties["_EmissionStrength1"] = serde_json::json!({"float": 1.0});
-        });
-        let look = look.unwrap();
-        assert!(look.emission.as_ref().is_some_and(|emission| emission.strength == 0.0) && look.audio_link.unwrap().terms.emission.is_some(), "the first emission AudioLink lights is drawn over a second that glows at rest");
-        let (look, hears, compiled, _) = looks_of(&|properties| {
-            properties["_EmissionAL0Enabled"] = serde_json::json!({"float": 0.0});
-            properties["_Matcap0ALEnabled"] = serde_json::json!({"float": 0.0});
-        });
-        assert!(look.unwrap().audio_link.is_none() && !hears && !compiled, "terms only on what the look does not draw are none");
-        let (look, hears, compiled, _) = looks_of(&|properties| properties["_EnableAudioLink"] = serde_json::json!({"float": 0.0}));
-        assert!(look.unwrap().audio_link.is_none() && !hears && !compiled, "a material with AudioLink off follows none");
+        assert_eq!((heard.overridden, heard.overrides), (1, [0.1, 0.2, 0.3, 0.4]));
+        let (heard, _) = of(&|record| floats_of(record, &[("_EnableEmission", 0.0), ("_EnableEmission1", 1.0), ("_EmissionStrength1", 1.0)]));
+        assert_eq!(heard.add.present, 0, "AudioLink moves only the first emission");
+        assert!(!of(&|record| floats_of(record, &[("_EmissionAL0Enabled", 0.0), ("_Matcap0ALEnabled", 0.0)])).1.audio_link, "terms only on what it does not draw are none");
+        assert!(!of(&|record| floats_of(record, &[("_EnableAudioLink", 0.0)])).1.audio_link, "a material with AudioLink off follows none");
+    }
+
+    #[test]
+    fn a_vertexs_frame_holds_its_second_uvs_tile() {
+        let tile = |x: f32, y: f32| frame(None, Vec2::new(x, y)) >> 26;
+        // glTF's V runs down from the top of Unity's.
+        assert_eq!([tile(0.5, 0.5), tile(3.5, 0.5), tile(2.5, -0.5), tile(0.0, -2.1), tile(-0.5, 0.5), tile(4.5, 0.5), tile(0.5, 1.5)], [1, 4, 7, 13, 0, 0, 0]);
     }
 
     #[test]

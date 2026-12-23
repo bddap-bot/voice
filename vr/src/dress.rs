@@ -415,9 +415,9 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
     let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     drop(bytes);
-    let brdfs = puppet.model.looks.iter().flat_map(|looks| &looks.materials).map(|look| look.brdf.as_ref());
-    if let Some(look) = reflects_scene_cube(brdfs, scene_cube) {
-        return Err(format!("the scene's reflection cube is {}x{} texels, which Poiyomi reflects on material {look} in place of its own, and the overlay draws only its own", scene_cube[0], scene_cube[1]));
+    // Poiyomi reflects the scene's cube where it holds two texels or more and the material is not forced to its own.
+    if let Some(material) = puppet.model.looks.reflects_scene.filter(|_| scene_cube[0] * scene_cube[1] >= 2) {
+        return Err(format!("the scene's reflection cube is {}x{} texels, which Poiyomi reflects on material {material} in place of its own, and the overlay draws only its own", scene_cube[0], scene_cube[1]));
     }
     let mut tips = Vec::new();
     for row in table("chains.tsv")?.iter().skip(1) {
@@ -442,8 +442,8 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut written = String::new();
     let mut drew = vec![false; puppet.particles.len()];
     loop {
-        let Some((frame, pose, materials)) = core.step(&puppet.model, &mut puppet.drawn.hidden)? else { break };
-        puppet.drawn.rematerial(&materials);
+        let Some((frame, pose)) = core.step(&puppet.model, &mut puppet.core.targets, &mut puppet.drawn.hidden)? else { break };
+        puppet.drawn.rematerial(&mut puppet.core.targets.shown);
         if !puppet.particles.is_empty() {
             crate::evaluated::drive_particles(&core.evaluator, &mut puppet.particles);
             puppet.particles.step(&puppet.model.worlds(&pose), glam::Mat4::IDENTITY, RECORDED_DELTA);
@@ -481,11 +481,10 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
 }
 
 /// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it,
-/// its output laid over the figure as the overlay lays a live evaluator's.
+/// its output laid over the figure by the live evaluator's targets.
 struct Core {
     replay: avatar_core::replay::Replay,
     evaluator: avatar_core::evaluate::Evaluator,
-    targets: crate::evaluated::Targets,
     tips: Vec<avatar_core::replay::Tip>,
 }
 
@@ -500,17 +499,15 @@ impl Core {
         let replay = avatar_core::replay::Replay::new(&avatar, &mut evaluator, file)?;
         let nodes = avatar_core::physbones::Nodes::read(&avatar).map_err(|error| format!("{error:?}"))?;
         let tips = avatar_core::replay::tips(&avatar, &nodes, &avatar_core::replay::paths(&avatar, &nodes), &evaluator);
-        let targets = crate::evaluated::Targets::new(&avatar, &evaluator, &crate::vrm::material_records::at_rest(&avatar));
-        Ok(Core { replay, evaluator, targets, tips })
+        Ok(Core { replay, evaluator, tips })
     }
 
-    /// The next frame's pose, and the materials its clips move; None once the script has ended.
-    #[allow(clippy::type_complexity)]
-    fn step(&mut self, model: &crate::vrm::Model, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose, Vec<(usize, crate::vrm::Material)>)>, String> {
+    /// The next frame and its pose, laid over the figure by `targets`; None once the script has ended.
+    fn step(&mut self, model: &crate::vrm::Model, targets: &mut crate::evaluated::Targets, hidden: &mut std::collections::HashSet<usize>) -> Result<Option<(i64, crate::vrm::Pose)>, String> {
         let Some(frame) = self.replay.step(&mut self.evaluator)? else { return Ok(None) };
         let mut pose = model.rest();
-        let moved = self.targets.apply(&self.evaluator, &model.materials, &mut pose, hidden);
-        Ok(Some((frame as i64, pose, moved)))
+        targets.apply(&self.evaluator, &mut pose, hidden);
+        Ok(Some((frame as i64, pose)))
     }
 }
 
@@ -564,15 +561,6 @@ fn reference_camera(camera: &serde_json::Value) -> Result<Camera, String> {
     Ok(Camera { view, lights, width, height, background, scene_cube })
 }
 
-/// The first look whose Poiyomi reflection would reflect a scene cube of `size` texels in place of the material's own:
-/// Poiyomi takes the scene's where it holds two texels or more and the material is not forced to its own.
-fn reflects_scene_cube<'a>(brdfs: impl IntoIterator<Item = Option<&'a crate::vrm::expressions::Brdf>>, size: [u64; 2]) -> Option<usize> {
-    if size[0] * size[1] < 2 {
-        return None;
-    }
-    brdfs.into_iter().position(|brdf| brdf.is_some_and(|brdf| brdf.reflects_scene && brdf.levels[2] != 0.0))
-}
-
 /// A transform in Unity's left-handed axes, as the same transform in the overlay's right-handed ones.
 fn from_unity(position: Vec3, rotation: glam::Quat) -> glam::Mat4 {
     glam::Mat4::from_rotation_translation(glam::Quat::from_xyzw(rotation.x, -rotation.y, -rotation.z, rotation.w), Vec3::new(-position.x, position.y, position.z))
@@ -607,22 +595,6 @@ mod tests {
         }
         camera["lighting"].as_object_mut().unwrap().remove("reflection");
         assert_eq!(reference_camera(&camera).err().as_deref(), Some("camera.json: no /lighting/reflection/size"));
-    }
-
-    #[test]
-    fn only_a_poiyomi_reflection_not_forced_to_its_own_cube_reflects_a_scene_cube_of_two_texels_or_more() {
-        use crate::vrm::expressions::Brdf;
-        let brdf = |reflection: f32, reflects_scene: bool| Brdf { levels: [0.0, 0.5, reflection, 1.0], inverts: [false; 4], specular_tint: [1.0; 3], reflection_tint: [1.0; 3], gsaa: None, cube: None, lit_cube: false, reflects_scene, form: crate::vrm::expressions::BrdfForm::Grazing };
-        fn looks(second: Option<&Brdf>) -> [Option<&Brdf>; 2] {
-            [None, second]
-        }
-        assert_eq!(reflects_scene_cube(looks(None), [128, 128]), None, "no material reflects");
-        assert_eq!(reflects_scene_cube(looks(Some(&brdf(1.0, false))), [128, 128]), None, "forced to its own cube");
-        assert_eq!(reflects_scene_cube(looks(Some(&brdf(0.0, true))), [128, 128]), None, "reflecting nothing");
-        let reflecting = brdf(1.0, true);
-        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [1, 1]), None, "a one-texel cube leaves it reflecting its own");
-        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [2, 1]), Some(1));
-        assert_eq!(reflects_scene_cube(looks(Some(&reflecting)), [128, 128]), Some(1));
     }
 
     #[test]
@@ -676,12 +648,29 @@ mod tests {
             std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(gz), &mut text).map_err(|error| format!("{name}: {error}"))?;
             Ok(text)
         };
-        let model = Model::parse(&bytes).unwrap();
+        let (model, live) = Model::worn(&bytes).unwrap();
         let mut core = Core::with(&bytes, file).unwrap();
+        let avatar = crate::vrm::core_avatar(&bytes).unwrap();
+        let mut targets = live.unwrap().build().unwrap().targets;
+        assert!(targets.all_reached(), "every blendshape the animator binds reaches a morph target");
+        // What Unity held each material property a clip moves, and each material slot, at, by frame.
+        let values = file("values.tsv").unwrap();
+        let mut recorded: std::collections::HashMap<i64, Vec<(&str, &str, &str)>> = std::collections::HashMap::new();
+        for line in values.lines() {
+            let mut cells = line.split('\t');
+            let (Some(frame), Some(name), Some(value)) = (cells.next(), cells.next(), cells.next()) else { continue };
+            let Some((kind, rest)) = name.split_once(':').filter(|(kind, _)| matches!(*kind, "mat" | "slot")) else { continue };
+            recorded.entry(frame.parse().unwrap()).or_default().push((kind, rest, value));
+        }
+        let node = |path: &str| avatar.model.renderers.iter().map(|renderer| renderer.node.0 as usize).find(|&node| avatar.gltf["nodes"][node]["name"] == path.rsplit('/').next().unwrap()).unwrap();
+        // Past every colour the recording's radial sweeps and the slot it swaps and swaps back.
+        const FRAMES: usize = 2100;
+        let mut held = std::collections::BTreeMap::new();
+        let (mut colours, mut filled) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         let mut hidden = model.hidden_at_rest();
         let (mut frames, mut first, mut moved) = (0, None, false);
-        while frames < 1200 {
-            let Some((_, pose, _)) = core.step(&model, &mut hidden).unwrap() else { break };
+        while frames < FRAMES {
+            let Some((frame, pose)) = core.step(&model, &mut targets, &mut hidden).unwrap() else { break };
             frames += 1;
             let worlds = model.worlds(&pose);
             let output = core.evaluator.output();
@@ -692,11 +681,33 @@ mod tests {
             for (at, &node) in core.evaluator.renderer_nodes().iter().enumerate() {
                 assert_eq!(hidden.contains(&(node as usize)), !core.evaluator.shown(at), "frame {frames}: renderer {at}");
             }
-            assert!(core.targets.all_reached(), "every blendshape the animator binds reaches a morph target");
+            for (kind, name, value) in recorded.remove(&frame).into_iter().flatten() {
+                held.insert((kind, name), value);
+            }
+            for (&(kind, name), &value) in &held {
+                let (path, last) = name.rsplit_once(':').unwrap();
+                let node = node(path);
+                let slots = &avatar.model.renderers.iter().find(|renderer| renderer.node.0 as usize == node).unwrap().materials;
+                let of = |slot: usize| targets.shown.slots.get(&(node, slot)).copied().unwrap_or(slots[slot].0 as usize);
+                if kind == "slot" {
+                    filled.insert((name, value));
+                    assert_eq!(avatar.gltf["materials"][of(last.parse().unwrap())]["name"], value, "frame {frame}: slot {name}");
+                    continue;
+                }
+                assert_eq!(last, "_Color", "the fixture's clips move a colour alone");
+                let expected: Vec<f32> = value.split(',').map(|value| value.parse().unwrap()).collect();
+                colours.insert([0, 1, 2].map(|k| (expected[k] * 100.0).round() as i32));
+                for slot in 0..slots.len() {
+                    let drawn = targets.shown.materials.iter().find(|(at, _)| *at == of(slot)).expect("a moved material is shown").1.base;
+                    let expected = [0, 1, 2].map(|k| crate::vrm::srgb_to_linear(expected[k])).into_iter().chain([expected[3]]);
+                    assert!(drawn.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3 * b.abs().max(1.0)), "frame {frame}: slot {slot} draws {drawn:?} where Unity held {value}");
+                }
+            }
             let first = first.get_or_insert_with(|| worlds.clone());
             moved |= first.iter().zip(&worlds).any(|(a, b)| (a.w_axis - b.w_axis).length() > 1e-3);
         }
-        assert_eq!(frames, 1200);
+        assert_eq!(frames, FRAMES);
         assert!(moved, "the evaluator moves the drawn nodes");
+        assert_eq!((colours.len(), filled.iter().filter(|(name, _)| *name == "Body:0").count()), (4, 2), "the colours and the materials the recording's clips give the body");
     }
 }

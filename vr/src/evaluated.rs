@@ -5,12 +5,13 @@ use std::collections::HashMap;
 
 use avatar_core::contacts::Sender;
 use avatar_core::evaluate::{Evaluator, Input};
-use avatar_core::model::{material_channel, ContactShape, LipSync, MaterialProperty};
+use avatar_core::model::{material_channel, ContactShape, LipSync, SourceFormat};
 use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
 use crate::builtins::{Gesture, Motion};
 use crate::vrm::hands::{Hand, Reach};
+use crate::vrm::material_records::{self, Style};
 use crate::vrm::{Material, Model, Pose};
 
 /// The host's name for the wearer, whose controllers and fingertip touch the figure as another player's hands do.
@@ -26,45 +27,68 @@ pub struct Tip {
     pub length: f32,
 }
 
-enum Bound {
-    /// A `_Color` component the material was built with at `from`, linear: a colour baked into its albedo is scaled by
-    /// the animated one over it.
-    Colour { at: usize, from: f32 },
-    Cutoff,
-}
-
+/// What an evaluator's output moves on the drawn figure.
 pub struct Targets {
     shapes: Vec<Option<(usize, usize)>>,
-    materials: Vec<Vec<(usize, Bound)>>,
+    /// The materials each bound property reaches, by their place in `styles`.
+    materials: Vec<Vec<usize>>,
+    /// Each bound property's value as `styles` hold it, as bits.
+    values: Vec<Option<u32>>,
+    styles: Vec<(usize, Style)>,
+    pub shown: Shown,
+}
+
+/// The figure's materials as its clips now draw them, each by its index, and the material in each slot a clip fills.
+#[derive(Default)]
+pub struct Shown {
+    pub materials: Vec<(usize, Material)>,
+    /// The places in `materials` of those that changed since an appearance last took them.
+    pub moved: std::collections::BTreeSet<usize>,
+    pub slots: HashMap<(usize, usize), usize>,
 }
 
 impl Targets {
-    /// `built` holds the material records as the figure's materials were built from them.
-    pub fn new(avatar: &avatar_core::Avatar, evaluator: &Evaluator, built: &[avatar_core::model::Material]) -> Targets {
+    /// `styles` are the figure's materials, in record order.
+    pub fn new(avatar: &avatar_core::Avatar, evaluator: &Evaluator, styles: Vec<Style>) -> Targets {
         let output = evaluator.output();
         let shapes = output.blendshapes.iter().map(|(node, name, _)| morph_target(avatar, *node as usize, name)).collect();
-        let materials = output
+        // A clip the importer made of a VRM expression moves the materials the expression names, which hold its value at
+        // rest, and not the others of their renderer.
+        let imported = matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1);
+        let mut rests: HashMap<(u32, &str), Vec<(&str, f32)>> = HashMap::new();
+        for (node, bound, value) in &output.materials {
+            rests.entry((*node, material_channel(bound).0)).or_default().push((bound, *value));
+        }
+        let mut styles: Vec<(usize, Style)> = styles.into_iter().enumerate().collect();
+        let mut reached: Vec<Vec<usize>> = output
             .materials
             .iter()
             .map(|(node, bound, _)| {
-                let (name, component) = material_channel(bound);
-                let slots = avatar.model.renderers.iter().filter(|renderer| renderer.node.0 == *node).flat_map(|renderer| renderer.materials.iter().map(|material| material.0 as usize));
-                slots
-                    .filter_map(|material| match (name, component, built.get(material)?.declared.get(name)?) {
-                        ("_Color", Some(at), MaterialProperty::Color(colour)) => Some((material, Bound::Colour { at, from: linear(at, colour[at]) })),
-                        ("_Cutoff", None, MaterialProperty::Float(_)) => Some((material, Bound::Cutoff)),
-                        _ => None,
-                    })
-                    .collect()
+                let rest = &rests[&(*node, material_channel(bound).0)];
+                material_records::slots(avatar, *node).filter(|&material| {
+                    styles.get_mut(material).is_some_and(|(_, style)| style.takes(bound) && (!imported || rest.iter().all(|(bound, value)| style.holds(bound, *value))))
+                }).collect()
             })
             .collect();
-        Targets { shapes, materials }
+        // Where renderers share a material, the last binding of a property holds it.
+        let mut bound_later = std::collections::HashSet::new();
+        for ((_, bound, _), reached) in output.materials.iter().zip(&mut reached).rev() {
+            reached.retain(|&material| bound_later.insert((material, material_channel(bound))));
+        }
+        let mut kept: Vec<usize> = reached.iter().flatten().copied().collect();
+        kept.sort_unstable();
+        kept.dedup();
+        styles.retain(|(at, _)| kept.binary_search(at).is_ok());
+        for at in reached.iter_mut().flatten() {
+            *at = kept.binary_search(at).expect("every reached material is kept");
+        }
+        let shown = Shown { materials: styles.iter().map(|(at, style)| (*at, style.material())).collect(), ..Shown::default() };
+        Targets { shapes, values: vec![None; reached.len()], materials: reached, styles, shown }
     }
 
     /// Lays `evaluator`'s last frame over the figure: every node's local transform and each bound blendshape's weight
-    /// on `pose`, and the renderer nodes it does not show as `hidden`. Returns each of the figure's `materials` a clip
-    /// moves, with the colour and cutoff it gives it.
-    pub fn apply(&self, evaluator: &Evaluator, materials: &[Material], pose: &mut Pose, hidden: &mut std::collections::HashSet<usize>) -> Vec<(usize, Material)> {
+    /// on `pose`, and the renderer nodes it does not show as `hidden`. What its clips draw is then `shown`.
+    pub fn apply(&mut self, evaluator: &Evaluator, pose: &mut Pose, hidden: &mut std::collections::HashSet<usize>) {
         let output = evaluator.output();
         debug_assert_eq!((output.blendshapes.len(), output.materials.len()), (self.shapes.len(), self.materials.len()), "the evaluator's bindings are fixed at its build");
         for (node, local) in output.locals.iter().enumerate() {
@@ -76,26 +100,18 @@ impl Targets {
             }
         }
         *hidden = evaluator.renderer_nodes().iter().enumerate().filter(|&(at, _)| !evaluator.shown(at)).map(|(_, &node)| node as usize).collect();
-        let mut moved: Vec<(usize, Material)> = Vec::new();
-        for ((_, _, value), bound) in output.materials.iter().zip(&self.materials) {
-            for (material, bound) in bound {
-                let Some(built) = materials.get(*material) else { continue };
-                let at = moved.iter().position(|(index, _)| index == material).unwrap_or_else(|| {
-                    moved.push((*material, built.clone()));
-                    moved.len() - 1
-                });
-                let shown = &mut moved[at].1;
-                match *bound {
-                    Bound::Colour { at, from } => shown.base[at] = if from == 0.0 { linear(at, *value) } else { built.base[at] * linear(at, *value) / from },
-                    Bound::Cutoff => {
-                        if let crate::vrm::Alpha::Cutout(cutoff) = &mut shown.alpha {
-                            *cutoff = *value;
-                        }
-                    }
-                }
+        let mut moved = std::collections::BTreeSet::<usize>::new();
+        for (((_, bound, value), reached), held) in output.materials.iter().zip(&self.materials).zip(&mut self.values) {
+            // Finding a property by its name costs far more than reading that it has not moved.
+            if held.replace(value.to_bits()) != Some(value.to_bits()) {
+                moved.extend(reached.iter().filter(|&&at| self.styles[at].1.set(bound, *value)));
             }
         }
-        moved
+        for &at in &moved {
+            self.shown.materials[at].1 = self.styles[at].1.material();
+        }
+        self.shown.moved.append(&mut moved);
+        self.shown.slots = output.slots.iter().map(|&(node, slot, material)| ((node as usize, slot as usize), material as usize)).collect();
     }
 
     #[cfg(test)]
@@ -110,18 +126,9 @@ pub fn morph_target(avatar: &avatar_core::Avatar, node: usize, name: &str) -> Op
     (target < avatar.gltf["meshes"][mesh]["primitives"][0]["targets"].as_array()?.len()).then_some((mesh, target))
 }
 
-/// Unity hands a shader its colour properties converted from sRGB in a linear-space project; alpha is not converted.
-fn linear(component: usize, value: f32) -> f32 {
-    if component == 3 {
-        value
-    } else {
-        crate::vrm::srgb_to_linear(value)
-    }
-}
-
 pub struct Evaluated {
     evaluator: Evaluator,
-    targets: Targets,
+    pub targets: Targets,
     /// The humanoid bones the overlay poses, parents first.
     posed: Vec<usize>,
     /// Whether the descriptor shapes the mouth by `Viseme`.
@@ -166,21 +173,20 @@ impl Default for Inputs {
 /// figure is read aside and its evaluator built where it is drawn.
 pub struct Unbuilt {
     avatar: avatar_core::Avatar,
-    built: Vec<avatar_core::model::Material>,
+    styles: Vec<Style>,
     humanoid: Vec<usize>,
     strips: HashMap<String, Vec<[u8; 4]>>,
 }
 
 impl Unbuilt {
-    /// `built` holds the material records as the figure's materials were built from them; `humanoid` the nodes the
-    /// overlay poses. Its menu's swatches are read here, from an evaluator of their own.
-    pub fn new(avatar: avatar_core::Avatar, built: Vec<avatar_core::model::Material>, humanoid: Vec<usize>) -> Result<Unbuilt, String> {
+    /// `styles` are the figure's materials, in record order; `humanoid` the nodes the overlay poses. Its menu's swatches are read here, from an evaluator of their own.
+    pub fn new(avatar: avatar_core::Avatar, styles: Vec<Style>, humanoid: Vec<usize>) -> Result<Unbuilt, String> {
         let strips = swatches(&avatar, crate::SWATCHES)?;
-        Ok(Unbuilt { avatar, built, humanoid, strips })
+        Ok(Unbuilt { avatar, styles, humanoid, strips })
     }
 
     pub fn build(self) -> Result<Evaluated, String> {
-        Ok(Evaluated { strips: self.strips, ..Evaluated::new(&self.avatar, &self.built, self.humanoid.into_iter())? })
+        Ok(Evaluated { strips: self.strips, ..Evaluated::new(&self.avatar, self.styles, self.humanoid.into_iter())? })
     }
 }
 
@@ -195,16 +201,15 @@ impl crate::vrm::expressions::Parameters for Evaluated {
 }
 
 impl Evaluated {
-    /// `built` holds the material records as the figure's materials were built from them; `humanoid` the nodes the
-    /// overlay poses.
-    pub fn new(avatar: &avatar_core::Avatar, built: &[avatar_core::model::Material], humanoid: impl Iterator<Item = usize>) -> Result<Evaluated, String> {
+    /// `styles` are the figure's materials, in record order; `humanoid` the nodes the overlay poses.
+    pub fn new(avatar: &avatar_core::Avatar, styles: Vec<Style>, humanoid: impl Iterator<Item = usize>) -> Result<Evaluated, String> {
         let evaluator = Evaluator::new(avatar).map_err(|error| format!("the core's evaluator: {error:?}"))?;
         let nodes = avatar_core::physbones::Nodes::read(avatar).map_err(|error| format!("the core's nodes: {error:?}"))?;
         let depth = |node: usize| std::iter::successors(nodes.parent[node], |&parent| nodes.parent[parent]).count();
         let mut posed: Vec<usize> = humanoid.filter(|&node| node < nodes.parent.len()).collect();
         posed.sort_by_key(|&node| (depth(node), node));
         posed.dedup();
-        let targets = Targets::new(avatar, &evaluator, built);
+        let targets = Targets::new(avatar, &evaluator, styles);
         let lips = matches!(avatar.model.descriptor.lip_sync, LipSync::VisemeBlendShape { .. } | LipSync::VisemeParameterOnly {});
         let visemes = match &avatar.model.descriptor.lip_sync {
             LipSync::VisemeBlendShape { mesh, visemes: v } => [&v.sil, &v.pp, &v.ff, &v.th, &v.dd, &v.kk, &v.ch, &v.ss, &v.nn, &v.rr, &v.aa, &v.e, &v.ih, &v.oh, &v.ou]
@@ -267,10 +272,9 @@ impl Evaluated {
     /// Evaluates a frame of `delta` seconds and lays it over the figure: the overlay's own pose of the humanoid bones
     /// (its played clips, gaze and pointing) given as poses, the figure placed by `body` and moved at its own scale,
     /// the wearer's `hands` as hand colliders and contact senders there, and VRChat's built-in parameters from
-    /// `inputs`, its hands' pose and its motion. Returns how near each hand came to a PhysBone, and the materials a
-    /// clip moves as `Targets::apply` does.
+    /// `inputs`, its hands' pose and its motion. Returns how near each hand came to a PhysBone.
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, model: &Model, pose: &mut Pose, body: Mat4, hands: &[Hand], inputs: Inputs, delta: f32, hidden: &mut std::collections::HashSet<usize>) -> (Vec<Reach>, Vec<(usize, Material)>) {
+    pub fn step(&mut self, model: &Model, pose: &mut Pose, body: Mat4, hands: &[Hand], inputs: Inputs, delta: f32, hidden: &mut std::collections::HashSet<usize>) -> Vec<Reach> {
         let worlds = model.worlds(pose);
         self.given.clear();
         self.given.extend(self.posed.iter().map(|&node| (node, transform(worlds[node]))));
@@ -313,11 +317,11 @@ impl Evaluated {
             debug_assert!(known, "{name} is a built-in parameter");
         }
         self.evaluator.evaluate(&Input { dt: delta, root, poses: &self.given, held: &[], senders: &senders, hands: &colliders, sockets: &[] });
-        let moved = self.targets.apply(&self.evaluator, &model.materials, pose, hidden);
+        self.targets.apply(&self.evaluator, pose, hidden);
         if let (true, Some(&Some((mesh, target)))) = (speaking && viseme != 0, self.visemes.get(viseme)) {
             pose.weights[mesh][target] *= mouth.clamp(0.0, 1.0);
         }
-        (self.reach(hands, body), moved)
+        self.reach(hands, body)
     }
 
     /// Forgets where the figure stood, for a frame it was not drawn: its next step reads no motion from the gap.
@@ -488,7 +492,7 @@ mod tests {
     }
 
     fn reference(bytes: &[u8]) -> Evaluated {
-        Evaluated::new(&avatar_core::read(bytes).unwrap(), &[], std::iter::empty()).unwrap()
+        Evaluated::new(&avatar_core::read(bytes).unwrap(), Vec::new(), std::iter::empty()).unwrap()
     }
 
     /// The farthest any tip of `a` lies from the same tip of `b`, in its chain's length.
@@ -568,7 +572,7 @@ mod tests {
         let finger = [Hand::sphere(crate::FINGERTIP, body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), reach)];
         let mut nearest = f32::INFINITY;
         for _ in 0..30 {
-            let (reach, _) = touched.step(&model, &mut model.rest(), body, &finger, Inputs::default(), DELTA, &mut hidden);
+            let reach = touched.step(&model, &mut model.rest(), body, &finger, Inputs::default(), DELTA, &mut hidden);
             nearest = nearest.min(reach[0].gap);
             alone.step(&model, &mut model.rest(), body, &[], Inputs::default(), DELTA, &mut hidden);
         }
@@ -683,9 +687,50 @@ mod tests {
         assert_eq!(drawn(&mut reset), before, "the defaults return to the file's values");
     }
 
-    fn slot_colours(avatar: &avatar_core::Avatar, model: &Model, moved: &[(usize, Material)], node: u32) -> Vec<[f32; 4]> {
+    fn slot_colours(avatar: &avatar_core::Avatar, model: &Model, shown: &Shown, node: u32) -> Vec<[f32; 4]> {
         let renderer = avatar.model.renderers.iter().find(|renderer| renderer.node.0 == node).unwrap();
-        renderer.materials.iter().map(|material| moved.iter().find(|(at, _)| *at == material.0 as usize).map_or(&model.materials[material.0 as usize], |(_, material)| material).base).collect()
+        renderer.materials.iter().map(|material| shown.materials.iter().find(|(at, _)| *at == material.0 as usize).map_or(&model.materials[material.0 as usize], |(_, material)| material).base).collect()
+    }
+
+    fn linear(component: usize, value: f32) -> f32 {
+        if component < 3 { crate::vrm::srgb_to_linear(value) } else { value }
+    }
+
+    #[test]
+    fn a_material_renderers_still_share_holds_the_last_of_their_bindings_whichever_moves() {
+        use avatar_core::model::Binding;
+        let bytes = fixture();
+        let mut last = HashSet::new();
+        for still_first in [false, true] {
+            let (model, unbuilt) = Model::worn(&bytes).unwrap();
+            let mut unbuilt = unbuilt.unwrap();
+            let avatar = &mut unbuilt.avatar.model;
+            let reddens = |curve: &avatar_core::model::Curve| matches!(&curve.binding, Binding::MaterialProperty { property, .. } if property == "_Color.r");
+            let curve = avatar.clips.iter().find_map(|clip| clip.curves.iter().find(|curve| reddens(curve)).cloned()).expect("the fixture's clips recolour a renderer");
+            let Binding::MaterialProperty { node: body, .. } = curve.binding else { unreachable!() };
+            let material = avatar.renderers.iter().find(|renderer| renderer.node == body).unwrap().materials[0];
+            let beside = avatar.renderers.iter().position(|renderer| renderer.node != body).unwrap();
+            avatar.renderers[beside].materials = vec![material];
+            let mut still = curve;
+            still.binding = Binding::MaterialProperty { node: avatar.renderers[beside].node, property: "_Color.r".into() };
+            still.curve.keys.iter_mut().for_each(|key| (key.value, key.in_tangent, key.out_tangent) = (0.25, 0.0, 0.0));
+            for clip in avatar.clips.iter_mut().filter(|clip| clip.curves.iter().any(reddens)) {
+                clip.curves.insert(if still_first { 0 } else { clip.curves.len() }, still.clone());
+            }
+            let mut live = unbuilt.build().unwrap();
+            for hue in [0.0, 0.5, 1.0] {
+                live.evaluator.set("Hue", hue);
+                for _ in 0..90 {
+                    live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut HashSet::new());
+                }
+                let reds: Vec<(u32, f32)> = live.evaluator.output().materials.iter().filter(|(_, bound, _)| bound == "_Color.r").map(|(node, _, value)| (*node, *value)).collect();
+                let &(node, red) = reds.last().unwrap();
+                last.insert(node == body.0);
+                let drawn = live.targets.shown.materials.iter().find(|(at, _)| *at == material.0 as usize).unwrap().1.base[0];
+                assert!((drawn - linear(0, red)).abs() < 1e-3, "at hue {hue} it draws {drawn} of {reds:?}");
+            }
+        }
+        assert_eq!(last.len(), 2, "the moving binding comes first in one figure and last in the other");
     }
 
     #[test]
@@ -727,18 +772,17 @@ mod tests {
             if let Some(hue) = hue {
                 live.evaluator.set("Hue", hue);
             }
-            let mut moved = Vec::new();
             for _ in 0..if hue.is_none() { 1 } else { 90 } {
-                moved = live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden).1;
+                live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
             }
             let clip = of(&live, body);
             if hue.is_none() {
-                assert!(slot_colours(&shared, &model, &[], body).iter().all(|&drawn| near(drawn, clip)), "before any clip moves it, it draws as its animator holds it at rest");
+                assert!(slot_colours(&shared, &model, &Shown::default(), body).iter().all(|&drawn| near(drawn, clip)), "before any clip moves it, it draws as its animator holds it at rest");
             }
-            for drawn in slot_colours(&shared, &model, &moved, body) {
+            for drawn in slot_colours(&shared, &model, &live.targets.shown, body) {
                 assert!(near(drawn, clip), "at {hue:?} a material draws {drawn:?} where the clip sets {clip:?}");
             }
-            let other = slot_colours(&shared, &model, &moved, beside.0)[0];
+            let other = slot_colours(&shared, &model, &live.targets.shown, beside.0)[0];
             assert!(near(other, authored), "at {hue:?} another renderer of the same material draws {other:?}, authored {authored:?}");
             seen.push(clip);
         }

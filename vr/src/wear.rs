@@ -308,8 +308,8 @@ const GLIDING: Duration = Duration::from_secs(4);
 /// chain's length, in both, and how far the two part.
 fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8]) -> Result<String, String> {
     let avatar = crate::vrm::core_avatar(bytes)?;
-    let mut carried = crate::evaluated::Evaluated::new(&avatar, &[], core.posed().iter().copied())?;
-    let mut reference = crate::evaluated::Evaluated::new(&avatar, &[], std::iter::empty())?;
+    let mut carried = crate::evaluated::Evaluated::new(&avatar, Vec::new(), core.posed().iter().copied())?;
+    let mut reference = crate::evaluated::Evaluated::new(&avatar, Vec::new(), std::iter::empty())?;
     drop(avatar);
     if carried.tips.is_empty() {
         return Ok("gliding: no PhysBone tips; ".into());

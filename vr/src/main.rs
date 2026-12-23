@@ -265,7 +265,7 @@ struct Picking {
 
 /// AudioLink's analysis of what the voice plays, while `model` draws a material that reads it.
 fn listen(model: &Model, voice: &Voice) -> Option<audio_link::Listener> {
-    model.looks.as_ref().is_some_and(|looks| looks.hears()).then(|| audio_link::Listener::start(voice.ring()))
+    model.materials.iter().any(|material| material.features.audio_link).then(|| audio_link::Listener::start(voice.ring()))
 }
 
 /// Fetches appearance `id` on a thread of its own, so the frame loop keeps drawing while it arrives.
@@ -298,6 +298,7 @@ fn dressed(Fetched { mut model, mut clips, core, .. }: Fetched, id: &str, render
     let drawn = renderer.appearance(&model, &skinned)?;
     // Nothing past the upload reads a material image's pixels, which a large figure would otherwise hold beside its textures.
     model.images = Vec::new();
+    model.looks = vrm::material_records::Looks { reflects_scene: model.looks.reflects_scene, ..Default::default() };
     core.restore(remembered);
     let particles = vrm::particles::Particles::new(&model.particles);
     Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), reach: Vec::new(), contacts: hands::Contacts::default(), particles, drawn, changed: Vec::new(), core })
@@ -330,9 +331,8 @@ impl Puppet {
         let faces = self.model.has_faces();
         let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
         let inputs = evaluated::Inputs { mouth: core_mouth, viseme, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand), elapsed: Some(elapsed) };
-        let (reach, moved) = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
-        self.reach = reach;
-        self.drawn.rematerial(&moved);
+        self.reach = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
+        self.drawn.rematerial(&mut self.core.targets.shown);
         if faces {
             for (name, weight) in self.animator.faces() {
                 self.model.express(&mut pose, name, weight);

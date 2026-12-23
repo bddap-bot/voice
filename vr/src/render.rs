@@ -161,8 +161,8 @@ struct PipelineKey {
     shading: Shading,
 }
 
-/// How a draw meets the depth buffer. A fragment shader that may discard is shaded before its depth test, so only the
-/// depth pass and outline hulls discard, and a depth-writing surface is shaded only where it is the nearest.
+/// How a draw meets the depth buffer. A fragment shader that may discard is shaded before its depth test, and an
+/// opaque or alpha-tested surface that writes depth is shaded only where it is the nearest.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Pass {
     /// Lays down the depth of what passes the alpha test, before anything is shaded.

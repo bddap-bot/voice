@@ -15,7 +15,7 @@ const SOURCE: &str = include_str!("../../docs/speaker.js");
 pub const DECIMATION: usize = crate::audio::RATE as usize / 16_000;
 const TAPS: usize = 127;
 
-/// The source text of `const NAME = …;`, or of `name: …,` inside `export const GATE = { … }`.
+/// The value of `const NAME = …;`, or of `name: …,` inside `export const GATE = { … }`.
 fn number(name: &str) -> f64 {
     let (text, end) = match SOURCE.find(&format!("const {name} = ")) {
         Some(start) => (&SOURCE[start + name.len() + 9..], ';'),
@@ -1128,7 +1128,7 @@ mod tests {
         (cleaned, out)
     }
 
-    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops, or over Live's own voice leaking back into the microphone at -20 dB or at -10 dB, wherever in that voice it starts, once the canceller has heard earlier replies, as the session's has.
+    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops, or over Live's own voice leaking back into the microphone at -20 dB or at -10 dB, wherever in that voice it starts.
     #[test]
     fn the_first_words_of_an_interruption_reach_live_with_voice_id_on() {
         let capture = crate::audio::RATE as f64;

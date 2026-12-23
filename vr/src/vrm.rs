@@ -913,7 +913,7 @@ impl Model {
         Ok(Model::read(bytes, false, false)?.0)
     }
 
-    /// A figure to wear, with what builds the core's evaluator that moves it where the file is an exporter file.
+    /// A figure to wear, with what builds the core's evaluator that moves it.
     pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
         Model::read(bytes, false, true)
     }
@@ -1565,7 +1565,7 @@ impl Model {
             }
             spans.insert(node, start..vertices.len());
         }
-        // Blended draws keep node order; the rest are order-independent, so each material's index ranges are laid end to end and draw in one call.
+        // Blended draws keep node order; the rest are order-independent, so each material's index ranges, kept apart by switched renderer and swapped slot, are laid end to end and draw in one call.
         let key = |at: usize, draw: &Draw| {
             let material = &self.materials[draw.material];
             (material.queue, if material.alpha == Alpha::Blend { (usize::MAX, at) } else { (draw.material, draw.switched.map_or(0, |node| node + 1)) })

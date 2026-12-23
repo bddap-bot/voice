@@ -41,7 +41,7 @@ const SILENT: f32 = 0.001;
 /// Keep enough speech queued for viseme lookahead during streaming.
 const DELAY: usize = (RATE as usize * 15) / 100;
 pub const CAPACITY: usize = RATE as usize * 180;
-/// The page's per-frame easing of the mouth toward its target.
+/// The page's easing of the mouth toward its target, per frame at 60 fps.
 const MOUTH_EASING: f32 = 0.65;
 /// The page's analyser window for the mouth.
 const WINDOW: usize = 256;
@@ -175,7 +175,7 @@ pub fn level(window: &[f32]) -> f32 {
     (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len().max(1) as f32).sqrt()
 }
 
-/// The mouth one frame on from `mouth`, eased as the page eases it toward the opening `energy` asks for.
+/// The mouth one frame on from `mouth`, eased toward the opening `energy` asks for.
 pub fn follow(mouth: f32, energy: f32) -> f32 {
     mouth + (self::mouth(energy) - mouth) * MOUTH_EASING
 }

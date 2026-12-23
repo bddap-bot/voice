@@ -124,7 +124,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
       if (name !== 'live-playback') return;
       const post = this.port.postMessage.bind(this.port);
       this.port.postMessage = (message, ...transfer) => { __playback.push({ at: Date.now(), type: message?.type, on: message?.on }); return post(message, ...transfer); };
-      this.port.addEventListener('message', ({ data }) => { if ('held' in data) __playback.push({ at: Date.now(), type: data.held ? 'held' : 'released' }); });
+      this.port.addEventListener('message', ({ data }) => { if ('paused' in data) __playback.push({ at: Date.now(), type: data.paused ? 'held' : 'released' }); });
     }
   };
   globalThis.__speech = ${JSON.stringify(Object.fromEntries(Object.entries(speech).map(([k, v]) => [k, v.audio])))};

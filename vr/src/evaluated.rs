@@ -272,7 +272,7 @@ impl Evaluated {
     /// Evaluates a frame of `delta` seconds and lays it over the figure: the overlay's own pose of the humanoid bones
     /// (its played clips, gaze and pointing) given as poses, the figure placed by `body` and moved at its own scale,
     /// the wearer's `hands` as hand colliders and contact senders there, and VRChat's built-in parameters from
-    /// `inputs`, its hands' pose and its motion. Returns how near each hand came to a PhysBone.
+    /// `inputs` and its motion. Returns how near each hand came to a PhysBone.
     #[allow(clippy::too_many_arguments)]
     pub fn step(&mut self, model: &Model, pose: &mut Pose, body: Mat4, hands: &[Hand], inputs: Inputs, delta: f32, hidden: &mut std::collections::HashSet<usize>) -> Vec<Reach> {
         let worlds = model.worlds(pose);

@@ -374,7 +374,7 @@ impl Actions {
         }
     }
 
-    /// The conversation ended: pending decisions are dropped, as the page's reset drops them.
+    /// Drops pending decisions, as the page's reset does.
     pub fn reset(&mut self) {
         self.epoch += 1;
         self.driver = Driver::default();

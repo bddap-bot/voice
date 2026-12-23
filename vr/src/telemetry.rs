@@ -16,7 +16,6 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
 const SERVICE: &str = "voice-vr";
-/// Two refreshes at 90 Hz, so a frame span this long is a dropped frame.
 const SLOW_FRAME: Duration = Duration::from_millis(20);
 const FRAME_SAMPLE: Duration = Duration::from_secs(1);
 

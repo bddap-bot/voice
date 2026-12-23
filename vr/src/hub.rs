@@ -100,7 +100,7 @@ impl Display {
         serde_json::from_slice::<Shown>(json).map(|shown| shown.with(trailer)).map_err(|error| format!("display: {error}"))
     }
 
-    /// Whether it only speaks to the shown object, leaving the panel and the object as they are.
+    /// Whether it leaves the panel as it is.
     pub fn addresses_object(&self) -> bool {
         self.markdown.is_none() && self.link.is_none() && self.image.is_none() && self.object.is_none()
     }

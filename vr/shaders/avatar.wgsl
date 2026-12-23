@@ -675,8 +675,6 @@ fn coat(uv: vec2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, white
     return saturate((highlight + reflection) * levels.x);
 }
 
-// A fragment shader that may discard runs before its depth test, so shading never discards: an alpha-tested surface
-// that writes depth is drawn first by `depth`, then shaded where its own depth is the nearest.
 @fragment
 fn fragment(input: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mask = adjust_mask(input.uv);

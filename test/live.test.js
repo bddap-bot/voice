@@ -519,7 +519,7 @@ test('a usage limit is reported only when the server sets one', () => {
   assert.deepEqual(usageLimit({ usage_limit: { reset_seconds: 0 } }), { status: null, reset_seconds: 0 });
 });
 
-test('a reply handed to the model is recorded with whether speech followed and when, never its words', () => {
+test('a reply handed to playback is recorded with whether speech followed and when, never its words', () => {
   let now = 1000;
   const records = [];
   const timers = new Map();

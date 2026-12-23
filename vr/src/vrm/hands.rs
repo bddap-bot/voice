@@ -40,7 +40,7 @@ pub fn hull(points: &[Vec3]) -> Option<(Vec3, Vec3, f32)> {
     Some((center + axis * (low + radius), center + axis * (high - radius), radius))
 }
 
-/// What a hand reached this step: the least gap between it and a bone it may push, before any push, so below zero it touched; and that bone's node.
+/// What a hand reached this step: the least gap between it and a PhysBone bone as the step left it, below zero where they overlap; and that bone's node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Reach {
     pub hand: &'static str,
@@ -48,7 +48,7 @@ pub struct Reach {
     pub node: Option<usize>,
 }
 
-/// How near a hand passing a bone others may push counts as a pass worth logging.
+/// How near a hand passing a PhysBone bone counts as a pass worth logging.
 pub const NEAR: f32 = 0.03;
 
 /// A hand's touch, release or near pass, from what it reached.
@@ -69,7 +69,7 @@ struct Pass {
     node: Option<usize>,
 }
 
-/// Each hand's passes by the bones others may push, told apart as touches and near misses.
+/// Each hand's passes by the PhysBone bones, told apart as touches and near misses.
 #[derive(Default)]
 pub struct Contacts {
     passes: Vec<Pass>,

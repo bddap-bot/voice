@@ -39,7 +39,7 @@ const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 pub const UNBORN: f32 = -1e9;
 /// Unity's limit dampens speed past it by its share each thirtieth of a second.
 const DAMPEN_RATE: f32 = 30.0;
-/// The main thread's time each step gives an avatar's births; those past it wait for the next step.
+/// The main thread's time each step gives an avatar's births; those past it wait for the next step, except those at a parent particle's death.
 const BIRTHS: std::time::Duration = std::time::Duration::from_micros(500);
 /// The draw between a speed limit's two ends the shader and `Particles::position` both take, so they agree.
 const LIMIT_DRAW: f32 = 0.5;
@@ -232,7 +232,7 @@ pub struct Renderer {
     pub pivot: Vec3,
     pub length: f32,
     pub velocity_scale: f32,
-    /// The share of the view's height a quad may span.
+    /// The share of the view's height a quad may span before it is stretched.
     pub max_size: f32,
     pub materials: Vec<Material>,
 }
@@ -277,7 +277,7 @@ pub struct Mesh {
     pub indices: Vec<u32>,
 }
 
-/// An avatar's particle systems as its file carries them, every field checked and each missing one given Unity's
+/// An avatar's particle systems as its file carries them, every field checked and each missing one given a
 /// default.
 #[derive(Clone, Debug, Default)]
 pub struct Definition {

@@ -368,7 +368,7 @@ fn pair(before: &[u8], after: &[u8], path: &Path) -> Result<(), String> {
 const RECORDED_DELTA: f32 = 1.0 / 60.0;
 
 /// Replays a reference recording of an avatar against the overlay's own runtime, off any headset: the root's motion, each
-/// step's parameters at its start frame, the springs' tips and the recording's camera views.
+/// frame's parameters, the springs' tips and the recording's camera views.
 pub fn reference(args: &[String]) -> Result<(), String> {
     let usage = "usage: voice-vr reference <recording-dir> <avatar.vrm> <out-dir>";
     let [recording, file, out] = args else { return Err(usage.into()) };

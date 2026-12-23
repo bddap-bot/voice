@@ -146,7 +146,7 @@ pub fn closes(text: &str) -> bool {
     closed && count <= identity().request_words
 }
 
-/// The page's `forHub`: whether the page relays a turn to the hub itself; `least` lowers the words a turn needs while the hub owes a reply or a hand-off is held.
+/// The page's `forHub`: whether the page relays a turn to the hub itself; `least` lowers the words a turn needs while the hub owes a reply.
 pub fn for_hub(text: &str, least: Option<usize>) -> bool {
     let (count, closed) = request_words(text);
     if closed {

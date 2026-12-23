@@ -32,7 +32,7 @@ pub fn quiet() -> Duration {
     Duration::from_millis(constant("quietMs") as u64)
 }
 
-/// The quiet after the last word that releases a held hand-off once the judge calls the turn ended.
+/// The longest a held hand-off waits after the last word once the judge calls the turn ended.
 pub fn settle() -> Duration {
     Duration::from_millis(constant("settleMs") as u64)
 }
@@ -107,7 +107,7 @@ pub struct Model {
 }
 
 impl Model {
-    /// The page's graph in `directory`, beside the published weights it reads in place.
+    /// The page's graph in `directory`, beside the widened weights it reads in place.
     pub fn load(directory: &Path) -> Result<Model, String> {
         let failed = |error: TractError| format!("turn model: {error}");
         let model = tract_onnx::onnx().model_for_path(directory.join(name("GRAPH"))).map_err(failed)?.into_optimized().map_err(failed)?;

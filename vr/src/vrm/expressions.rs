@@ -23,8 +23,8 @@ pub struct Control {
     pub icon: Option<usize>,
 }
 
-/// The value of one particle system's field a target sets: a curve's scale, a channel of its start colour or of its
-/// materials' colour or emission, or which of its materials it draws with.
+/// The value of one particle system's field a target sets: a curve's scale, or a channel of its start colour or of its
+/// materials' colour or emission.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParticleEffect {
     pub system: usize,

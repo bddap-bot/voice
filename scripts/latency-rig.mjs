@@ -8,7 +8,7 @@ import { hubFrames, recordedRows } from '../test/live-capture.js';
 import { rigSpeech, runRig } from './live-rig.mjs';
 import { librispeechUtterances, noise, random, speechSpans } from './wake.mjs';
 
-// A reply the page holds for the model's turn to end is not handed yet, so a reply waits from its arrival until the page records it spoken or not.
+// A reply waits from its arrival until the page records it spoken or not.
 function unsettledReplies(capture, since) {
   const settled = new Set(capture.frames.flatMap(({ batch }) => batch?.events ?? []).filter(({ kind, name }) => kind === 'session' && /^hub-reply-(spoken|unspoken|dropped)$/.test(name)).map(({ detail }) => JSON.parse(detail).id));
   return hubFrames(capture).filter(({ at, id, commentary }) => at >= since && commentary.length && !settled.has(id)).length;
@@ -91,7 +91,7 @@ async function measure() {
       if (rate < MIN_AUDIO_CLOCK && !force) throw new Error(`the page's audio clock ran at ${(rate * 100).toFixed(0)}% of real time; the host is too busy for the figures to mean anything (--force runs anyway)`);
     }
     const reply = (text) => evaluate(`globalThis.__autoReply = ${JSON.stringify(text)}`);
-    // A listener waits for an answer before speaking again; the page settles each reply it hands the model as spoken or not within 20 s.
+    // A listener waits for an answer before speaking again; the page settles each reply it plays as spoken or not within 20 s.
     const repliesSettled = async () => {
       const dl = now() + 25000;
       while (now() < dl && unsettledReplies(capture, dl - 50000)) { await drain(); await sleep(100); }

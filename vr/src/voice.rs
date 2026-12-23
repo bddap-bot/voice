@@ -39,7 +39,7 @@ struct Awake {
     _span: tracing::Span,
 }
 
-/// The conversation side of the overlay: awake exactly while a session is open or opening.
+/// The conversation side of the overlay.
 pub struct Voice {
     token: Token,
     cache: PathBuf,
@@ -208,7 +208,7 @@ impl Voice {
         tracing::info!("{reason}, dormant");
     }
 
-    /// The microphone stops or starts and nothing else changes; the choice holds until the session ends.
+    /// The choice holds until the session ends.
     pub fn toggle_mute(&mut self) -> bool {
         let Some(awake) = &mut self.awake else {
             return false;
@@ -234,7 +234,7 @@ impl Voice {
         });
     }
 
-    /// Takes the session's news into the trace, and goes dormant on the sign-off, inactivity, or a session ended from the other side.
+    /// Takes the session's news into the trace, and goes dormant on the sign-off, inactivity, or a closed session it does not reopen.
     pub fn step(&mut self) {
         self.take_reports();
         let calls = self.judge.calls();

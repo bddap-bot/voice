@@ -13,8 +13,8 @@ read the same way. Colours in the file, gradients and materials alike, are sRGB,
 possibly above 1, with linear alpha; the overlay makes them linear once as it reads
 them.
 
-A system names its glTF `node`, whose world position and rotation are its emitter
-(scale and simulation speed are baked by the exporter). It has its cycle
+A system names its glTF `node`, whose world position and rotation are its emitter.
+It has its cycle
 (`duration`, `loop`, `delay`), `awake` (plays from its start whenever it becomes
 active), `world` (particles keep their world position rather than moving with the
 emitter) and `max` live particles. Curves over the cycle, read
@@ -45,17 +45,17 @@ the frame a billboard or mesh turns in (`view`, the camera's, turning a billboar
 about its view axis alone; `world`; `local`, the emitter's; `facing`, toward the eye;
 or `velocity`, along it, each of the last four turning by all three axes of the
 rotation and spin), `maxSize`, the share of the view's height a quad may span at the
-particle's distance, and `materials`, the default first. A material has `color` and
+particle's distance before it is stretched, and `materials`, the default first. A material has `color` and
 `emission` (sRGB, multiplied and added), `blend` (`opaque`, `cutout` at `cutoff`,
 `alpha`, `add`, `premultiplied` or `multiply`), `uv` (`[scale x, scale y, offset x,
-offset y]`), `image`, a glTF image no texture names, packed as lossless WebP, and
+offset y]`), `image`, a glTF image, and
 `untinted` (true draws it without the particle's own colour, as a mesh shader that
 reads no vertex colour does) and `legacyTint` (true doubles `color`, and each tint a
 clip sets, in linear light, alpha capped at 1, as Unity's legacy particle shaders do). A
 mesh is `{"positions", "uvs", "indices"}`, flat arrays in glTF axes.
 
 Files come from other players, so every field is checked for its type and range and a
-missing one takes Unity's default. A number past 1e9 in magnitude counts as
+missing one takes a default. A number past 1e9 in magnitude counts as
 missing. A file with more than 64 systems, a system naming no node of the file, a
 material that is not an object or names an image the file lacks, or a mesh with more
 than 4096 vertices, more than 12288 indices or an index past its vertices, draws no
@@ -71,7 +71,7 @@ burst gives at most its system's `max`.
 A value set on a system's field: `rate`, `distance`, `speed`, `size`, `lifetime` or
 `gravity` set their curve's scale at the `min` end, the `max` end or `both`; `color`
 sets a `channel` of the start colour's `end`; `tint` and `emission` set a `channel` of
-every material's colour or emission (`emission` has no alpha). A value for a colour's
+the colour or emission of each material that declares it (`emission` has no alpha). A value for a colour's
 red, green or blue is sRGB and made linear; one for alpha is linear. A `size` value
 sets each of its axes.
 
@@ -90,8 +90,7 @@ is on, the blend from `_SrcBlend` and `_DstBlend`, and `untinted` under the Poiy
 lilToon, MToon and Standard families.
 A mesh-mode renderer draws its glTF mesh's primitives together.
 
-No menu switches an exporter file's systems. During `voice-vr reference` the core's
-evaluator does, each frame: a system runs while its node is active in the hierarchy
+The core's evaluator switches and sets an exporter file's systems each frame: a system runs while its node is active in the hierarchy
 and shows while its renderer is enabled, and the start size, speed, lifetime, rate,
 distance, gravity and colour scalars, the tint and emission colour and the first
 slot its clips set reach it as set values, scaled as the file was. A
@@ -111,7 +110,7 @@ speed limit included but without the velocity curves and noise, so a death burst
 takes its slots before new births do. Last, each running system owes the births of its
 rate over time, of its rate over the distance its emitter moved and of the bursts its
 cycle reached, a wrapping loop first firing what its old cycle left; what it owes is
-capped at its `max`. Births take at most 500 µs of the step for the whole avatar, and
+capped at its `max`. Births, those at a parent particle's death aside, take at most 500 µs of the step for the whole avatar, and
 those past it wait for the next step. A birth takes the first free slot of the 16 past
 the last one taken; where none is free the system's remaining births that step are
 dropped, as a full system's are. A death burst gives at most its child's `max`. Each

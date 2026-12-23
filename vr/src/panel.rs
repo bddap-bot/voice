@@ -70,7 +70,7 @@ fn ascii(text: &str) -> String {
         .collect()
 }
 
-/// Emphasis and code marks dropped, links and images reduced to their text.
+/// `*` and backtick marks dropped, links and images reduced to their text.
 fn inline(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
@@ -257,7 +257,7 @@ fn fitted(encoded: &[u8], [width, height]: [u32; 2]) -> Result<(Vec<u8>, [u32; 2
     Ok((rgba, size))
 }
 
-/// The page's display card for one reply: its text, its link, then its picture; at most `MAX_HEIGHT` tall, the picture kept to its lower half.
+/// The page's display card for one reply: its text, its link, then its picture; at most `MAX_HEIGHT` tall, the text above a picture kept to half.
 /// Text longer than one view reads a view at a time: a fingertip press on the lower half shows the next, on the upper half the one before.
 pub struct Card {
     lines: Vec<Line>,

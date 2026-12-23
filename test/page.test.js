@@ -642,7 +642,7 @@ test('a run that did not load the neutral silhouette refuses a full-bleed stage'
   assert.deepEqual(evidenceRegion({ neutralSilhouette: true, canvas, viewport }), viewport);
 });
 
-test('one card holds every control: minimized it shows only Mute mic, expanded the rest, and the page has no heading', async () => {
+test('one card holds every control: minimized it shows only Mute mic, expanded the rest, and the page has no h1', async () => {
   const index = await readFile(new URL('../docs/index.html', import.meta.url), 'utf8');
   assert.doesNotMatch(index, /<h1\b/i);
   assert.doesNotMatch(index, /token-toggle/);
@@ -2072,7 +2072,7 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result, { active: 'true', fleetLines: [] }, stderr);
 });
 
-test('a usage limit reaches the relay once per conversation and the session line reports audio seconds', async () => {
+test('a usage limit reaches the relay once per call and the session line reports audio seconds', async () => {
   const { result, stderr } = await runPage(`
 window.addEventListener('test-ready', async () => {
   const usage = (usage_limit) => emitLive({ type: 'session.usage.updated', usage: { audio_duration_ms: 90000 }, usage_limit });

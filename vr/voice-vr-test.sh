@@ -54,4 +54,4 @@ supervisor_pid=
 [ "$rc" = 143 ] || fail "stopping the supervisor: rc $rc"
 ! kill -0 "$(cat "$work/bin/voice-vr-host.pid")" 2>/dev/null || fail "the host outlived its supervisor"
 rm "$work/bin/voice-vr-host.pid"
-echo "voice-vr supervisor: 8 checks passed"
+echo "voice-vr supervisor: checks passed"

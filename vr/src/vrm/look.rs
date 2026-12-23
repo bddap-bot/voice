@@ -70,7 +70,7 @@ shared! {
     }
 
     /// Turns a colour's hue by `shift` and by `speed` turns every twenty seconds, in OKLab, HSV or about the grey axis
-    /// (`space` 0, 1, 2); `select` 0 sets the hue instead.
+    /// (`space` 0, 1, 2); `select` 0 sets the hue instead, but not about the grey axis.
     struct Hue {
         shift: f32,
         speed: f32,
@@ -491,7 +491,7 @@ enum ColorBlend {
 enum BrdfForm {
     /// Up to 9.1: the reflection's Fresnel rises toward the smoothness at a glance, taken as far as `Brdf::fresnel` says.
     Fresnel => "BRDF_FRESNEL",
-    /// 9.2 without exposure occlusion, and Unity's Standard surface: the Fresnel rises halfway to white at a glance.
+    /// 9.2 without exposure occlusion, and Unity's Standard surface: the Fresnel rises at a glance.
     Grazing => "BRDF_GRAZING",
     /// 9.2 with exposure occlusion, and later: as `Grazing`, with a highlight π dimmer, the reflection blurred by the
     /// roughness its antialiasing widens, and dimmed at a glance below `Brdf::exposure_occlusion`'s light.

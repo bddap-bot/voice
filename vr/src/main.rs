@@ -994,7 +994,6 @@ fn replay(state: &std::path::Path, recording: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A hub display, its JSON and the trailer its image or object travels in, before the headset at the nearest a window is seen from: each card view held `seconds`, an object beside it; to check a display on the device without a session.
 /// Summons a session as the wake word does, without SteamVR, and holds it open for the given seconds: the conversation path alone, for checking it on a device.
 fn session(token: &Token, state: &std::path::Path, args: &[String]) -> Result<(), String> {
     let usage = "usage: voice-vr session <seconds>";
@@ -1017,9 +1016,10 @@ fn session(token: &Token, state: &std::path::Path, args: &[String]) -> Result<()
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    Err(format!("dormant {:.1} s after the summon without the session opening", summoned.elapsed().as_secs_f64()))
+    Err(format!("dormant {:.1} s after the summon, before the hold ended", summoned.elapsed().as_secs_f64()))
 }
 
+/// A hub display, its JSON and the trailer its image or object travels in, before the headset at the nearest a window is seen from: each card view held `seconds`, an object beside it; to check a display on the device without a session.
 fn card(args: &[String]) -> Result<(), String> {
     let usage = "usage: voice-vr card <display.json> [<trailer>] <seconds>";
     let (file, trailer, seconds) = match args {

@@ -46,7 +46,7 @@ const EASE: f32 = 8.0;
 /// Below this horizontal distance from the axis the tip's bearing is noise, so it does not turn the object.
 const AXIS: f32 = 0.02;
 
-/// The interval between program ticks, about one display frame.
+/// The longest wait between program ticks.
 const TICK: Duration = Duration::from_millis(11);
 
 /// What the object's thread loads for the render thread to draw.
@@ -237,7 +237,7 @@ pub struct Handling {
     pub spread: f32,
     /// Vertical travel of the tip while touching, in metres.
     pub slide: f32,
-    /// Seconds the timeline has run untouched.
+    /// The timeline's seconds before `slide` moves it.
     pub clock: f32,
     /// Whether the hub holds the timeline still, so only the tip moves it.
     held: bool,
@@ -303,7 +303,7 @@ pub fn beside(size: f32, place: usize) -> Vec3 {
     [SIZE / 2.0 + 0.1 * size + place as f32 * (SIZE + GAP), -crate::FLOOR * size, 0.0]
 }
 
-/// Where the puppet stands and the viewer and the right controller's tip are this frame, in the standing universe.
+/// Where the puppet stands and the viewer and the right controller's tip are this frame, in the standing universe, the eyes in the head's frame.
 pub struct View {
     pub stand: Pose,
     pub size: f32,
@@ -712,11 +712,11 @@ pub mod tests {
         View { stand, size: 1.0, head: Pose::from_axes([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.3, 0.0]), eyes: [eye(-0.032), eye(0.032)], tip }
     }
 
-    /// Steps until the program has published and the object is drawn once.
+    /// Steps until the object has loaded and is drawn once.
     fn drawn<S: Surface>(object: &mut Object<S>, now: Instant) {
         let deadline = Instant::now() + HANG;
         while object.drawn.is_none() {
-            assert!(Instant::now() < deadline, "the program never published");
+            assert!(Instant::now() < deadline, "the object never loaded");
             object.step(now, &view(None)).unwrap();
             std::thread::yield_now();
         }

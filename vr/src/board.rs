@@ -90,7 +90,7 @@ pub struct Touch {
     pub crossing: Option<[f32; 2]>,
     pub press: Option<Press>,
     pub marker: Option<Vec3>,
-    /// A radial or pad pressed and still held through the face, at where along it the tip now is.
+    /// A radial or pad pressed and still held, at where along it the tip now is.
     pub slide: Option<(Control, [f32; 2])>,
     /// The button, radial or pad a held tip just drew back from.
     pub let_go: Option<Control>,

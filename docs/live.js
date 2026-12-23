@@ -85,7 +85,7 @@ export function closes(text) {
   return closed && count <= REQUEST_WORDS;
 }
 
-// Whether the page relays a turn to the hub itself; `least` lowers the words a turn needs while the hub owes a reply or a hand-off is held.
+// Whether the page relays a turn to the hub itself; `least` lowers the words a turn needs while the hub owes a reply.
 export function forHub(text, least = REQUEST_WORDS) {
   const { count, closed } = requestWords(text);
   return closed ? count > REQUEST_WORDS : count >= least;

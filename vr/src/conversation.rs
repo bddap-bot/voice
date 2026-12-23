@@ -54,7 +54,7 @@ pub enum Entry {
     Note(String),
 }
 
-/// The conversation carried between sessions, as the page's `ConversationTrace` keeps it; a delegation leaves only a boundary.
+/// The conversation carried between sessions, as the page's `ConversationTrace` keeps it.
 #[derive(Default)]
 pub struct Trace {
     turns: Vec<Turn>,
@@ -62,7 +62,7 @@ pub struct Trace {
     session_from: usize,
     seeded: usize,
     sleeps: Vec<(usize, Instant)>,
-    /// The turn count at the last delegation or sleep; user turns from here on are the next delegation's text, and the next turn of either speaker starts fresh.
+    /// The turn count at the last delegation, sleep or spent closing; user turns from here on are the next delegation's text, and the next turn of either speaker starts fresh.
     pending_from: usize,
     heard_at: Option<Instant>,
     force_new_speech: bool,
@@ -162,7 +162,7 @@ impl Trace {
         spent
     }
 
-    /// The page's `ConversationTrace.newestTurn`: the user's latest turn since the last delegation.
+    /// The page's `ConversationTrace.newestTurn`: the user's latest pending turn.
     pub fn newest_turn(&self) -> &str {
         (self.pending_from..self.turns.len()).rev().find(|&index| self.turns[index].speaker == Speaker::User).map_or("", |index| self.turns[index].text.as_str())
     }
@@ -177,7 +177,7 @@ impl Trace {
         without_trailing_phrase(&sent, &identity().hand_off_phrase) != sent
     }
 
-    /// The user's words since the last delegation, without a trailing hand-off phrase, and up to a window of turns before them.
+    /// The user's pending words, without a trailing hand-off phrase, and up to a window of turns before them.
     pub fn pending(&self, now: Instant) -> Delegation {
         let sent = self.heard_text(self.pending_from);
         let text = match without_trailing_phrase(&sent, &identity().hand_off_phrase) {

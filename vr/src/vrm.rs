@@ -2370,9 +2370,18 @@ pub mod tests {
         assert_eq!(skinned.vertices[2].position, [0.0, 1.25, 0.0], "the mesh's default weight applies at load");
     }
 
+    /// avatar-core's synthetic fixture, beside which its others stand.
+    pub fn fixture_path() -> std::path::PathBuf {
+        std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it").into()
+    }
+
     pub fn exporter_fixture() -> Vec<u8> {
-        let path = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        std::fs::read(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+        std::fs::read(fixture_path()).unwrap()
+    }
+
+    /// The fixture as Unity's exporter wrote it.
+    pub fn unity_fixture() -> Vec<u8> {
+        std::fs::read(fixture_path().with_file_name("unity-synthetic.glb")).unwrap()
     }
 
     pub fn exporter_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {

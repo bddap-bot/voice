@@ -637,9 +637,9 @@ mod tests {
 
     #[test]
     fn an_exporter_file_replays_as_the_core_evaluates_it() {
-        let fixture = PathBuf::from(std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it"));
+        let fixture = crate::vrm::tests::fixture_path();
         let fixtures = fixture.parent().unwrap();
-        let bytes = std::fs::read(fixtures.join("unity-synthetic.glb")).unwrap();
+        let bytes = crate::vrm::tests::unity_fixture();
         let recording = fixtures.join("reference/fixture-animator");
         let file = |name: &str| -> Result<String, String> {
             let gz = std::fs::File::open(recording.join(format!("{name}.gz"))).map_err(|error| format!("{name}: {error}"))?;

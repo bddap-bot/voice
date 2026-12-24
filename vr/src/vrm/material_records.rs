@@ -1740,8 +1740,7 @@ mod tests {
     #[test]
     fn renderers_share_a_material_only_while_their_clips_hold_it_alike() {
         use avatar_core::model::{Binding, Curve, MaterialIndex};
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let mut avatar = avatar_core::read(&std::fs::read(std::path::Path::new(&fixture).with_file_name("unity-synthetic.glb")).unwrap()).unwrap();
+        let mut avatar = avatar_core::read(&crate::vrm::tests::unity_fixture()).unwrap();
         let model = &mut avatar.model;
         let recoloured = |curve: &Curve| match &curve.binding {
             Binding::MaterialProperty { node, property } if property.starts_with("_Color.") => Some(node.0),
@@ -1799,8 +1798,7 @@ mod tests {
     #[test]
     fn renderers_whose_clips_tile_a_shared_texture_apart_have_a_material_each() {
         use avatar_core::model::Binding;
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let mut avatar = avatar_core::read(&std::fs::read(std::path::Path::new(&fixture).with_file_name("unity-synthetic.glb")).unwrap()).unwrap();
+        let mut avatar = avatar_core::read(&crate::vrm::tests::unity_fixture()).unwrap();
         let model = &mut avatar.model;
         let textured = model.materials.iter().position(|record| matches!(record.declared.get("_MainTex"), Some(MaterialProperty::Texture(_)))).unwrap() as u32;
         let (clip, mut curve) = model.clips.iter().enumerate().find_map(|(at, clip)| Some((at, clip.curves.first()?.clone()))).unwrap();
@@ -1819,8 +1817,7 @@ mod tests {
     #[test]
     fn a_clip_sets_a_property_its_shader_declares_by_name_and_component() {
         use avatar_core::model::{MaterialProperty as Property, TextureProperty};
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let avatar = avatar_core::read(&std::fs::read(std::path::Path::new(&fixture).with_file_name("unity-synthetic.glb")).unwrap()).unwrap();
+        let avatar = avatar_core::read(&crate::vrm::tests::unity_fixture()).unwrap();
         let mut record = avatar.model.materials[0].clone();
         let texture = TextureProperty { texture: None, cubemap: None, tiling: [1.0; 2], offset: [0.0; 2] };
         record.declared = [("_Level", Property::Float(0.5)), ("_Mode", Property::Int(1)), ("_Tint", Property::Color([1.0; 4])), ("_Map", Property::Texture(texture))].map(|(name, property)| (name.to_owned(), property)).into_iter().collect();
@@ -1838,8 +1835,7 @@ mod tests {
 
     /// The fixture's Poiyomi record, holding `declared` alone.
     fn poiyomi(declared: &[(&str, MaterialProperty)]) -> Record {
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let mut record = avatar_core::read(&std::fs::read(fixture).unwrap()).unwrap().model.materials.into_iter().find(|record| record.shader == ShaderFamily::Poiyomi).unwrap();
+        let mut record = avatar_core::read(&crate::vrm::tests::exporter_fixture()).unwrap().model.materials.into_iter().find(|record| record.shader == ShaderFamily::Poiyomi).unwrap();
         (record.properties, record.keywords) = Default::default();
         record.shader_name = ".poiyomi/Poiyomi Toon".into();
         record.declared = declared.iter().map(|(name, value)| ((*name).to_owned(), value.clone())).collect();
@@ -1921,8 +1917,7 @@ mod tests {
         let texture = MaterialProperty::Texture(avatar_core::model::TextureProperty { texture: None, cubemap: None, tiling: [1.0; 2], offset: [0.0; 2] });
         let record = poiyomi(&[("_LightingMode", Float(5.0)), ("_MainColorAdjustToggle", Float(1.0)), ("_MainBrightness_ab1", Float(0.5)), ("_Color", Color([1.0; 4])), ("_MainTex", texture)]);
         assert_eq!(record.renamed()["_MainBrightness"], "_MainBrightness_ab1");
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let still = Material { outline: None, ..crate::vrm::Model::worn(&std::fs::read(fixture).unwrap()).unwrap().0.materials[0].clone() };
+        let still = Material { outline: None, ..crate::vrm::Model::worn(&crate::vrm::tests::exporter_fixture()).unwrap().0.materials[0].clone() };
         let mut style = Style { renamed: record.renamed(), record, known: Known::default(), still };
         let mut before = style.material();
         for bound in ["_MainBrightness_ab1", "_Color.r", "_MainTex_ST.x"] {
@@ -1952,8 +1947,7 @@ mod tests {
     #[test]
     fn a_global_mask_covers_at_its_own_size_where_a_slot_has_no_mask_of_its_own() {
         let mask = |texture: u32| MaterialProperty::Texture(avatar_core::model::TextureProperty { texture: Some(avatar_core::model::TextureIndex(texture)), cubemap: None, tiling: [1.0; 2], offset: [0.0; 2] });
-        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
-        let mut record = avatar_core::read(&std::fs::read(fixture).unwrap()).unwrap().model.materials.into_iter().find(|record| record.shader == ShaderFamily::Poiyomi).unwrap();
+        let mut record = avatar_core::read(&crate::vrm::tests::exporter_fixture()).unwrap().model.materials.into_iter().find(|record| record.shader == ShaderFamily::Poiyomi).unwrap();
         record.properties = [("_GlobalMaskTexturesEnable", MaterialProperty::Float(1.0)), ("_GlobalMaskTexture0", mask(0)), ("_EmissionMask0GlobalMask", MaterialProperty::Float(2.0)), ("_EmissionMask1", mask(1)), ("_EmissionMask1GlobalMask", MaterialProperty::Float(1.0))].map(|(name, property)| (name.to_owned(), property)).into_iter().collect();
         let image = |texture: u32| Some(if texture == 0 { Image { width: 2, height: 1, rgba: vec![255, 0, 9, 9, 0, 255, 9, 9] } } else { Image { width: 1, height: 1, rgba: vec![128, 0, 0, 0] } });
         let sources = Sources { image: &image, srgb: &|_| None, cube: &|_| None };

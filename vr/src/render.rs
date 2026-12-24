@@ -3070,6 +3070,96 @@ mod tests {
         assert_eq!(filled(&appearance, slot), [other], "in place of the one it held");
     }
 
+    #[test]
+    fn a_layered_material_draws_in_a_clips_colour_from_a_resting_channel_of_0_or_above_1() {
+        use avatar_core::model::{Binding, Material, MaterialProperty::{self, Color, Float}, ShaderFamily, TextureIndex, TextureProperty};
+        use crate::vrm::expressions::Parameters;
+        let bytes = crate::vrm::tests::unity_fixture();
+        let texture = || MaterialProperty::Texture(TextureProperty { texture: Some(TextureIndex(0)), cubemap: None, tiling: [1.0; 2], offset: [0.0; 2] });
+        let drawn = |dress: &dyn Fn(&mut Material), saved: [f32; 4], clip: Option<[f32; 4]>| {
+            let mut avatar = avatar_core::read(&bytes).unwrap();
+            let recolours = |binding: &Binding| matches!(binding, Binding::MaterialProperty { property, .. } if property.starts_with("_Color."));
+            let body = avatar.model.clips.iter().flat_map(|clip| &clip.curves).find_map(|curve| match &curve.binding {
+                Binding::MaterialProperty { node, .. } if recolours(&curve.binding) => Some(*node),
+                _ => None,
+            }).expect("the fixture's clips recolour a renderer");
+            for material in avatar.model.renderers.iter().find(|renderer| renderer.node == body).unwrap().materials.clone() {
+                let record = &mut avatar.model.materials[material.0 as usize];
+                dress(record);
+                record.declared.extend([("_Color".to_owned(), Color(saved)), ("_MainTex".to_owned(), texture())]);
+            }
+            for own in &mut avatar.model.clips {
+                let Some(clip) = clip else {
+                    own.curves.retain(|curve| !recolours(&curve.binding));
+                    continue;
+                };
+                // Another of the fixture's layers adds the resting colour to what these clips hold.
+                let held: [f32; 4] = std::array::from_fn(|at| if own.name == "Hue4" { clip[at] - saved[at] } else { 0.0 });
+                for curve in own.curves.iter_mut().filter(|curve| recolours(&curve.binding)) {
+                    if let Binding::MaterialProperty { property, .. } = &curve.binding {
+                        let value = held[["_Color.r", "_Color.g", "_Color.b", "_Color.a"].iter().position(|name| name == property).unwrap()];
+                        curve.curve.keys.iter_mut().for_each(|key| key.value = value);
+                    }
+                }
+            }
+            let (model, live) = Model::worn(&avatar_core::write(&avatar).unwrap()).unwrap();
+            let resting = std::array::from_fn(|at| if at < 3 { crate::vrm::srgb_to_linear(saved[at]) } else { saved[at] });
+            assert_eq!(model.materials.iter().filter(|material| material.base == resting && material.base_image.is_some()).count(), 2, "the body's skin and cloth rest in {saved:?}");
+            let mut live = live.unwrap().build().unwrap();
+            let skinned = model.skinned().unwrap();
+            let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
+            let mut appearance = renderer.appearance(&model, &skinned).unwrap();
+            let placement = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).placement(&model, &model.worlds(&model.rest()), crate::FLOOR);
+            let mut render = |appearance: &mut Appearance| {
+                appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
+                renderer.render(appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 64).unwrap();
+                renderer.read().unwrap()
+            };
+            let rest = render(&mut appearance);
+            live.set("Hue", 1.0);
+            live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), 1.0 / 90.0, &mut Default::default());
+            appearance.rematerial(&mut live.targets.shown);
+            [rest, render(&mut appearance)]
+        };
+        let differ = |a: &[u8], b: &[u8], by: u8| a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > by).count();
+        let floats = |record: &mut Material, values: &[(&str, f32)]| record.declared.extend(values.iter().map(|&(name, value)| (name.to_owned(), Float(value))));
+        let toon_standard = |record: &mut Material| (record.shader, record.shader_name) = (ShaderFamily::VrchatMobile, "VRChat/Mobile/Toon Standard".into());
+        let liltoon = |record: &mut Material| (record.shader, record.shader_name) = (ShaderFamily::Liltoon, "lilToon".into());
+        let poiyomi = |record: &mut Material| (record.shader, record.shader_name) = (ShaderFamily::Poiyomi, ".poiyomi/Poiyomi Toon".into());
+        type Dress<'a> = &'a dyn Fn(&mut Material);
+        let layered: [(&str, Dress, Dress); 4] = [
+            ("lilToon with a shadow", &liltoon, &|record| {
+                liltoon(record);
+                floats(record, &[("_UseShadow", 1.0), ("_ShadowBorder", 0.9)]);
+            }),
+            ("Toon Standard with a detail map", &toon_standard, &|record| {
+                toon_standard(record);
+                record.keywords = vec!["USE_DETAIL_MAPS".into()];
+                floats(record, &[("_DetailMode", 3.0)]);
+                record.declared.insert("_DetailAlbedoMap".into(), texture());
+            }),
+            ("Toon Standard with a hue shift", &toon_standard, &|record| {
+                toon_standard(record);
+                record.keywords = vec!["USE_HUE_SHIFT".into()];
+                floats(record, &[("_HueShift", 0.3)]);
+            }),
+            ("Poiyomi with its Color Adjust", &poiyomi, &|record| {
+                poiyomi(record);
+                floats(record, &[("_MainColorAdjustToggle", 1.0), ("_MainHueShiftToggle", 1.0), ("_MainHueShift", 0.3)]);
+            }),
+        ];
+        let set = [0.4, 0.3, 0.35, 1.0];
+        for (name, plain, layered) in layered {
+            let [authored, _] = drawn(layered, set, None);
+            assert!(differ(&authored, &drawn(plain, set, None)[0], 2) > 100, "{name}: its layer shows");
+            for saved in [[0.0, 0.3, 0.35, 1.0], [0.4, 2.0, 0.35, 1.0]] {
+                let [rest, moved] = drawn(layered, saved, Some(set));
+                assert!(differ(&rest, &authored, 2) > 100, "{name}: at rest in {saved:?} it draws otherwise");
+                assert_eq!(differ(&moved, &authored, 1), 0, "{name}: from {saved:?} at rest it draws as one authored in the clip's colour");
+            }
+        }
+    }
+
     /// Unity blends the farthest renderer of a queue first, whatever order the file holds them in, and a later queue
     /// after an earlier one whichever is nearer.
     #[test]

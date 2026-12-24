@@ -477,6 +477,7 @@ fn quat(q: core_glam::Quat) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrm::tests::unity_fixture;
     use std::collections::HashSet;
 
     const DELTA: f32 = 1.0 / 90.0;
@@ -484,11 +485,6 @@ mod tests {
     fn worn(bytes: &[u8]) -> (Model, Option<Evaluated>) {
         let (model, worn) = Model::worn(bytes).unwrap();
         (model, worn.map(|worn| worn.build().unwrap()))
-    }
-
-    fn fixture() -> Vec<u8> {
-        let synthetic = std::path::PathBuf::from(std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it"));
-        std::fs::read(synthetic.with_file_name("unity-synthetic.glb")).unwrap()
     }
 
     fn reference(bytes: &[u8]) -> Evaluated {
@@ -502,7 +498,7 @@ mod tests {
 
     #[test]
     fn a_figure_carried_steadily_at_hand_size_moves_as_the_core_moves_it_at_its_own_size() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         assert!(!live.tips.is_empty(), "the fixture's PhysBones end in tips");
@@ -535,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_humanoid_bone_the_overlay_poses_is_drawn_where_it_posed_it() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let mut standing = model.standing();
@@ -555,7 +551,7 @@ mod tests {
 
     #[test]
     fn the_wearers_fingertip_pushes_a_tip_it_reaches_into() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, touched) = worn(&bytes);
         let (mut touched, mut alone) = (touched.unwrap(), worn(&bytes).1.unwrap());
         let size = 0.2;
@@ -582,7 +578,7 @@ mod tests {
 
     #[test]
     fn the_viseme_it_hears_opens_by_the_mouths_level_and_the_others_stay_shut() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let named: Vec<(usize, (usize, usize))> = live.visemes.iter().enumerate().skip(1).filter_map(|(viseme, target)| Some((viseme, (*target)?))).collect();
@@ -607,7 +603,7 @@ mod tests {
 
     #[test]
     fn each_gesture_the_figure_makes_shows_the_face_the_evaluator_shows_for_it() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, _) = worn(&bytes);
         let mut hidden = HashSet::new();
         for gesture in [Gesture::Fist, Gesture::HandOpen, Gesture::FingerPoint, Gesture::Victory, Gesture::RockNRoll, Gesture::HandGun, Gesture::ThumbsUp] {
@@ -629,7 +625,7 @@ mod tests {
 
     #[test]
     fn the_figure_carried_reads_its_velocity_at_its_own_scale_in_vr() {
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let mut hidden = HashSet::new();
@@ -653,7 +649,7 @@ mod tests {
     #[test]
     fn the_menu_sets_the_evaluator_and_a_kept_setting_returns_on_the_next_wear() {
         use crate::vrm::expressions::{Configuration, Kind};
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let menu = &model.controls.as_ref().expect("an exporter file's menu reaches the board").menu;
@@ -699,7 +695,7 @@ mod tests {
     #[test]
     fn a_material_renderers_still_share_holds_the_last_of_their_bindings_whichever_moves() {
         use avatar_core::model::Binding;
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let mut last = HashSet::new();
         for still_first in [false, true] {
             let (model, unbuilt) = Model::worn(&bytes).unwrap();
@@ -737,7 +733,7 @@ mod tests {
     fn an_outline_is_drawn_only_where_a_material_or_a_clip_gives_it_width() {
         use avatar_core::model::{Binding, MaterialProperty::Float, ShaderFamily};
         let hull = |enabled: f32, clip: Option<f32>| {
-            let mut avatar = avatar_core::read(&fixture()).unwrap();
+            let mut avatar = avatar_core::read(&unity_fixture()).unwrap();
             let renderer = &avatar.model.renderers[0];
             let (node, at) = (renderer.node, renderer.materials[0].0 as usize);
             let record = &mut avatar.model.materials[at];
@@ -766,7 +762,7 @@ mod tests {
                 _ => None,
             }).expect("the fixture's clips recolour a renderer")
         };
-        let mut avatar = avatar_core::read(&fixture()).unwrap();
+        let mut avatar = avatar_core::read(&unity_fixture()).unwrap();
         let body = recolours(&avatar);
         let slots = avatar.model.renderers.iter().find(|renderer| renderer.node.0 == body).unwrap().materials.clone();
         assert!(slots.len() > 1 && avatar.model.materials[slots[0].0 as usize].declared["_Color"] != avatar.model.materials[slots[1].0 as usize].declared["_Color"], "its materials differ in colour");
@@ -815,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_radial_that_recolours_shows_the_hues_it_sweeps_and_one_that_does_not_has_no_strip() {
-        let avatar = avatar_core::read(&fixture()).unwrap();
+        let avatar = avatar_core::read(&unity_fixture()).unwrap();
         let strips = swatches(&avatar, 6).unwrap();
         let hue = &strips["Hue"];
         let reddest = |colour: &[u8; 4]| colour[0] as i32 - colour[1].max(colour[2]) as i32;
@@ -828,7 +824,7 @@ mod tests {
 
     /// The fixture with only `saved` among its expression parameters marked saved.
     fn fixture_saving(saved: &[&str]) -> Vec<u8> {
-        let mut avatar = avatar_core::read(&fixture()).unwrap();
+        let mut avatar = avatar_core::read(&unity_fixture()).unwrap();
         for parameter in &mut avatar.model.parameters {
             parameter.saved = saved.contains(&parameter.name.as_str());
         }
@@ -872,7 +868,7 @@ mod tests {
     #[test]
     fn a_radial_dragged_along_its_bar_sets_its_parameter_continuously() {
         use crate::vrm::expressions::Parameters;
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let (mut board, mut opened) = menu_board(&model);
@@ -893,7 +889,7 @@ mod tests {
     #[test]
     fn each_toggle_button_and_puppet_on_the_fixture_sets_what_its_menu_entry_names() {
         use crate::vrm::expressions::Parameters;
-        let bytes = fixture();
+        let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
         let (mut board, mut opened) = menu_board(&model);

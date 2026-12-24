@@ -237,18 +237,23 @@ fn unwritten(avatar: &avatar_core::Avatar) -> HashMap<usize, Vec<(&str, f32)>> {
     held
 }
 
+/// What a record's properties read as, by the names already read: a clip rebuilds its material every frame, and a
+/// record's own maps hold thousands of names.
+type Known = RefCell<HashMap<String, Option<MaterialProperty>>>;
+
 /// A record as its material is drawn, whose properties a clip may move.
 #[derive(Clone)]
 pub struct Style {
     record: Record,
     renamed: BTreeMap<String, String>,
+    known: Known,
     /// The material with its textures, pipeline state and features, which no property moves.
     still: Material,
 }
 
 impl Style {
     pub fn material(&self) -> Material {
-        Properties { record: &self.record, renamed: &self.renamed }.material(self.still.clone())
+        Properties { record: &self.record, renamed: &self.renamed, known: Some(&self.known) }.material(self.still.clone())
     }
 
     /// Whether a clip moves what it draws by the property named `bound`.
@@ -266,21 +271,41 @@ impl Style {
 
     /// Sets the property a clip names as `bound`; says whether that moved it.
     pub fn set(&mut self, bound: &str, value: f32) -> bool {
-        set(&mut self.record, bound, value)
+        let moved = set(&mut self.record, bound, value);
+        if moved {
+            let (name, _) = material_channel(bound);
+            let known = self.known.get_mut();
+            for read in std::iter::once(name).chain(name.strip_suffix("_ST")) {
+                known.remove(read);
+                // A renamed property is read under its name up to one of its underscores.
+                for (end, _) in read.match_indices('_') {
+                    known.remove(&read[..end]);
+                }
+            }
+        }
+        moved
     }
+}
+
+/// The family whose properties `record` draws by: an avatar tool's rebuild of a Poiyomi shader declares Poiyomi's under
+/// a name of the tool's.
+fn family(record: &Record) -> ShaderFamily {
+    let declares = |name: &str| record.declared.contains_key(name) || record.renamed().contains_key(name);
+    if record.shader == ShaderFamily::Unknown && declares("_LightingMode") && declares("_MainColorAdjustToggle") { ShaderFamily::Poiyomi } else { record.shader }
 }
 
 /// Every record as it is drawn, in record order, from the glTF materials `still` read of them, and the textures they
 /// draw. A pipeline compiles in what any clip turns on.
-pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl IntoIterator<Item = Material>, sources: &Sources) -> (Looks, Vec<Style>) {
+pub fn read(avatar: &avatar_core::Avatar, mut records: Vec<Record>, still: impl IntoIterator<Item = Material>, sources: &Sources) -> (Looks, Vec<Style>) {
     let mut textures = Textures { sources, decoded: RefCell::default(), looks: Looks::default(), known: HashMap::new(), matcaps: HashMap::new(), cubes: HashMap::new() };
     let mut readers: HashMap<u32, usize> = HashMap::new();
     for texture in records.iter().flat_map(named) {
         *readers.entry(texture).or_default() += 1;
     }
     let (moves, unwritten) = (moves(avatar), unwritten(avatar));
+    records.iter_mut().for_each(|record| record.shader = family(record));
     textures.looks.reflects_scene = records.iter().position(|record| {
-        let properties = Properties { record, renamed: &record.renamed() };
+        let properties = Properties { record, renamed: &record.renamed(), known: None };
         properties.poiyomi() && !properties.on("_MochieForceFallback") && properties.brdf().is_some_and(|brdf| brdf.levels[2] != 0.0)
     });
     let styles = records
@@ -289,7 +314,7 @@ pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl Into
         .enumerate()
         .map(|(at, (record, mut still))| {
             let renamed = record.renamed();
-            let drawn = Properties { record: &record, renamed: &renamed };
+            let drawn = Properties { record: &record, renamed: &renamed, known: None };
             let mut features = drawn.features();
             let wide = |state: &Properties| state.outline().is_some_and(|(width, ..)| width > 0.0);
             let mut hulled = wide(&drawn);
@@ -301,8 +326,8 @@ pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl Into
             };
             let left = unwritten.get(&at).and_then(|held| over(&record, held));
             let states = std::iter::once(&record).chain(&left).flat_map(|base| moves.get(&at).into_iter().flatten().filter_map(|held| over(base, held)));
-            for state in states.chain(left.clone()).chain(avatar.model.materials.get(at).cloned()) {
-                let state = Properties { record: &state, renamed: &renamed };
+            for state in states.chain(left.clone()).chain(avatar.model.materials.get(at).map(|saved| Record { shader: record.shader, ..saved.clone() })) {
+                let state = Properties { record: &state, renamed: &renamed, known: None };
                 features = features | state.features();
                 hulled |= wide(&state);
                 still.discards |= state.cutoff(still.alpha) > 0.0;
@@ -320,7 +345,7 @@ pub fn read(avatar: &avatar_core::Avatar, records: Vec<Record>, still: impl Into
                     textures.decoded.borrow_mut().remove(&texture);
                 }
             }
-            Style { record, renamed, still }
+            Style { record, renamed, known: Known::default(), still }
         })
         .collect();
     (textures.looks, styles)
@@ -356,13 +381,23 @@ fn suffix(slot: usize) -> String {
 struct Properties<'a> {
     record: &'a Record,
     renamed: &'a BTreeMap<String, String>,
+    known: Option<&'a Known>,
 }
 
 impl<'a> Properties<'a> {
     /// As `Record::resolve`, whose search for a renamed property is `renamed`'s once.
-    fn property(&self, name: &str) -> Option<&'a MaterialProperty> {
-        let declared = &self.record.declared;
-        declared.get(name).or_else(|| declared.get(self.renamed.get(name)?)).or_else(|| self.record.properties.get(name))
+    fn property(&self, name: &str) -> Option<MaterialProperty> {
+        let read = || {
+            let declared = &self.record.declared;
+            declared.get(name).or_else(|| declared.get(self.renamed.get(name)?)).or_else(|| self.record.properties.get(name)).cloned()
+        };
+        let Some(known) = self.known else { return read() };
+        if let Some(property) = known.borrow().get(name) {
+            return property.clone();
+        }
+        let property = read();
+        known.borrow_mut().insert(name.to_owned(), property.clone());
+        property
     }
 
     fn declares(&self, name: &str) -> bool {
@@ -371,8 +406,8 @@ impl<'a> Properties<'a> {
 
     fn number(&self, name: &str) -> Option<f32> {
         match self.property(name)? {
-            MaterialProperty::Float(value) => Some(*value),
-            MaterialProperty::Int(value) => Some(*value as f32),
+            MaterialProperty::Float(value) => Some(value),
+            MaterialProperty::Int(value) => Some(value as f32),
             _ => None,
         }
     }
@@ -391,7 +426,7 @@ impl<'a> Properties<'a> {
 
     fn vector(&self, name: &str, otherwise: [f32; 4]) -> [f32; 4] {
         match self.property(name) {
-            Some(MaterialProperty::Color(vector) | MaterialProperty::Vector(vector)) => *vector,
+            Some(MaterialProperty::Color(vector) | MaterialProperty::Vector(vector)) => vector,
             _ => otherwise,
         }
     }
@@ -407,14 +442,14 @@ impl<'a> Properties<'a> {
 
     fn texture(&self, name: &str) -> Option<(u32, [f32; 4])> {
         match self.property(name)? {
-            MaterialProperty::Texture(texture) => Some((texture.texture?.0, st(texture))),
+            MaterialProperty::Texture(texture) => Some((texture.texture?.0, st(&texture))),
             _ => None,
         }
     }
 
     fn st(&self, name: &str) -> [f32; 4] {
         match self.property(name) {
-            Some(MaterialProperty::Texture(texture)) => st(texture),
+            Some(MaterialProperty::Texture(texture)) => st(&texture),
             _ => PLAIN_ST,
         }
     }
@@ -442,8 +477,7 @@ impl<'a> Properties<'a> {
     }
 
     fn poiyomi(&self) -> bool {
-        // An avatar tool's rebuild of a Poiyomi shader declares its properties under a name of the tool's.
-        self.record.shader == ShaderFamily::Poiyomi || self.record.shader == ShaderFamily::Unknown && self.declares("_LightingMode") && self.declares("_MainColorAdjustToggle")
+        self.record.shader == ShaderFamily::Poiyomi
     }
 
     fn liltoon(&self) -> bool {
@@ -478,7 +512,7 @@ impl<'a> Properties<'a> {
     /// `still` as the record's numbers now draw it.
     fn material(&self, mut still: Material) -> Material {
         // A locked Poiyomi shader holds what it does not declare as a constant.
-        if let Some(MaterialProperty::Color(_)) = if self.poiyomi() { self.property("_Color") } else { self.record.declared.get("_Color") } {
+        if let Some(MaterialProperty::Color(_)) = if self.poiyomi() { self.property("_Color") } else { self.record.declared.get("_Color").cloned() } {
             still.base = self.color("_Color", [1.0; 4]);
         }
         still.cutoff = self.cutoff(still.alpha);
@@ -1813,7 +1847,7 @@ mod tests {
     }
 
     fn read<T>(record: &Record, reads: impl FnOnce(&Properties) -> T) -> T {
-        reads(&Properties { record, renamed: &record.renamed() })
+        reads(&Properties { record, renamed: &record.renamed(), known: None })
     }
 
     #[test]
@@ -1882,17 +1916,37 @@ mod tests {
     }
 
     #[test]
+    fn a_style_a_clip_moves_draws_as_its_record_then_reads_under_every_name() {
+        use MaterialProperty::{Color, Float};
+        let texture = MaterialProperty::Texture(avatar_core::model::TextureProperty { texture: None, cubemap: None, tiling: [1.0; 2], offset: [0.0; 2] });
+        let record = poiyomi(&[("_LightingMode", Float(5.0)), ("_MainColorAdjustToggle", Float(1.0)), ("_MainBrightness_ab1", Float(0.5)), ("_Color", Color([1.0; 4])), ("_MainTex", texture)]);
+        assert_eq!(record.renamed()["_MainBrightness"], "_MainBrightness_ab1");
+        let fixture = std::env::var("VOICE_VR_EXPORTER_FIXTURE").expect("VOICE_VR_EXPORTER_FIXTURE names avatar-core's synthetic fixture; the Nix check sets it");
+        let still = Material { outline: None, ..crate::vrm::Model::worn(&std::fs::read(fixture).unwrap()).unwrap().0.materials[0].clone() };
+        let mut style = Style { renamed: record.renamed(), record, known: Known::default(), still };
+        let mut before = style.material();
+        for bound in ["_MainBrightness_ab1", "_Color.r", "_MainTex_ST.x"] {
+            assert!(style.set(bound, 0.25));
+            let drawn = style.material();
+            let fresh = Style { known: Known::default(), ..style.clone() }.material();
+            assert!(*drawn.look == *fresh.look && drawn.base == fresh.base, "{bound}");
+            assert!(*drawn.look != *before.look || drawn.base != before.base, "{bound} moves what is drawn");
+            before = drawn;
+        }
+    }
+
+    #[test]
     fn a_shader_no_family_names_that_keeps_poiyomis_properties_draws_as_poiyomi() {
         use MaterialProperty::Float;
         let mut record = poiyomi(&[("_LightingMode", Float(5.0)), ("_MainColorAdjustToggle", Float(1.0)), ("_MainBrightness", Float(0.5))]);
         record.shader = ShaderFamily::Unknown;
-        read(&record, |m| assert_eq!(m.look().brightness, 0.5));
+        assert_eq!(family(&record), ShaderFamily::Poiyomi);
         let mode = record.declared.remove_entry("_LightingMode").unwrap();
         record.properties.extend([mode]);
-        read(&record, |m| assert!(!m.poiyomi(), "one that only saved them does not"));
+        assert_eq!(family(&record), ShaderFamily::Unknown, "one that only saved them does not");
         record.shader = ShaderFamily::VrchatMobile;
         record.declared.insert("_LightingMode".into(), Float(5.0));
-        read(&record, |m| assert!(!m.poiyomi(), "nor one of another family, which keeps what its last shader saved"));
+        assert_eq!(family(&record), ShaderFamily::VrchatMobile, "nor one of another family, which keeps what its last shader saved");
     }
 
     #[test]
@@ -1905,7 +1959,7 @@ mod tests {
         let sources = Sources { image: &image, srgb: &|_| None, cube: &|_| None };
         let mut textures = Textures { sources: &sources, decoded: RefCell::default(), looks: Looks::default(), known: HashMap::new(), matcaps: HashMap::new(), cubes: HashMap::new() };
         let mut maps = [None; MAPS];
-        textures.poiyomi_masks(&Properties { record: &record, renamed: &record.renamed() }, Features { emissions: 0b11, ..Features::default() }, &mut maps);
+        textures.poiyomi_masks(&Properties { record: &record, renamed: &record.renamed(), known: None }, Features { emissions: 0b11, ..Features::default() }, &mut maps);
         let packed = &textures.looks.images[maps[Map::EmissionMasks as usize].unwrap()].image;
         assert_eq!((packed.width, packed.height, &packed.rgba[..]), (2, 1, &[0, 128, 255, 255, 255, 0, 255, 255][..]), "the first emission under the mask's green, the second its own mask times the red");
     }

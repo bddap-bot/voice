@@ -525,17 +525,18 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut renderer = Renderer::for_growing_window(gpu.clone(), QUAD, HEIGHT / render::PAGE_HEIGHT)?;
     tracing::info!("display {:.0} px/rad: at {} m the puppet takes {} texels per eye, an object {}", runtime.display_density(), render::NEAREST, renderer.texels(QUAD, render::NEAREST), renderer.texels(object::QUAD, render::NEAREST));
     let cache = state.join("assets");
+    let give_up = Instant::now() + session::CONNECT_PATIENCE;
     let mut quit = false;
     let relay = Relay::connect_while(token, &cache, |_| {
         let redial = Instant::now() + session::REDIAL;
-        while Instant::now() < redial {
+        while Instant::now() < redial.min(give_up) {
             if let Some(Signal::Quit) = runtime.poll() {
                 quit = true;
                 return false;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        true
+        Instant::now() < give_up
     });
     if quit {
         tracing::info!("SteamVR asked the overlay to quit");

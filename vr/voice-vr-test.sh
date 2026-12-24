@@ -17,7 +17,7 @@ host() {
 }
 export XDG_CONFIG_HOME="$work/config" XDG_STATE_HOME="$work/state"
 crashes() { find "$XDG_STATE_HOME/voice-vr/crashes" -type f 2>/dev/null | wc -l; }
-run() { rm -rf "$XDG_STATE_HOME"; PATH="$work/stub:$PATH" "$work/bin/voice-vr" 2>/dev/null && rc=0 || rc=$?; runs=$(cat "$work/runs"); }
+run() { rm -rf "$XDG_STATE_HOME"; PATH="$work/stub:$PATH" "$work/bin/voice-vr" "$@" 2>/dev/null && rc=0 || rc=$?; runs=$(cat "$work/runs"); }
 fail() { echo "voice-vr supervisor: $*"; exit 1; }
 
 host 'exit 0'; run
@@ -38,6 +38,9 @@ rm "$XDG_CONFIG_HOME/voice-vr/environment"
 
 host 'exit 101'; run
 [ "$rc" = 101 ] && [ "$runs" = 5 ] || fail "a crash loop: rc $rc after $runs runs"
+
+host '[ "$*" = "wear out" ] || exit 2; kill -ABRT $$'; run wear out
+[ "$rc" = 134 ] && [ "$runs" = 1 ] && [ "$(crashes)" = 0 ] || fail "a failed command: rc $rc after $runs runs, $(crashes) crash reports"
 
 printf '#!/bin/sh\nexit 1\n' > "$work/stub/pgrep"
 host 'exit 101'; run

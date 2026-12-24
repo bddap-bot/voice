@@ -11,13 +11,14 @@ if [ -r "$environment" ]; then
   . "$environment"
   set +a
 fi
+if [ $# -gt 0 ]; then exec "$here/voice-vr-host" "$@"; fi
 crashes=${XDG_STATE_HOME:-$HOME/.local/state}/voice-vr/crashes
 quick=0
 child=
 trap 'if [ -n "$child" ]; then kill "$child" 2>/dev/null; wait "$child"; fi; exit 143' TERM INT HUP
 while :; do
   started=$(date +%s)
-  "$here/voice-vr-host" "$@" &
+  "$here/voice-vr-host" &
   child=$!
   wait "$child"
   status=$?

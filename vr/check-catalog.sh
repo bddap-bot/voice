@@ -6,13 +6,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 host=$(nix-build "$here" --no-out-link)/bin/voice-vr
 export VK_ICD_FILENAMES
 VK_ICD_FILENAMES=$(nix-build '<nixpkgs>' -A mesa --no-out-link)/share/vulkan/icd.d/lvp_icd.$(uname -m).json
-# A state of its own keeps an unlanded build's crash reports out of the ones the installed host delivers; the asset cache is shared, keyed by content.
-cache=${XDG_STATE_HOME:-$HOME/.local/state}/voice-vr/assets
 state=$(mktemp -d)
-mkdir -p "$cache" "$state/voice-vr"
-ln -s "$cache" "$state/voice-vr/assets"
 log=$state/load.log
-if ! XDG_STATE_HOME=$state env -u OTEL_EXPORTER_OTLP_ENDPOINT "$host" load >"$state/picks.jsonl" 2>"$log"; then
+if ! "$host" load >"$state/picks.jsonl" 2>"$log"; then
   echo "voice-vr load failed; its log: $log" >&2
   exit 1
 fi

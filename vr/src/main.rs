@@ -1130,6 +1130,9 @@ fn run() -> Result<(), String> {
     if args.get(1).is_some_and(|mode| mode == "menu") {
         return dress::run(&Token::decode(&token)?, &state, &args[2..]);
     }
+    if args.len() > 1 {
+        return Err(format!("no such command: {}", args[1..].join(" ")));
+    }
     let runtime = Runtime::init()?;
     host(runtime, &Token::decode(&token)?, &state)
 }
@@ -1140,7 +1143,12 @@ fn main() {
     if std::env::var_os("TU_DEBUG").is_none() {
         std::env::set_var("TU_DEBUG", "sysmem");
     }
-    let telemetry = telemetry::init(directory("XDG_STATE_HOME", ".local/state").join("crashes"));
+    let telemetry = if std::env::args().len() > 1 {
+        telemetry::command();
+        None
+    } else {
+        Some(telemetry::host(directory("XDG_STATE_HOME", ".local/state").join("crashes")))
+    };
     if let Err(error) = run() {
         tracing::error!("voice-vr: {error}");
         drop(telemetry);

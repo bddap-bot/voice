@@ -12,6 +12,7 @@ use opentelemetry_sdk::Resource;
 use tracing::Level;
 use tracing_subscriber::filter::{filter_fn, Targets};
 use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
@@ -38,10 +39,21 @@ impl Drop for Guard {
     }
 }
 
-/// Logs go to stderr, and with `OTEL_EXPORTER_OTLP_ENDPOINT` set also to that OTLP/HTTP endpoint with the spans; a panic leaves a report in `crashes` until it is delivered, and the reports left there are delivered in the background.
-pub fn init(crashes: PathBuf) -> Guard {
-    let level = Targets::new().with_default(Level::WARN).with_target("voice_vr", Level::INFO);
-    let stderr = tracing_subscriber::fmt::layer().with_writer(std::io::stderr).without_time().with_target(false).with_ansi(false);
+/// A command's log goes to stderr alone: it reports to whoever ran it, and exported or left as a crash report its failure would read as the installed overlay's.
+pub fn command() {
+    tracing_subscriber::registry().with(level()).with(stderr()).init();
+}
+
+fn level() -> Targets {
+    Targets::new().with_default(Level::WARN).with_target("voice_vr", Level::INFO)
+}
+
+fn stderr<S: tracing::Subscriber + for<'a> LookupSpan<'a>>() -> impl Layer<S> {
+    tracing_subscriber::fmt::layer().with_writer(std::io::stderr).without_time().with_target(false).with_ansi(false)
+}
+
+/// The host's logs go to stderr, and with `OTEL_EXPORTER_OTLP_ENDPOINT` set also to that OTLP/HTTP endpoint with the spans; a panic leaves a report in `crashes` until it is delivered, and the reports left there are delivered in the background.
+pub fn host(crashes: PathBuf) -> Guard {
     let endpoint = std::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").ok().filter(|endpoint| !endpoint.is_empty());
     let providers = endpoint.as_ref().map(|_| providers());
     let (logs, traces, failure) = match providers {
@@ -51,7 +63,7 @@ pub fn init(crashes: PathBuf) -> Guard {
     };
     let log_layer = logs.as_ref().map(|logs| opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(logs).with_filter(filter_fn(|meta| exportable(meta.target()))));
     let span_layer = traces.as_ref().map(|traces| tracing_opentelemetry::layer().with_tracer(traces.tracer(SERVICE)).with_filter(filter_fn(|meta| exportable(meta.target()))));
-    tracing_subscriber::registry().with(level).with(stderr).with(log_layer).with(span_layer).init();
+    tracing_subscriber::registry().with(level()).with(stderr()).with(log_layer).with(span_layer).init();
     match (&endpoint, failure) {
         (Some(endpoint), None) => tracing::info!(endpoint, "OTLP telemetry on"),
         (_, Some(error)) => tracing::warn!("OTLP telemetry off: {error}"),

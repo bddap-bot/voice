@@ -71,8 +71,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
     let cache = state.join("assets");
-    let mut relay = Relay::connect(token, &cache)?;
-    let catalog = relay.catalog()?;
+    let catalog = Relay::connect(token, &cache)?.catalog()?;
     let worn: Vec<usize> = if ids.is_empty() {
         (0..catalog.avatars.len()).collect()
     } else {
@@ -87,6 +86,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let pictures = out.join(&avatar.id);
         let clip = pictures.join("clip");
         std::fs::create_dir_all(&clip).map_err(|error| format!("{}: {error}", clip.display()))?;
+        let mut relay = Relay::connect(token, &cache)?;
         let mut puppet = load(&mut relay, &avatar.id, &mut renderer, &Default::default())?;
         puppet.animator.reseed(crate::motion::Random(SEED));
         let mut pointing = Pointing::default();

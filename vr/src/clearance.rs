@@ -21,9 +21,10 @@ pub fn reference(name: &str) -> bool {
 }
 
 /// The clips a spread is measured against, as the server serves them for `model`, or would serve them from the clip directory `staged`, in name order, with their digest.
-fn clips(relay: &mut Relay, model: &Model, staged: Option<&Path>) -> Result<(Vec<(String, Clip)>, String), String> {
+fn clips(token: &Token, cache: &Path, model: &Model, staged: Option<&Path>) -> Result<(Vec<(String, Clip)>, String), String> {
+    let mut relay = Relay::connect(token, cache)?;
     let (served, digest, unread) = match staged {
-        None => crate::served(relay, model)?,
+        None => crate::served(&mut relay, model)?,
         Some(dir) => {
             let entries = staged_entries(dir)?;
             crate::played_clips(&entries, |entry| if entry.format == "motion" { std::fs::read(dir.join(&entry.name)).map_err(|error| format!("{}: {error}", entry.name)) } else { relay.motion(entry) }, model)?
@@ -74,18 +75,18 @@ fn figure(path: &str) -> Result<(Vec<u8>, Model, Skinned), String> {
 /// usage: voice-vr arms [--clips <dir>] <figure.vrm>, with `--clips` against those the server would play from that clip directory instead.
 /// usage: voice-vr arms --table <out-dir> <figure.vrm>... scores each of those clips on each figure with no spread and with its measured one, and captures each figure's deepest frame both ways.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
-    let mut relay = Relay::connect(token, &state.join("assets"))?;
+    let cache = state.join("assets");
     match args {
-        [flag, out, figures @ ..] if flag == "--table" && !figures.is_empty() => table(&mut relay, Path::new(out), figures),
-        [flag, dir, path] if flag == "--clips" => measure(&mut relay, path, Some(Path::new(dir))),
-        [path] => measure(&mut relay, path, None),
+        [flag, out, figures @ ..] if flag == "--table" && !figures.is_empty() => table(token, &cache, Path::new(out), figures),
+        [flag, dir, path] if flag == "--clips" => measure(token, &cache, path, Some(Path::new(dir))),
+        [path] => measure(token, &cache, path, None),
         _ => Err("usage: voice-vr arms [--clips <dir>] <figure.vrm> | voice-vr arms --table <out-dir> <figure.vrm>...".into()),
     }
 }
 
-fn measure(relay: &mut Relay, path: &str, staged: Option<&Path>) -> Result<(), String> {
+fn measure(token: &Token, cache: &Path, path: &str, staged: Option<&Path>) -> Result<(), String> {
     let (bytes, model, skinned) = figure(path)?;
-    let (clips, digest) = clips(relay, &model, staged)?;
+    let (clips, digest) = clips(token, cache, &model, staged)?;
     let started = Instant::now();
     let needs = arms::needs(&model, &skinned, &clips.iter().map(|(_, clip)| clip).collect::<Vec<_>>())?;
     let angle = arms::spread(&needs);
@@ -111,14 +112,14 @@ fn score(depths: &[f32]) -> Scored {
     Scored { deepest, at: frame as f32 / RATE, clipped: depths.iter().filter(|&&depth| depth > TOUCH).count() }
 }
 
-fn table(relay: &mut Relay, out: &Path, figures: &[String]) -> Result<(), String> {
+fn table(token: &Token, cache: &Path, out: &Path, figures: &[String]) -> Result<(), String> {
     std::fs::create_dir_all(out).map_err(|error| format!("{}: {error}", out.display()))?;
     let mut table = format!("Depth is how far forearm or hand skin sinks into thigh or hip skin, mm; a frame is clipped past {:.0} mm; 50 reads as 50 or deeper. A figure's spread is the most any clip it can clear needs, up to 25°. Sampled at {RATE} frames a second.\n\n| figure | clip | frames | clip needs ° | spread ° | before: deepest mm | before: clipped frames | after: deepest mm | after: clipped frames |\n|---|---|---|---|---|---|---|---|---|\n", TOUCH * 1e3);
     let mut worst = Vec::new();
     for path in figures {
         let id = Path::new(path).file_stem().and_then(|stem| stem.to_str()).unwrap_or(path).to_owned();
         let (_, model, skinned) = figure(path)?;
-        let (clips, digest) = clips(relay, &model, None)?;
+        let (clips, digest) = clips(token, cache, &model, None)?;
         let carried = model.arms.clone();
         let started = Instant::now();
         let needs = arms::needs(&model, &skinned, &clips.iter().map(|(_, clip)| clip).collect::<Vec<_>>())?;

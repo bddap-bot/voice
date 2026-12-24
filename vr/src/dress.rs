@@ -31,8 +31,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
     let out = PathBuf::from(out);
     std::fs::create_dir_all(&out).map_err(|error| format!("{}: {error}", out.display()))?;
     let cache = state.join("assets");
-    let mut relay = Relay::connect(token, &cache)?;
-    let catalog = relay.catalog()?;
+    let catalog = Relay::connect(token, &cache)?.catalog()?;
     let gpu = std::rc::Rc::new(Gpu::new(Some(Runtime::init()?))?);
     let runtime = gpu.vr.as_ref().unwrap();
     let mut figure = runtime.create_overlay("voice.menu-check.figure", "Avatar menu check", QUAD, true)?;
@@ -48,7 +47,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         std::fs::create_dir_all(&pictures).map_err(|error| format!("{}: {error}", pictures.display()))?;
         let mut settings = Settings::read(&pictures);
         let configuration = settings.of(&avatar.id);
-        let mut puppet = load(&mut relay, &avatar.id, &mut renderer, &configuration)?;
+        let mut puppet = load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &configuration)?;
         let Some(menu) = puppet.parameters().map(|(menu, _)| menu.to_vec()) else {
             println!("{}: no menu", avatar.id);
             continue;
@@ -79,7 +78,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             if matches!(control.kind, Kind::Toggle | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) {
                 settings.keep(&avatar.id, puppet.configuration(&[]).ok_or("the menu went away")?)?;
                 let values = puppet.settings();
-                let mut again = load(&mut relay, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
+                let mut again = load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
                 let worn = still(&mut again, &mut renderer, &mut figure, runtime, head)?;
                 let differs = changed(&after, &worn);
                 let kept = again.settings();
@@ -91,12 +90,12 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 pair(&after, &worn, &pictures.join(format!("rewear-{number:03}.png")))?;
             }
         }
-        let mut kept = load(&mut relay, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
+        let mut kept = load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
         let before = still(&mut kept, &mut renderer, &mut figure, runtime, head)?;
         kept.defaults();
         settings.forget(&avatar.id)?;
         let after = still(&mut kept, &mut renderer, &mut figure, runtime, head)?;
-        let worn = still(&mut load(&mut relay, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?, &mut renderer, &mut figure, runtime, head)?;
+        let worn = still(&mut load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?, &mut renderer, &mut figure, runtime, head)?;
         let picture = pictures.join("defaults.png");
         pair(&before, &after, &picture)?;
         let line = serde_json::json!({"avatar": avatar.id, "defaults": picture, "changed": changed(&before, &after), "rewearDiffers": changed(&after, &worn)});

@@ -2,17 +2,18 @@
 
 use std::collections::HashSet;
 
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Vec3};
 
 use crate::builtins;
 use crate::evaluated::{Evaluated, Inputs, Unbuilt};
 use crate::gaze::Gaze;
 use crate::menu::Act;
+use crate::motion::Animator;
 use crate::vrm::expressions::Configuration;
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::material_records::Looks;
 use crate::vrm::particles::Particles;
-use crate::vrm::{Bone, Fit, Humanoid, Model, Pose, Skinned};
+use crate::vrm::{Fit, Humanoid, Model, Pose, Skinned};
 
 /// Frames a figure stands still, `DELTA` seconds each, for its animator's transitions and its springs to come to rest.
 pub const SETTLE: usize = 90;
@@ -60,34 +61,30 @@ pub struct Mover {
 pub struct Acting<'a> {
     pub humanoid: Humanoid,
     /// The weight of each face a figure with faces of its own draws, its mouth and blink among them.
-    pub faces: &'a [(&'a str, f32)],
+    pub faces: Vec<(&'a str, f32)>,
     /// The mouth's level, `Viseme` and the eyelids another figure is given in their place.
     pub mouth: f32,
     pub viseme: usize,
     pub blink: f32,
 }
 
-/// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, the eyelids, where the figure
-/// looks, whether its hips are placed and where, what a touch does to its menu (see `act`), each bone's rotation (zeros for
-/// one left alone) and each face's weight.
+/// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, where the figure looks, what a
+/// touch does to its menu (see `act`), and the weight of each of `MOUTHS`, for a figure with faces of its own.
 pub struct Row<'a>(pub &'a [f32]);
 
 impl<'a> Row<'a> {
-    const LOOK: usize = 4;
-    const HIPS: usize = 7;
-    const ACT: usize = 11;
-    const ROTATIONS: usize = 15;
+    const LOOK: usize = 3;
+    const ACT: usize = 6;
+    const MOUTH: usize = 10;
+    /// VRM's mouths.
+    pub const MOUTHS: [&'static str; 5] = ["aa", "ih", "ou", "ee", "oh"];
+    pub const WIDTH: usize = Row::MOUTH + Row::MOUTHS.len();
     /// The acts, each written by its place here, counted from 1.
     pub const ACTS: [&'static str; 7] = ["open", "close", "back", "defaults", "press", "slide", "let-go"];
-    const FACES: usize = Row::ROTATIONS + 4 * Bone::COUNT;
-
-    pub fn width(faces: usize) -> usize {
-        Row::FACES + faces
-    }
 
     /// Which act, the index of the control it presses, and its place on it.
     pub fn act(&self) -> Option<Act> {
-        let [act, index, x, y] = self.0[Row::ACT..Row::ROTATIONS] else { unreachable!("an act is four values") };
+        let [act, index, x, y] = self.0[Row::ACT..Row::MOUTH] else { unreachable!("an act is four values") };
         match *Row::ACTS.get((act as usize).checked_sub(1)?)? {
             "open" => Some(Act::Open(true)),
             "close" => Some(Act::Open(false)),
@@ -100,14 +97,13 @@ impl<'a> Row<'a> {
         }
     }
 
-    /// Steps `mover`, standing at the origin, whose faces are named `faces`, as `Mover::step` returns it.
-    pub fn step(&self, mover: &mut Mover, faces: &[String], hidden: &mut HashSet<usize>) -> (Vec<Mat4>, Mat4) {
-        let at = |from: usize| Vec3::from_slice(&self.0[from..]);
-        let turns = self.0[Row::ROTATIONS..Row::FACES].chunks_exact(4).map(Quat::from_slice);
-        let humanoid = Humanoid { rotations: Bone::all().zip(turns).filter(|(_, turn)| turn.length_squared() > 0.0).collect(), hips: (self.0[Row::HIPS] != 0.0).then(|| at(Row::HIPS + 1)) };
-        let faces: Vec<(&str, f32)> = faces.iter().map(String::as_str).zip(self.0[Row::FACES..].iter().copied()).collect();
-        let acting = Acting { humanoid, faces: &faces, mouth: self.0[1], viseme: self.0[2] as usize, blink: self.0[3] };
-        mover.step(self.0[0], &acting, |_| Mat4::IDENTITY, at(Row::LOOK), &[], |_, _, _| None, hidden)
+    /// Steps `animator` and by it `mover`, standing at the origin, as `Mover::step` returns it.
+    pub fn step(&self, mover: &mut Mover, animator: &mut Animator, hidden: &mut HashSet<usize>) -> (Vec<Mat4>, Mat4) {
+        let elapsed = self.0[0];
+        animator.update(elapsed.min(MAX_STEP));
+        let mouths = Row::MOUTHS.into_iter().zip(self.0[Row::MOUTH..].iter().copied());
+        let acting = mover.acting(animator, mouths, self.0[1], self.0[2] as usize);
+        mover.step(elapsed, &acting, |_| Mat4::IDENTITY, Vec3::from_slice(&self.0[Row::LOOK..]), &[], |_, _, _| None, hidden)
     }
 }
 
@@ -138,6 +134,13 @@ impl Mover {
         self.model.controls.as_ref().map(|_| self.core.kept(momentary))
     }
 
+    /// What `animator` has it play, speaking with `mouths` or, for a figure without faces of its own, `mouth` and `viseme`.
+    pub fn acting<'a>(&self, animator: &'a Animator, mouths: impl IntoIterator<Item = (&'a str, f32)>, mouth: f32, viseme: usize) -> Acting<'a> {
+        let blink = animator.blink();
+        let faces = animator.faces().chain([("blink", blink)]).chain(mouths).collect();
+        Acting { humanoid: animator.humanoid(&self.standing, self.model.rest_hips()), faces, mouth, viseme, blink }
+    }
+
     /// Steps the figure `elapsed` seconds on. `place` sets the fitted figure in the world by where its feet are, `head`
     /// is where it looks and `aim` may turn an arm of its pose, given the map from the world to it. Returns its nodes'
     /// transforms and its body's.
@@ -161,7 +164,7 @@ impl Mover {
         let inputs = Inputs { mouth, viseme: acting.viseme, blink, gestures: builtins::hands(&self.model, &pose, aimed.and_then(|aimed| aimed.hand)), elapsed: Some(elapsed) };
         self.reach = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, hidden);
         if faces {
-            for &(name, weight) in acting.faces {
+            for &(name, weight) in &acting.faces {
                 self.model.express(&mut pose, name, weight);
             }
         }
@@ -183,13 +186,13 @@ mod tests {
     #[test]
     fn a_row_names_each_act() {
         let acts = Row::ACTS.map(|name| {
-            let mut row = vec![0.0; Row::width(0)];
+            let mut row = [0.0; Row::WIDTH];
             let number = Row::ACTS.iter().position(|&act| act == name).unwrap() + 1;
-            row[Row::ACT..Row::ROTATIONS].copy_from_slice(&[number as f32, 3.0, 0.25, 0.75]);
+            row[Row::ACT..Row::MOUTH].copy_from_slice(&[number as f32, 3.0, 0.25, 0.75]);
             Row(&row).act().expect(name)
         });
         assert_eq!(acts, [Act::Open(true), Act::Open(false), Act::Back, Act::Defaults, Act::Press(3, [0.25, 0.75]), Act::Slide([0.25, 0.75]), Act::LetGo]);
-        assert_eq!(Row(&vec![0.0; Row::width(0)]).act(), None);
+        assert_eq!(Row(&[0.0; Row::WIDTH]).act(), None);
     }
 
     #[test]
@@ -197,12 +200,13 @@ mod tests {
         let (model, core) = Model::worn(&crate::vrm::tests::unity_fixture()).unwrap();
         let mut mover = Mover::new(model, core.unwrap(), crate::drawing::PAGE_HEIGHT).unwrap();
         let mut hidden = mover.model.hidden_at_rest();
+        let mut animator = Animator::new(Default::default(), Vec::new(), crate::motion::Random(1));
         let mut weights = |mouth: f32, viseme: f32| {
-            let mut row = vec![0.0; Row::width(0)];
+            let mut row = [0.0; Row::WIDTH];
             row[..3].copy_from_slice(&[1.0 / 60.0, mouth, viseme]);
-            row[4..7].copy_from_slice(&[0.0, 1.25, 6.4]);
+            row[Row::LOOK..Row::ACT].copy_from_slice(&[0.0, 1.25, 6.4]);
             for _ in 0..30 {
-                Row(&row).step(&mut mover, &[], &mut hidden);
+                Row(&row).step(&mut mover, &mut animator, &mut hidden);
             }
             let weights = mover.pose.weights.values();
             weights.iter().enumerate().filter(|(_, weight)| **weight > 0.01).map(|(place, weight)| (place, (weight * 100.0).round())).collect::<Vec<_>>()

@@ -293,10 +293,7 @@ impl Puppet {
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
         }
-        let blink = self.animator.blink();
-        let mut faces: Vec<(&str, f32)> = self.animator.faces().collect();
-        faces.extend([("blink", blink), ("aa", mouth)]);
-        let acting = mover::Acting { humanoid: self.animator.humanoid(&self.mover.standing, self.mover.model.rest_hips()), faces: &faces, mouth, viseme, blink };
+        let acting = self.mover.acting(&self.animator, [("aa", mouth)], mouth, viseme);
         let mut stand = None;
         let place = |feet: Option<[glam::Vec3; 2]>| {
             let at = place(feet.map(|feet| feet.map(|foot| foot.to_array())));
@@ -397,7 +394,7 @@ fn act(animator: &mut Animator, action: &action::Action) {
         action::Kind::Gesture if animator.gesture(&action.name) => "played",
         action::Kind::Gesture => "refused, no clip",
         action::Kind::Mood => {
-            animator.mood(&action.name);
+            animator.mood(Some(&action.name));
             "drawn"
         }
         action::Kind::None => "ignored",

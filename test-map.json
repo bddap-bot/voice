@@ -202,7 +202,7 @@
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link"
       ],
-      "why": "the rest pose and the moods' faces are read by the page and compiled into the native overlay host; both go into dressing each figure, so every live catalog figure must still load through the overlay host this tree builds"
+      "why": "the rest pose and the moods' faces are compiled into the page's figure and the native overlay host; both go into dressing each figure, so every live catalog figure must still load through the overlay host this tree builds"
     },
     {
       "paths": [

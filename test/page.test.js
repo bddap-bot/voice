@@ -186,7 +186,7 @@ const fakePuppet = `
 export class PuppetRuntime {
   constructor(canvas) { this.canvas = canvas; this.calls = []; this.humanoidBone = 0; globalThis.testPuppet = this; }
   async load(bytes, valid, beforeCommit, stage) { await stage('select', beforeCommit); globalThis.firstVisible = { playable: 'Standing', order: [...transferOrder] }; const context = this.canvas.getContext('2d'); context.fillStyle = '#50c878'; context.fillRect(0, 0, this.canvas.width, this.canvas.height); return true; }
-  async loadClips(entries) { const before = this.humanoidBone; this.humanoidBone += entries.length; globalThis.clipMovement = { before, after: this.humanoidBone, loaded: entries.map((entry) => [entry.action, entry.data]) }; }
+  async loadClips(entries) { const before = this.humanoidBone; this.humanoidBone += entries.length; globalThis.clipMovement = { before, after: this.humanoidBone, loaded: entries.map((entry) => [entry.action, JSON.parse(new TextDecoder().decode(entry.bytes))]) }; }
   pose(...args) { this.calls.push(['pose', ...args]); }
   gesture(...args) { this.calls.push(['gesture', ...args]); }
   mood(...args) { this.calls.push(['mood', ...args]); }
@@ -1031,13 +1031,14 @@ for (const viewport of layoutViewports) test(`stage UI stays outside the puppet 
   document.querySelector('main').style.setProperty('--stage-height', stageHeight + 'px');
   const runtime = new PuppetRuntime(document.querySelector('#puppet'));
   runtime.pause();
-  runtime.camera.updateMatrixWorld();
-  const origin = runtime.camera.position.clone().set(0, 0, 0);
-  const feet = origin.project(runtime.camera);
+  const { view } = runtime;
+  // Clip space's Y runs down.
+  const seen = (x) => ({ x: (view[0] * x + view[12]) / view[15], y: -view[13] / view[15] });
+  const feet = seen(0);
   runtime.dispose();
   const rect = (element) => { const value = element.getBoundingClientRect(); return { left: value.left, right: value.right, top: value.top, bottom: value.bottom }; };
   const puppet = rect(document.querySelector('#puppet'));
-  const reach = [-0.9, 0.9].map((x) => (origin.clone().set(x, 0, 0).project(runtime.camera).x + 1) / 2 * (puppet.right - puppet.left) + puppet.left);
+  const reach = [-0.9, 0.9].map((x) => (seen(x).x + 1) / 2 * (puppet.right - puppet.left) + puppet.left);
   const figure = { left: reach[0], right: reach[1], top: puppet.top, bottom: puppet.top + (1 - feet.y) / 2 * (puppet.bottom - puppet.top) };
   const selectors = ['header', '#puppet-credit', '#controls', '.display', '.ledger', '.grip[data-pane="ledger"]', '.grip[data-pane="display"]'];
   const overlaps = (a, b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;

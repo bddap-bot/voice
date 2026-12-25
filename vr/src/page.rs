@@ -21,18 +21,21 @@ use std::sync::atomic::Ordering;
 use glam::Mat4;
 use drawing::PAGE_HEIGHT;
 use menu::Menu;
+use motion::{Animator, Clip, Random};
 use mover::{Mover, Row};
 use vrm::expressions::{Control, Kind, Parameters};
-use vrm::{Bone, Model};
+use vrm::Model;
 use webgl::{Screen, Shown};
 
 struct Page {
     mover: Mover,
+    animator: Animator,
+    /// The motions it is given, until `learn` has its animator play them.
+    clips: HashMap<String, Clip>,
     menu: Menu,
     /// How each control of the page its open menu shows stood once the last step had worked it, before the animator ran.
     standing: Vec<(bool, [f32; 2])>,
     parameters: Vec<f32>,
-    faces: Vec<String>,
     /// What JavaScript writes before a step, as a `Row`.
     input: Vec<f32>,
     /// Its nodes' transforms in its own space, where its body stands, and the two as one.
@@ -106,7 +109,7 @@ pub extern "C" fn text_length() -> usize {
     TEXT.with_borrow(String::len)
 }
 
-/// `length` bytes for JavaScript to write a file into, which `load` or `restore` takes.
+/// `length` bytes for JavaScript to write a file into, which the call it is for takes.
 #[no_mangle]
 pub extern "C" fn reserve(length: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; length].into_boxed_slice()) as *mut u8
@@ -120,9 +123,8 @@ fn loaded(bytes: Box<[u8]>) -> Result<Page, String> {
     let screen = Screen::new(&mover, |words| unsafe { made(words.as_ptr(), words.len()) })?;
     mover.let_images_go();
     let menu = Menu::new(mover.model.controls.as_ref().map_or_else(Vec::new, |controls| controls.menu.clone()));
-    let faces = mover.model.faces();
-    let input = vec![0.0; Row::width(faces.len())];
-    Ok(Page { mover, menu, standing: Vec::new(), parameters: Vec::new(), faces, input, worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
+    let animator = Animator::new(HashMap::new(), mover.model.own_expressions(), Random(1));
+    Ok(Page { mover, animator, clips: HashMap::new(), menu, standing: Vec::new(), parameters: Vec::new(), input: vec![0.0; Row::WIDTH], worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
 }
 
 /// Reads the file `reserve` made room for as the figure shown, handing the page what its picture is made from. Zero, or
@@ -137,7 +139,7 @@ pub unsafe extern "C" fn load(bytes: *mut u8, length: usize) -> usize {
     }));
     PAGE.set(None);
     clearing::READING.store(true, Ordering::Relaxed);
-    let page = loaded(Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length)));
+    let page = loaded(taken(bytes, length));
     clearing::READING.store(false, Ordering::Relaxed);
     match page {
         Ok(page) => {
@@ -168,17 +170,15 @@ fn described(controls: &[Control], strips: &HashMap<String, Vec<[u8; 4]>>) -> Ve
     }).collect()
 }
 
-/// What the page asks of the figure once: its humanoid bones in input order, the standing pose, its hips' rest and the
-/// faces it draws, the acts a row names, its menu's controls, and their icons, their colour premultiplied by their alpha.
+/// What the page asks of the figure once: the acts and mouths a row names, its menu's controls, and their icons, their colour
+/// premultiplied by their alpha.
 #[no_mangle]
 pub extern "C" fn describe() -> usize {
     say(with(|page| {
         let model = &page.mover.model;
-        let bones: Vec<&str> = Bone::all().map(Bone::name).collect();
-        let standing: Vec<Option<[f32; 4]>> = Bone::all().map(|bone| page.mover.standing.rotations.at(bone).map(|turn| turn.to_array())).collect();
         let icons: Vec<_> = model.controls.iter().flat_map(|controls| &controls.icons).map(|icon| serde_json::json!({ "width": icon.width, "height": icon.height, "rgba": { "at": icon.rgba.as_ptr() as usize, "length": icon.rgba.len() } })).collect();
         let controls = model.controls.as_ref().map_or_else(Vec::new, |controls| described(&controls.menu, &page.mover.core.strips));
-        serde_json::json!({ "acts": Row::ACTS, "controls": controls, "icons": icons, "bones": bones, "standing": standing, "hips": model.rest_hips().map(|hips| hips.to_array()), "faces": page.faces, "own": model.own_expressions(), "nodes": model.nodes(), "hipsNode": model.humanoid.at(Bone::HIPS) }).to_string()
+        serde_json::json!({ "acts": Row::ACTS, "mouths": Row::MOUTHS, "controls": controls, "icons": icons, "nodes": model.nodes(), "hipsNode": model.humanoid.at(vrm::Bone::HIPS) }).to_string()
     }))
 }
 
@@ -196,9 +196,93 @@ pub extern "C" fn step() {
         page.menu.work(row.act(), &mut page.mover.core);
         let shown = if page.menu.is_open() { page.menu.page() } else { &[] };
         page.standing = shown.iter().map(|control| menu::standing(control, |name| page.mover.core.get(name))).collect();
-        (page.worlds, page.body) = row.step(&mut page.mover, &page.faces, &mut scene.hidden);
+        (page.worlds, page.body) = row.step(&mut page.mover, &mut page.animator, &mut scene.hidden);
         scene.seconds += page.input[0] as f64;
     })
+}
+
+/// Words `reserve` made room for.
+///
+/// # Safety
+/// `at` and `length` are one `reserve`'s, not taken before.
+unsafe fn taken(at: *mut u8, length: usize) -> Box<[u8]> {
+    Box::from_raw(std::ptr::slice_from_raw_parts_mut(at, length))
+}
+
+/// Takes a motion as the clip named `name`, which `learn` has the figure play. Zero, or where a fault's words are.
+///
+/// # Safety
+/// Each pair is one `reserve`'s, not taken before.
+#[no_mangle]
+pub unsafe extern "C" fn clip(name: *mut u8, name_length: usize, bytes: *mut u8, length: usize) -> usize {
+    let (name, bytes) = (taken(name, name_length), taken(bytes, length));
+    let name = String::from_utf8_lossy(&name).into_owned();
+    with(|page| match Clip::parse(&bytes, page.mover.model.rest_hips()) {
+        Ok(clip) => {
+            page.clips.insert(name, clip);
+            0
+        }
+        Err(fault) => {
+            page.clips.clear();
+            say(format!("{name}: {fault}"))
+        }
+    })
+}
+
+/// Plays the motions taken since the last in place of those it had, drawing its chances from `seed`.
+#[no_mangle]
+pub extern "C" fn learn(seed: f64) {
+    with(|page| page.animator.learn(std::mem::take(&mut page.clips), Random::from_seed(seed)))
+}
+
+#[no_mangle]
+pub extern "C" fn sit(seated: bool) {
+    with(|page| page.animator.sit(seated))
+}
+
+#[no_mangle]
+pub extern "C" fn seated() -> bool {
+    with(|page| page.animator.seated())
+}
+
+#[no_mangle]
+pub extern "C" fn sleep(asleep: bool) {
+    with(|page| page.animator.sleep(asleep))
+}
+
+/// Whether it has the gesture named.
+///
+/// # Safety
+/// `name` and `length` are one `reserve`'s, not taken before.
+#[no_mangle]
+pub unsafe extern "C" fn gesture(name: *mut u8, length: usize) -> bool {
+    let name = taken(name, length);
+    with(|page| page.animator.gesture(&String::from_utf8_lossy(&name)))
+}
+
+/// Shows the mood named, or none for no words.
+///
+/// # Safety
+/// `name` and `length` are one `reserve`'s, not taken before.
+#[no_mangle]
+pub unsafe extern "C" fn mood(name: *mut u8, length: usize) {
+    let name = taken(name, length);
+    with(|page| page.animator.mood(Some(&*String::from_utf8_lossy(&name)).filter(|name| !name.is_empty())));
+}
+
+/// Whether it plays no more than its idle.
+#[no_mangle]
+pub extern "C" fn looping() -> bool {
+    with(|page| page.animator.looping())
+}
+
+/// The clips that pose it and their weights.
+#[no_mangle]
+pub extern "C" fn playing() -> usize {
+    say(with(|page| {
+        let playing: Vec<_> = page.animator.weights().map(|(name, weight)| serde_json::json!({ "name": name, "weight": weight })).collect();
+        serde_json::Value::from(playing).to_string()
+    }))
 }
 
 /// Where the last step left each node, four columns of four.
@@ -236,7 +320,7 @@ pub extern "C" fn kept() -> usize {
 /// `bytes` and `length` are one `reserve`'s, not taken before.
 #[no_mangle]
 pub unsafe extern "C" fn restore(bytes: *mut u8, length: usize) {
-    let bytes = Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length));
+    let bytes = taken(bytes, length);
     with(|page| page.mover.core.restore(&serde_json::from_slice(&bytes).unwrap_or_default()));
 }
 

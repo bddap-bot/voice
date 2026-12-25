@@ -6,11 +6,9 @@ const encoder = new TextEncoder();
 // Where a step's row holds each part, as vr/src/mover.rs's `Row` reads it.
 const MOUTH = 1;
 const VISEME = 2;
-const BLINK = 3;
-const LOOK = 4;
-const HIPS = 7;
-const ACT = 11;
-const ROTATIONS = 15;
+const LOOK = 3;
+const ACT = 6;
+const MOUTHS = 10;
 
 const PAGE = 65536;
 
@@ -90,29 +88,59 @@ export class Figure {
     try { return this.exports[name](...args); }
     catch (error) { throw new Error(`${name}: ${this.words(this.exports.text()) || error.message}`, { cause: error }); }
   }
-  give(name, bytes) {
+  put(bytes) {
     const at = this.call('reserve', bytes.length);
     this.bytes(at, bytes.length).set(bytes);
-    return this.call(name, at, bytes.length);
+    return [at, bytes.length];
   }
-  get width() {
-    return ROTATIONS + 4 * this.bones.length + this.faces.length;
+  give(name, ...each) {
+    return this.call(name, ...each.flatMap((bytes) => this.put(typeof bytes === 'string' ? encoder.encode(bytes) : bytes)));
   }
-  // `rotations` by bone name; `hips` in the model's own space or null; `faces` weights by name; `act` what a touch does
-  // to its menu: a `kind` of `acts`, a press's control by its `index` on the page shown, and `at`, the share across and up it.
-  row({ elapsed, mouth = 0, viseme = 0, blink = 0, look, hips = null, rotations, faces = {}, act = null }) {
-    const row = new Float32Array(this.width);
+  // `mouth` and `viseme` for a figure without faces of its own, `mouths` by VRM's names for one with; `act` what a touch
+  // does to its menu: a `kind` of `acts`, a press's control by its `index` on the page shown, and `at`, the share across
+  // and up it.
+  row({ elapsed, mouth = 0, viseme = 0, look, mouths = {}, act = null }) {
+    const row = new Float32Array(MOUTHS + this.mouths.length);
     if (act && !this.acts.includes(act.kind)) throw new Error(`no act ${act.kind}`);
     row[0] = elapsed;
     row[MOUTH] = mouth;
     row[VISEME] = viseme;
-    row[BLINK] = blink;
     row.set(look, LOOK);
-    if (hips) row.set([1, ...hips], HIPS);
     if (act) row.set([this.acts.indexOf(act.kind) + 1, act.index ?? 0, ...act.at ?? [0.5, 0.5]], ACT);
-    this.bones.forEach((bone, at) => { if (rotations[bone]) row.set(rotations[bone], ROTATIONS + 4 * at); });
-    this.faces.forEach((face, at) => { row[ROTATIONS + 4 * this.bones.length + at] = faces[face] ?? 0; });
+    row.set(this.mouths.map((name) => mouths[name] ?? 0), MOUTHS);
     return row;
+  }
+  // Plays `clips`, each a motion's file and the `action` it is, in place of those it had, its chances drawn from `seed`.
+  learn(clips, seed) {
+    for (const { action, bytes } of clips) {
+      const fault = this.give('clip', action, new Uint8Array(bytes));
+      if (fault) throw new Error(this.words(fault));
+    }
+    this.call('learn', seed);
+  }
+  sit(seated) {
+    this.call('sit', seated);
+  }
+  seated() {
+    return Boolean(this.call('seated'));
+  }
+  sleep(asleep) {
+    this.call('sleep', asleep);
+  }
+  gesture(name) {
+    return Boolean(this.give('gesture', name));
+  }
+  // Null for none.
+  mood(name) {
+    this.give('mood', name ?? '');
+  }
+  // Whether it plays no more than its idle.
+  looping() {
+    return Boolean(this.call('looping'));
+  }
+  // The clips that pose it, oldest first, each with its weight.
+  playing() {
+    return JSON.parse(this.words(this.call('playing')));
   }
   step(row) {
     this.floats(this.call('input'), row.length).set(row);
@@ -133,7 +161,7 @@ export class Figure {
     return this.words(this.call('kept'));
   }
   restore(kept) {
-    this.give('restore', encoder.encode(kept));
+    this.give('restore', kept);
   }
   parameters() {
     return this.floats(this.call('parameters'), this.call('parameters_length'));

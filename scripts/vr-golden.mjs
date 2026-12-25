@@ -217,37 +217,32 @@ async function pageRender(vrm, motion) {
     stdin: {
       resolveDir: new URL('.', import.meta.url).pathname,
       contents: `
-        import * as THREE from 'three';
         import { Figure } from '../src/figure.js';
-        import { PuppetRuntime, viewOf } from '../src/puppet.js';
+        import { PuppetRuntime, viewFrom } from '../src/puppet.js';
         const bytes = (text) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0)).buffer;
         Figure.load = Figure.read;
         globalThis.renderGolden = async (wasm, vrm, motion, { eye: [x, y, z], size, time, quad, floor, height, pageHeight }) => {
           const units = pageHeight / height;
           const canvas = document.createElement('canvas');
           document.body.append(canvas);
-          const camera = new THREE.PerspectiveCamera();
           const near = 0.05;
           const scene = ([px, py, pz]) => [px * units, (py - floor) * units, pz * units];
           const [ex, ey, ez] = scene([x, y, z]);
           const [left, bottom] = scene([-quad / 2, -quad / 2, 0]);
           const [right, top] = scene([quad / 2, quad / 2, 0]);
           const scale = near / ez;
-          camera.position.set(ex, ey, ez);
-          camera.projectionMatrix.makePerspective((left - ex) * scale, (right - ex) * scale, (top - ey) * scale, (bottom - ey) * scale, near, 200);
           const module = await WebAssembly.compile(bytes(wasm));
           const runtime = new PuppetRuntime(canvas, undefined, async () => module);
           runtime.pause();
           runtime.resize.disconnect();
           canvas.width = canvas.height = size;
-          runtime.view = viewOf(camera);
+          runtime.view = viewFrom([ex, ey, ez], { left: (left - ex) * scale, right: (right - ex) * scale, bottom: (bottom - ey) * scale, top: (top - ey) * scale }, near, 200);
           if (!await runtime.load(bytes(vrm))) throw new Error('figure did not load');
-          await runtime.loadClips([{ action: 'idle', data: motion }]);
+          // Shown at its start, where the motion's own \`time\` is brought, so that no gaze has turned the head.
+          const early = motion.tracks.map((track) => ({ ...track, times: track.times.map((at) => at - time) }));
           runtime.pose('stand');
-          runtime.playIdle();
-          runtime.clipAction.time = time;
-          runtime.clock = { getDelta: () => 0 };
-          runtime.animate(0);
+          runtime.loadClips([{ action: 'idle', bytes: new TextEncoder().encode(JSON.stringify({ ...motion, tracks: early })) }]);
+          runtime.show(0);
           const { gl } = runtime.picture;
           const pixels = new Uint8Array(size * size * 4);
           gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);

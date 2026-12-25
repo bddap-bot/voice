@@ -1,19 +1,42 @@
-//! `voice-vr poses FIGURE ROWS OUT`: the pose the overlay draws `FIGURE` in at each of ROWS, the frames the page steps
-//! by (`mover::Row`), a fingertip on the overlay's board doing what a row does to the figure's menu, for
-//! `scripts/pose-parity.mjs` to hold the page's beside. OUT holds little-endian f32s, frame by frame: each node's
+//! `voice-vr poses FIGURE ROWS SCRIPT OUT`: the pose the overlay draws `FIGURE` in at each of ROWS, the frames the page
+//! steps by (`mover::Row`), as its animator plays SCRIPT and a fingertip on the overlay's board does what a row does to the
+//! figure's menu, for `scripts/pose-parity.mjs` to hold the page's beside. OUT holds little-endian f32s, frame by frame: each node's
 //! transform by columns, each blendshape's weight, 1 for each node whose renderer is hidden, and each parameter.
+
+use std::collections::HashMap;
+
+use serde::Deserialize;
+use serde_json::value::RawValue;
 
 use crate::board::{Board, Press};
 use crate::menu::{shown, Act};
+use crate::motion::{Animator, Clip, Random};
 use crate::mover::{Mover, Row};
 use crate::vrm::Model;
+
+/// The clips a figure plays, the seed its animator draws from, and what it is told before which frames.
+#[derive(Deserialize)]
+struct Script {
+    clips: HashMap<String, Box<RawValue>>,
+    seed: f64,
+    cues: Vec<(usize, Cue)>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Cue {
+    Sit(bool),
+    Sleep(bool),
+    Gesture(String),
+    Mood(Option<String>),
+}
 
 /// How far the fingertip is from the board's face, in front of it and through it.
 const AWAY: f32 = 0.05;
 const THROUGH: f32 = -0.01;
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let [figure, rows, out] = args else { return Err("usage: voice-vr poses FIGURE ROWS OUT".into()) };
+    let [figure, rows, script, out] = args else { return Err("usage: voice-vr poses FIGURE ROWS SCRIPT OUT".into()) };
     let read = |path: &str| std::fs::read(path).map_err(|error| format!("{path}: {error}"));
     let (model, core) = Model::worn(&read(figure)?)?;
     let mut mover = Mover::new(model, core.ok_or("no figure the core's evaluator moves")?, crate::render::PAGE_HEIGHT)?;
@@ -22,11 +45,22 @@ pub fn run(args: &[String]) -> Result<(), String> {
     board.wear(Some((menu.clone(), Vec::new(), Default::default())), Default::default());
     let mut held = Press::Menu;
     let mut tip = [0.0, 0.0, AWAY];
-    let faces = mover.model.faces();
+    let script: Script = serde_json::from_slice(&read(script)?).map_err(|error| format!("{script}: {error}"))?;
+    let clips = script.clips.iter().map(|(name, motion)| Ok((name.clone(), Clip::parse(motion.get().as_bytes(), mover.model.rest_hips())?))).collect::<Result<_, String>>()?;
+    let mut animator = Animator::new(clips, mover.model.own_expressions(), Random::from_seed(script.seed));
     let rows: Vec<f32> = read(rows)?.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())).collect();
     let mut hidden = mover.model.hidden_at_rest();
     let mut poses: Vec<u8> = Vec::new();
-    for (frame, row) in rows.chunks_exact(Row::width(faces.len())).map(Row).enumerate() {
+    for (frame, row) in rows.chunks_exact(Row::WIDTH).map(Row).enumerate() {
+        for (_, cue) in script.cues.iter().filter(|(at, _)| *at == frame) {
+            match cue {
+                Cue::Sit(seated) => animator.sit(*seated),
+                Cue::Sleep(asleep) => animator.sleep(*asleep),
+                Cue::Gesture(name) if animator.gesture(name) => {}
+                Cue::Gesture(name) => return Err(format!("frame {frame}: no {name}")),
+                Cue::Mood(name) => animator.mood(name.as_deref()),
+            }
+        }
         let act = row.act();
         let pressed = match act {
             Some(Act::Open(_)) => Some((Press::Menu, [0.5; 2])),
@@ -54,7 +88,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         board.work(&touch, &mut mover.core);
         board.set_values(shown(&menu, &mover.core));
-        let (worlds, body) = row.step(&mut mover, &faces, &mut hidden);
+        let (worlds, body) = row.step(&mut mover, &mut animator, &mut hidden);
         let switched = (0..worlds.len()).map(|node| hidden.contains(&node) as u8 as f32);
         let values = worlds.iter().flat_map(|world| (body * *world).to_cols_array()).chain(mover.pose.weights.values().iter().copied()).chain(switched).chain(mover.core.parameters());
         poses.extend(values.flat_map(f32::to_le_bytes));

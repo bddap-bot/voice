@@ -167,10 +167,17 @@ fn imported_expressions(avatar: &avatar_core::Avatar) -> (HashMap<String, Vec<(u
         if binds.is_empty() {
             continue;
         }
-        if !PRESETS.contains(&clip.name.to_lowercase().as_str()) {
+        // A VRM 0.x file has no preset for surprise, so it names its own, in whatever case.
+        let lower = clip.name.to_lowercase();
+        let preset = PRESETS.contains(&lower.as_str());
+        if !preset {
             own.push(clip.name.clone());
         }
-        expressions.insert(clip.name.clone(), binds);
+        if preset && lower != clip.name {
+            expressions.entry(lower).or_insert(binds);
+        } else {
+            expressions.insert(clip.name.clone(), binds);
+        }
     }
     (expressions, own)
 }
@@ -1412,13 +1419,6 @@ impl Model {
         self.own.clone()
     }
 
-    /// The faces it draws of its own by name.
-    pub fn faces(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.expressions.keys().cloned().collect();
-        names.sort();
-        names
-    }
-
     /// Whether it draws faces of its own by name: a figure imported from a VRM file, whose moods, blink and mouth are its expressions.
     pub fn has_faces(&self) -> bool {
         !self.expressions.is_empty()
@@ -2262,6 +2262,23 @@ pub mod tests {
             model.express(&mut pose, "smug", 1.0);
             model.express(&mut pose, "happy", 0.25);
             assert_eq!(pose.weights[0], vec![0.25, 0.5]);
+        }
+    }
+
+    #[test]
+    fn a_vrm_0_face_named_as_a_preset_in_another_case_is_that_preset() {
+        for name in ["surprised", "Surprised", "SURPRISED"] {
+            let mut builder = Builder::new(serde_json::json!({ "VRM": { "humanoid": { "humanBones": [] }, "blendShapeMaster": { "blendShapeGroups": [
+                { "presetName": "unknown", "name": name, "binds": [{ "mesh": 0, "index": 0, "weight": 100 }] }] } } }));
+            let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+            let target = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0]);
+            builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+            builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "targets": [{ "POSITION": target }] }] }]));
+            let model = Model::parse(&builder.glb()).unwrap();
+            assert!(model.own_expressions().is_empty());
+            let mut pose = model.rest();
+            model.express(&mut pose, "surprised", 0.9);
+            assert_eq!(pose.weights[0], vec![0.9], "{name}");
         }
     }
 

@@ -8,13 +8,22 @@ use crate::vrm::{Bone, Bones, Humanoid};
 /// The family of the standing idles: the overlay rotates through every clip of it.
 pub const IDLE: &str = "idle";
 pub const WALK: &str = "walk";
+const SIT_IDLE: &str = "sit-idle";
+/// The clips that turn one posture into the other.
+const SIT: &str = "sit";
+const STAND: &str = "stand";
 /// docs/moods.json: the face each mood draws and how the figure shows its own expressions.
 const ACTING: &str = include_str!("../../docs/moods.json");
-/// The page's easing of a face weight toward its mood, per frame at 60 fps.
+/// The easing of a face weight toward its mood, per frame at 60 fps.
 const FACE_EASE: f32 = 0.12;
 const IDLE_FADE: f32 = 0.6;
-/// The page's crossfade into a gesture.
+/// The crossfade into a gesture or a change of posture.
 const GESTURE_FADE: f32 = 0.18;
+/// A posture's own clip hands over to its idle within these, longer the further apart they pose the figure: `TURN_FADE_PER_RADIAN` more for each.
+const TURN_FADE: [f32; 2] = [1.5, 2.5];
+const TURN_FADE_PER_RADIAN: f32 = 4.0;
+/// How finely an idle is searched for where a change of posture best enters it, in seconds.
+const ENTRY_STEP: f32 = 0.1;
 const BLINK: f32 = 0.18;
 
 #[derive(Deserialize)]
@@ -34,7 +43,7 @@ fn acting() -> &'static Acting {
     PARSED.get_or_init(|| serde_json::from_str(ACTING).expect("docs/moods.json"))
 }
 
-/// The page's moods, each a clip family too when the catalog has one.
+/// The moods, each a clip family too when the catalog has one.
 pub fn moods() -> impl Iterator<Item = &'static str> {
     acting().moods.keys().map(String::as_str)
 }
@@ -154,10 +163,27 @@ impl Clip {
             hips: self.hips.as_ref().and_then(|keys| keys.sample(time, Vec3::lerp).next()),
         }
     }
+
+    /// How high the hips start.
+    fn height(&self) -> Option<f32> {
+        self.hips.as_ref().map(|keys| keys.values[0].y)
+    }
+
+    /// Where `next` is best entered as this clip ends, and the fade that takes: at the pose nearest its last.
+    fn handover(&self, next: &Clip) -> (f32, f32) {
+        let last = self.sample(self.duration);
+        let apart = |at: f32| {
+            let (square, bones) = next.sample(at).rotations.iter().filter_map(|(bone, turn)| Some(last.rotations.at(bone)?.angle_between(turn).powi(2))).fold((0.0, 0), |(sum, bones), square| (sum + square, bones + 1));
+            if bones == 0 { 0.0 } else { (square / bones as f32).sqrt() }
+        };
+        let entries = (0..(next.duration / ENTRY_STEP).ceil() as usize).map(|step| step as f32 * ENTRY_STEP);
+        let (at, apart) = entries.map(|at| (at, apart(at))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap_or((0.0, 0.0));
+        (at, (TURN_FADE[0] + apart * TURN_FADE_PER_RADIAN).min(TURN_FADE[1]))
+    }
 }
 
 struct Fade {
-    start: f32,
+    start: f64,
     length: f32,
     from: f32,
     to: f32,
@@ -175,8 +201,14 @@ struct Action {
 pub struct Random(pub u64);
 
 impl Random {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn seeded() -> Random {
         Random(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |elapsed| elapsed.as_nanos() as u64) | 1)
+    }
+
+    /// What the page and `voice-vr poses` both draw from, given one `seed`.
+    pub fn from_seed(seed: f64) -> Random {
+        Random(seed.to_bits() | 1)
     }
 
     pub fn next(&mut self) -> f32 {
@@ -191,34 +223,57 @@ impl Random {
     }
 }
 
+/// What the newest action is.
+#[derive(Debug, PartialEq)]
+enum Playing {
+    Loop,
+    /// A gesture's clip, or a mood's.
+    Gesture,
+    /// A change of posture, and the clip a gesture asked for once it is made.
+    Turn(Option<String>),
+}
+
 pub struct Animator {
     clips: HashMap<String, Clip>,
     actions: Vec<Action>,
     loop_clip: Option<String>,
     walk: bool,
-    gesture: Option<String>,
-    next_loop: f32,
-    next_blink: f32,
-    blink_start: Option<f32>,
-    now: f32,
+    seated: bool,
+    asleep: bool,
+    playing: Playing,
+    next_loop: f64,
+    next_blink: f64,
+    blink_start: Option<f64>,
+    /// Seconds since it began, which a page left open counts for days.
+    now: f64,
     random: Random,
     /// The figure's own expressions, those its file names beyond the VRM presets.
     own: Vec<String>,
     mood: Option<String>,
-    shown: Option<(String, f32)>,
+    shown: Option<(String, f64)>,
     faces: HashMap<String, f32>,
 }
 
 impl Animator {
     pub fn new(clips: HashMap<String, Clip>, own: Vec<String>, random: Random) -> Animator {
-        let mut animator = Animator { clips, actions: Vec::new(), loop_clip: None, walk: false, gesture: None, next_loop: f32::INFINITY, next_blink: 1.2, blink_start: None, now: 0.0, random, own, mood: None, shown: None, faces: HashMap::new() };
-        animator.play_loop();
+        let mut animator = Animator { clips: HashMap::new(), actions: Vec::new(), loop_clip: None, walk: false, seated: false, asleep: false, playing: Playing::Loop, next_loop: f64::INFINITY, next_blink: 1.2, blink_start: None, now: 0.0, random, own, mood: None, shown: None, faces: HashMap::new() };
+        animator.learn(clips, random);
         animator
     }
 
     /// Starts over as a new animator drawing from `random`.
     pub fn reseed(&mut self, random: Random) {
         *self = Animator::new(std::mem::take(&mut self.clips), std::mem::take(&mut self.own), random);
+    }
+
+    /// Plays `clips` in place of those it had, drawing from `random`, in the posture it holds.
+    pub fn learn(&mut self, clips: HashMap<String, Clip>, random: Random) {
+        (self.clips, self.random) = (clips, random);
+        self.actions.clear();
+        self.loop_clip = None;
+        if !(self.seated && self.once(SIT, Playing::Turn(None))) {
+            self.play_loop();
+        }
     }
 
     fn variants(&self, of: &str) -> Vec<String> {
@@ -232,19 +287,24 @@ impl Animator {
     }
 
     fn play_loop(&mut self) {
-        let step = self.walk && self.clips.keys().any(|name| family(name) == WALK);
-        let available = self.variants(if step { WALK } else { IDLE });
+        let step = self.walk && !self.seated && self.clips.keys().any(|name| family(name) == WALK);
+        let available = self.variants(if self.seated { SIT_IDLE } else if step { WALK } else { IDLE });
         let choices: Vec<String> = available.iter().filter(|name| Some(name.as_str()) != self.loop_clip.as_deref()).cloned().collect();
         let name = self.pick(&choices).or(available.first().cloned());
-        self.next_loop = if !step && available.len() > 1 { self.now + 7.0 + self.random.next() * 7.0 } else { f32::INFINITY };
-        if name != self.loop_clip || self.gesture.is_some() {
-            self.play(name.as_deref(), IDLE_FADE, false);
+        self.next_loop = if !step && available.len() > 1 { self.now + 7.0 + f64::from(self.random.next()) * 7.0 } else { f64::INFINITY };
+        if name != self.loop_clip || self.playing != Playing::Loop {
+            let turned = self.actions.last().filter(|_| matches!(self.playing, Playing::Turn(_)));
+            let (entry, fade) = turned.zip(name.as_ref()).map_or((0.0, IDLE_FADE), |(turn, name)| self.clips[&turn.clip].handover(&self.clips[name]));
+            self.play(name.as_deref(), fade, false);
+            if let Some(action) = self.actions.last_mut().filter(|_| name.is_some()) {
+                action.time = entry;
+            }
         }
         self.loop_clip = name;
-        self.gesture = None;
+        self.playing = Playing::Loop;
         if self.random.next() < acting().own.chance {
             let own = self.own.clone();
-            self.shown = self.pick(&own).map(|name| (name, self.now + acting().own.seconds));
+            self.shown = self.pick(&own).map(|name| (name, self.now + f64::from(acting().own.seconds)));
         }
     }
 
@@ -252,17 +312,48 @@ impl Animator {
     pub fn walk(&mut self, walk: bool) {
         if self.walk == walk { return; }
         self.walk = walk;
-        if self.gesture.is_none() { self.play_loop(); }
+        if self.playing == Playing::Loop { self.play_loop(); }
     }
 
-    /// Shows a mood as the page's `mood` does: its face, and once its body clip when it changes and no gesture plays.
-    pub fn mood(&mut self, name: &str) {
-        if self.mood.as_deref() == Some(name) {
+    /// Sits or stands, letting go of a gesture that waited for it to stand.
+    pub fn sit(&mut self, seated: bool) {
+        if let Playing::Turn(waiting) = &mut self.playing {
+            *waiting = None;
+        }
+        if self.seated == seated { return; }
+        self.seated = seated;
+        if !self.once(if seated { SIT } else { STAND }, Playing::Turn(None)) {
+            self.play_loop();
+        }
+    }
+
+    pub fn seated(&self) -> bool {
+        self.seated
+    }
+
+    /// Holds the eyes shut while `asleep`.
+    pub fn sleep(&mut self, asleep: bool) {
+        self.asleep = asleep;
+    }
+
+    /// Whether it plays no more than its idle or walk.
+    pub fn looping(&self) -> bool {
+        self.playing == Playing::Loop
+    }
+
+    /// The clips that pose it, oldest first, and their weights.
+    pub fn weights(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.actions.iter().filter(|action| action.weight > 0.0).map(|action| (action.clip.as_str(), action.weight))
+    }
+
+    /// Shows a mood's face, or none, and once its body clip when it changes and it stands with no gesture playing or waiting.
+    pub fn mood(&mut self, name: Option<&str>) {
+        if self.mood.as_deref() == name {
             return;
         }
-        self.mood = Some(name.to_owned());
-        if self.gesture.is_none() {
-            self.gesture(name);
+        self.mood = name.map(str::to_owned);
+        if let Some(name) = name.filter(|_| !self.seated && matches!(self.playing, Playing::Loop | Playing::Turn(None))) {
+            self.once(name, Playing::Gesture);
         }
     }
 
@@ -277,26 +368,48 @@ impl Animator {
             action.fade = Some(Fade { start: self.now, length, from: action.weight, to: 0.0 });
         }
         let Some(name) = name else { return };
-        self.actions.retain(|action| action.clip != name);
         self.actions.push(Action { clip: name.to_owned(), time: 0.0, weight: if fading { 0.0 } else { 1.0 }, fade: fading.then_some(Fade { start: self.now, length, from: 0.0, to: 1.0 }), once });
     }
 
-    /// Plays a gesture clip once, as the page's `gesture`, then resumes the loop; false without its clip.
+    /// Plays one of a family's clips once as `playing`; false without one.
+    fn once(&mut self, family: &str, playing: Playing) -> bool {
+        let variants = self.variants(family);
+        let Some(variant) = self.pick(&variants) else { return false };
+        self.play(Some(&variant), GESTURE_FADE, true);
+        self.playing = playing;
+        true
+    }
+
+    /// Whether `clip` is made seated: its hips start nearer the seated idle's than the standing one's.
+    fn made_seated(&self, clip: &str) -> bool {
+        let height = |clip: &str| self.clips.get(clip)?.height();
+        let (Some(clip), Some(stand), Some(sit)) = (height(clip), height(IDLE), height(SIT_IDLE)) else { return false };
+        (clip - sit).abs() < (clip - stand).abs()
+    }
+
+    /// Plays a gesture clip once, standing up first where the clip stands, then resumes the loop; false without its clip.
     pub fn gesture(&mut self, name: &str) -> bool {
         let variants = self.variants(name);
         let Some(variant) = self.pick(&variants) else { return false };
+        if self.seated && !self.made_seated(&variant) {
+            self.sit(false);
+            if let Playing::Turn(waiting) = &mut self.playing {
+                *waiting = Some(variant);
+                return true;
+            }
+        }
         self.play(Some(&variant), GESTURE_FADE, true);
-        self.gesture = Some(name.to_owned());
+        self.playing = Playing::Gesture;
         true
     }
 
     pub fn update(&mut self, delta: f32) -> Option<&str> {
-        self.now += delta;
+        self.now += f64::from(delta);
         for action in &mut self.actions {
             let duration = self.clips[&action.clip].duration;
             action.time = if action.once { (action.time + delta).min(duration) } else { (action.time + delta) % duration };
             if let Some(Fade { start, length, from, to }) = action.fade {
-                let progress = ((self.now - start) / length).clamp(0.0, 1.0);
+                let progress = ((self.now - start) as f32 / length).clamp(0.0, 1.0);
                 action.weight = from + (to - from) * progress;
                 if progress >= 1.0 {
                     action.fade = None;
@@ -304,9 +417,16 @@ impl Animator {
             }
         }
         self.actions.retain(|action| action.weight > 0.0 || action.fade.is_some());
-        let finished = self.actions.last().is_some_and(|action| action.once && action.time >= self.clips[&action.clip].duration);
-        let switched = finished || (self.gesture.is_none() && self.now >= self.next_loop);
-        if switched {
+        let finished = !self.looping() && self.actions.last().is_some_and(|action| action.once && action.time >= self.clips[&action.clip].duration);
+        let waiting = match &mut self.playing {
+            Playing::Turn(waiting) if finished => waiting.take(),
+            _ => None,
+        };
+        let switched = waiting.is_none() && (finished || (self.looping() && self.now >= self.next_loop));
+        if let Some(gesture) = waiting {
+            self.play(Some(&gesture), GESTURE_FADE, true);
+            self.playing = Playing::Gesture;
+        } else if switched {
             self.play_loop();
         }
         let shown = self.shown.as_ref().filter(|(_, until)| self.now < *until).map(|(name, _)| name.clone());
@@ -325,15 +445,18 @@ impl Animator {
         if self.blink_start.is_none() && self.now >= self.next_blink {
             self.blink_start = Some(self.now);
         }
-        if self.blink_start.is_some_and(|start| self.now - start >= BLINK) {
+        if self.blink_start.is_some_and(|start| (self.now - start) as f32 >= BLINK) {
             self.blink_start = None;
-            self.next_blink = self.now + 2.2 + self.random.next() * 4.2;
+            self.next_blink = self.now + 2.2 + f64::from(self.random.next()) * 4.2;
         }
         switched.then(|| self.loop_clip.as_deref()).flatten()
     }
 
     pub fn blink(&self) -> f32 {
-        self.blink_start.map_or(0.0, |start| (((self.now - start) / BLINK).min(1.0) * std::f32::consts::PI).sin())
+        if self.asleep {
+            return 1.0;
+        }
+        self.blink_start.map_or(0.0, |start| (((self.now - start) as f32 / BLINK).min(1.0) * std::f32::consts::PI).sin())
     }
 
     pub fn humanoid(&self, standing: &Humanoid, rest_hips: Option<Vec3>) -> Humanoid {
@@ -438,7 +561,7 @@ mod tests {
             animator.update(delta);
             let posed = animator.humanoid(&standing, Some(Vec3::Y));
             assert!((angle(posed.rotations["spine"]) - expected).abs() < 1e-5);
-            assert!((posed.hips.unwrap().y - (0.5 + animator.now * 0.1)).abs() < 1e-5);
+            assert!((posed.hips.unwrap().y - (0.5 + animator.now as f32 * 0.1)).abs() < 1e-5);
         }
     }
 
@@ -506,7 +629,7 @@ mod tests {
     fn a_lone_idle_loops_without_switching() {
         let mut animator = animator(&["idle", "wave"]);
         assert_eq!(animator.loop_clip.as_deref(), Some("idle"));
-        assert_eq!(animator.next_loop, f32::INFINITY);
+        assert_eq!(animator.next_loop, f64::INFINITY);
         for _ in 0..1000 {
             animator.update(0.05);
         }
@@ -605,20 +728,183 @@ mod tests {
         assert!(!animator.gesture("nod"), "a gesture without a clip of its family is refused");
     }
 
+    fn turning(turns: &[f32], height: f32) -> Clip {
+        Clip::parse(&motion(turns, Some(&vec![height; turns.len()])), Some(Vec3::Y)).unwrap()
+    }
+
+    fn sitter() -> Animator {
+        let clips = [
+            ("idle", turning(&[0.0, 0.3, 0.6, 0.9], 100.0)),
+            ("sit-idle", turning(&[1.0, 1.2, 1.4, 1.6], 50.0)),
+            ("sit", turning(&[0.0, 1.2, 1.2], 100.0)),
+            ("stand", turning(&[1.0, 0.6, 0.6], 50.0)),
+            ("wave", turning(&[0.3; 2], 95.0)),
+            ("nod", turning(&[1.1; 2], 55.0)),
+            ("sad", turning(&[0.2; 2], 100.0)),
+        ];
+        Animator::new(clips.map(|(name, clip)| (name.to_owned(), clip)).into(), Vec::new(), Random(7))
+    }
+
+    fn newest(animator: &Animator) -> &str {
+        &animator.actions.last().unwrap().clip
+    }
+
+    fn run(animator: &mut Animator, seconds: f32) {
+        for _ in 0..(seconds * 100.0).round() as usize + 2 {
+            animator.update(0.01);
+        }
+    }
+
+    #[test]
+    fn a_change_of_posture_enters_its_idle_where_it_is_nearest_and_fades_longer_the_further_that_is() {
+        let mut animator = sitter();
+        animator.sit(true);
+        assert_eq!((newest(&animator), animator.looping()), ("sit", false));
+        run(&mut animator, 3.0);
+        assert_eq!((newest(&animator), animator.looping()), ("sit-idle", true));
+        let entered = animator.actions.last().unwrap();
+        assert!((entered.time - 1.0).abs() < 0.03, "entered at {}", entered.time);
+        assert!((entered.fade.as_ref().unwrap().length - 1.5).abs() < 0.05);
+        let far = turning(&[0.0; 2], 50.0).handover(&turning(&[0.1; 2], 50.0));
+        assert!((far.1 - 1.9).abs() < 1e-3, "{far:?}");
+        assert_eq!(turning(&[0.0; 2], 50.0).handover(&turning(&[2.0; 2], 50.0)).1, 2.5);
+        animator.sit(true);
+        assert_eq!(newest(&animator), "sit-idle", "a posture held already plays nothing");
+        run(&mut animator, 3.0);
+        animator.sit(false);
+        run(&mut animator, 3.0);
+        assert_eq!(newest(&animator), "idle");
+        assert!((animator.actions.last().unwrap().time - 2.0).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_seated_figure_stands_for_a_standing_gesture_and_stays_seated_for_a_seated_one() {
+        let mut animator = sitter();
+        animator.sit(true);
+        run(&mut animator, 4.0);
+        assert!(animator.gesture("nod"));
+        assert_eq!((newest(&animator), animator.seated()), ("nod", true));
+        run(&mut animator, 2.0);
+        assert_eq!(newest(&animator), "sit-idle");
+        assert!(animator.gesture("wave"));
+        assert_eq!((newest(&animator), animator.seated()), ("stand", false));
+        run(&mut animator, 3.0);
+        assert_eq!(newest(&animator), "wave", "it waits until the figure stands");
+        run(&mut animator, 2.0);
+        assert_eq!(newest(&animator), "idle");
+    }
+
+    #[test]
+    fn a_posture_asked_for_lets_go_of_a_gesture_that_waits() {
+        for (seated, idle) in [(true, SIT_IDLE), (false, IDLE)] {
+            let mut animator = sitter();
+            animator.sit(true);
+            run(&mut animator, 4.0);
+            animator.gesture("wave");
+            run(&mut animator, 0.2);
+            animator.sit(seated);
+            for _ in 0..800 {
+                animator.update(0.01);
+                assert_ne!(newest(&animator), "wave");
+            }
+            assert_eq!(newest(&animator), idle);
+        }
+    }
+
+    #[test]
+    fn a_seated_figure_shows_a_mood_by_its_face_alone() {
+        let mut animator = sitter();
+        animator.sit(true);
+        run(&mut animator, 4.0);
+        animator.mood(Some("sad"));
+        assert_eq!(newest(&animator), "sit-idle");
+        run(&mut animator, 1.0);
+        assert!(animator.faces().any(|(name, weight)| name == "sad" && weight > 0.7));
+        animator.mood(None);
+        run(&mut animator, 2.0);
+        assert_eq!(animator.faces().count(), 0);
+    }
+
+    #[test]
+    fn clips_learned_while_seated_begin_with_sitting_down_at_full_weight() {
+        let mut animator = Animator::new(HashMap::new(), Vec::new(), Random(7));
+        animator.sit(true);
+        animator.learn(sitter().clips, Random(7));
+        assert_eq!(animator.weights().collect::<Vec<_>>(), [("sit", 1.0)]);
+    }
+
+    #[test]
+    fn whatever_interrupts_whatever_the_clips_weigh_one_together() {
+        let mut animator = sitter();
+        for cue in 0..60 {
+            match cue % 5 {
+                0 => animator.sit(cue % 2 == 0),
+                1 | 2 => assert!(animator.gesture("wave")),
+                3 => assert!(animator.gesture("nod")),
+                _ => animator.mood(Some(if cue % 2 == 0 { "sad" } else { "pleased" })),
+            }
+            for _ in 0..cue {
+                animator.update(0.03);
+                let whole: f32 = animator.weights().map(|(_, weight)| weight).sum();
+                assert!((whole - 1.0).abs() < 1e-3, "{whole} after cue {cue}: {:?}", animator.weights().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn a_mood_as_a_figure_stands_up_plays_its_body_clip_unless_a_gesture_waits() {
+        for (waiting, played) in [(false, "sad"), (true, "stand")] {
+            let mut animator = sitter();
+            animator.sit(true);
+            run(&mut animator, 4.0);
+            animator.sit(false);
+            assert!(!waiting || { animator.sit(true); animator.gesture("wave") });
+            animator.mood(Some("sad"));
+            assert_eq!(newest(&animator), played);
+        }
+    }
+
+    #[test]
+    fn a_figure_shown_for_a_month_still_fades_and_blinks() {
+        let mut animator = sitter();
+        animator.now = 30.0 * 86400.0;
+        animator.next_blink = animator.now;
+        assert!(animator.gesture("wave"));
+        let mut shut = 0.0f32;
+        for _ in 0..12 {
+            animator.update(1.0 / 60.0);
+            shut = shut.max(animator.blink());
+        }
+        assert_eq!(animator.weights().collect::<Vec<_>>(), [("wave", 1.0)]);
+        assert!(shut > 0.9);
+    }
+
+    #[test]
+    fn a_figure_asleep_holds_its_eyes_shut() {
+        let mut animator = sitter();
+        animator.sleep(true);
+        for _ in 0..500 {
+            animator.update(0.01);
+            assert_eq!(animator.blink(), 1.0);
+        }
+        animator.sleep(false);
+        assert!((0..200).any(|_| { animator.update(0.01); animator.blink() == 0.0 }));
+    }
+
     #[test]
     fn a_mood_eases_its_face_in_and_plays_its_body_clip_once() {
         let mut animator = animator(&["idle", "sad"]);
-        animator.mood("sad");
-        assert_eq!(animator.gesture.as_deref(), Some("sad"));
+        animator.mood(Some("sad"));
+        assert_eq!(animator.actions.last().unwrap().clip, "sad");
         for _ in 0..120 {
             animator.update(1.0 / 60.0);
         }
         let faces: HashMap<&str, f32> = animator.faces().collect();
         assert!((faces["sad"] - acting().moods["sad"]["sad"]).abs() < 0.01, "{faces:?}");
         let playing = animator.actions.len();
-        animator.mood("sad");
+        animator.mood(Some("sad"));
         assert_eq!(animator.actions.len(), playing, "the same mood again replays nothing");
-        animator.mood("neutral");
+        animator.mood(Some("neutral"));
         for _ in 0..240 {
             animator.update(1.0 / 60.0);
         }
@@ -629,7 +915,7 @@ mod tests {
     fn an_idle_change_sometimes_shows_one_of_the_figures_own_expressions_over_the_mood() {
         let clips = ["idle", "idle-2"].iter().map(|name| (name.to_string(), Clip::parse(&motion(&[0.0; 4], None), None).unwrap())).collect();
         let mut animator = Animator::new(clips, vec!["smug".into()], Random(11));
-        animator.mood("pleased");
+        animator.mood(Some("pleased"));
         let mut shown = 0;
         for _ in 0..200 {
             animator.shown = None;

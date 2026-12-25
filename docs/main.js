@@ -1488,7 +1488,7 @@ async function loadPuppet(id, epoch, request, stage) {
 function clipMotions() {
   const motions = puppetMotions ??= puppetChannel.clips().then(async (catalog) => {
     const clips = [];
-    for (const entry of catalog.clips) clips.push({ action: entry.action, data: JSON.parse(dec.decode(await puppetChannel.motionBytes(entry))) });
+    for (const entry of catalog.clips) clips.push({ action: entry.action, bytes: await puppetChannel.motionBytes(entry) });
     return clips;
   });
   motions.catch(() => { if (puppetMotions === motions) puppetMotions = undefined; });

@@ -21,11 +21,11 @@ if (options.has('puppet')) {
   const runtime = new PuppetRuntime(document.querySelector('#puppet'));
   const draw = runtime.picture.draw.bind(runtime.picture);
   runtime.picture.draw = (...args) => { __idle.frames++; return draw(...args); };
-  const [figure, motion] = await Promise.all([fetch('/golden/figure.vrm').then((r) => r.arrayBuffer()), fetch('/golden/idle.json').then((r) => r.json())]);
+  const [figure, motion] = await Promise.all([fetch('/golden/figure.vrm').then((r) => r.arrayBuffer()), fetch('/golden/idle.json').then((r) => r.arrayBuffer())]);
   if (!await runtime.load(figure)) throw new Error('figure did not load');
   runtime.asleep(true);
   runtime.pose('sit');
-  await runtime.loadClips(['sit', 'sit-idle'].map((action) => ({ action, format: 'motion', data: { ...motion, name: action } })));
+  runtime.loadClips(['sit', 'sit-idle'].map((action) => ({ action, bytes: motion })));
 }
 if (options.has('spotter')) {
   const model = await fetch('/wake-demo.json').then((r) => r.json());

@@ -20,13 +20,13 @@
   "dependencies": {
     "chart.js": "4.5.1",
     "katex": "0.18.7",
-    "mermaid": "12.0.0",
-    "three": "0.180.0"
+    "mermaid": "12.0.0"
   },
   "devDependencies": {
     "@huggingface/transformers": "3.7.3",
     "esbuild": "0.25.9",
     "onnxruntime-node": "1.21.0",
-    "onnxruntime-web": "1.22.0-dev.20250409-89f8206ba4"
+    "onnxruntime-web": "1.22.0-dev.20250409-89f8206ba4",
+    "three": "0.180.0"
   }
 }

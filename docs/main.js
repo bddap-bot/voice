@@ -222,6 +222,7 @@ function savedState(saved) {
   setCard(!saved);
   if (saved && !document.hidden) puppetRuntime?.start();
   else puppetRuntime?.pause();
+  if (!saved) $('controls').classList.remove('menu');
   listening = saved;
   if (saved) setMicrophoneMuted(microphoneMuted);
   else stopListening();
@@ -351,10 +352,10 @@ try {
   puppetRuntime = new PuppetRuntime($('puppet'));
   puppetRuntime.onAnimation = (state) => recordSession('animation', JSON.stringify(state));
   const figureMenu = new FigureMenu($('figure-menu'), (act) => puppetRuntime.touchMenu(act));
-  puppetRuntime.onMenu = (menu, icons) => {
+  puppetRuntime.onMenu = (menu, figure) => {
     $('menu-open').classList.toggle('hidden', !menu);
     $('controls').classList.toggle('menu', Boolean(menu?.open));
-    figureMenu.show(menu, icons);
+    figureMenu.show(menu, figure);
   };
   puppetRuntime.pause();
 } catch (error) {

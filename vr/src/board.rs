@@ -195,9 +195,9 @@ impl Board {
         }
     }
 
-    pub fn control(&mut self, index: usize) -> Option<Control> {
+    pub fn enter(&mut self, index: usize) -> Option<Control> {
         self.dirty = true;
-        self.menu.as_mut()?.menu.control(index)
+        self.menu.as_mut()?.menu.enter(index)
     }
 
     /// Works what `touch` does to the worn avatar's menu, whose controls read and set `parameters`, each frame it is worn.
@@ -207,7 +207,7 @@ impl Board {
         if let Some(Act::Open(true)) = touch.act {
             self.library = None;
         }
-        self.dirty |= touch.act.is_some();
+        self.dirty |= !matches!(touch.act, None | Some(Act::Slide(_)));
     }
 
     /// The share across and up a control of the open page a point `[x, y]` of the board lies.
@@ -1271,15 +1271,15 @@ mod tests {
         board.wear(Some((menu(), Vec::new(), HashMap::new())), HashMap::new());
         board.toggle_menu();
         assert!(board.buttons().iter().any(|button| button.press == Press::Defaults), "the first page offers the creator's defaults");
-        assert_eq!(board.control(2).map(|control| control.name), Some("Outfits".to_owned()));
-        assert_eq!(board.control(0).map(|control| control.name), Some("Coat".to_owned()));
+        assert_eq!(board.enter(2).map(|control| control.name), Some("Outfits".to_owned()));
+        assert_eq!(board.enter(0).map(|control| control.name), Some("Coat".to_owned()));
         assert!(board.buttons().iter().any(|button| button.press == Press::Back));
         assert!(board.buttons().iter().all(|button| button.press != Press::Defaults));
         let [x, y] = centre(&board, Press::Back);
         for depth in [0.05, 0.0] {
             worked(&mut board, &mut Values::default(), Some([x, y, depth]));
         }
-        assert_eq!(board.control(0).map(|control| control.name), Some("Hat".to_owned()));
+        assert_eq!(board.enter(0).map(|control| control.name), Some("Hat".to_owned()));
     }
 
     #[test]
@@ -1344,6 +1344,31 @@ mod tests {
         assert_eq!(worked(&mut board, &mut values, Some([along(0.4), y, 0.03])).act, Some(Act::LetGo));
         assert_eq!(worked(&mut board, &mut values, Some([along(0.4), y, 0.015])).act, None, "after drawing back nothing is held");
         assert!((values.get("Hue") - 0.6).abs() < 1e-4, "and its value stays");
+    }
+
+    #[test]
+    fn a_still_hold_outlasts_what_the_animator_writes_and_redraws_nothing() {
+        let (mut board, mut values) = (opened(menu()), Values::default());
+        let [x, y] = centre(&board, Press::Control(1));
+        for depth in [0.05, 0.0, -0.01] {
+            worked(&mut board, &mut values, Some([x, y, depth]));
+        }
+        board.take_image();
+        values.set("Hue", 0.1);
+        worked(&mut board, &mut values, Some([x, y, -0.01]));
+        assert!((values.get("Hue") - 0.5).abs() < 1e-4, "{}", values.get("Hue"));
+        assert!(board.take_image().is_none());
+
+        let mut menu = menu::Menu::new(menu());
+        for act in [Some(Act::Open(true)), Some(Act::Press(1, [0.3, 0.5])), None] {
+            values.set("Hue", 0.1);
+            menu.work(act, &mut values);
+        }
+        assert_eq!(values.get("Hue"), 0.3, "a frame without an act keeps the hold");
+        menu.work(Some(Act::LetGo), &mut values);
+        values.set("Hue", 0.1);
+        menu.work(None, &mut values);
+        assert_eq!(values.get("Hue"), 0.1);
     }
 
     #[test]

@@ -12,6 +12,13 @@ pub enum Kind {
     FourAxis,
 }
 
+impl Kind {
+    /// Whether a press on it lasts until it is let go.
+    pub fn holds(self) -> bool {
+        matches!(self, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Control {
     pub name: String,

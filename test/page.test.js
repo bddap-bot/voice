@@ -737,10 +737,10 @@ window.addEventListener('test-ready', async () => {
   const at = (selector) => document.querySelector(selector);
   const shown = (selector) => at(selector).getClientRects().length > 0;
   const acts = () => testPuppet.calls.splice(0).filter(([call]) => call === 'menu').map(([, act]) => act);
-  const control = (name, kind, icon = null, strip = null) => ({ name, kind, icon, strip });
-  const root = { open: true, path: [], controls: [control('Hat', 'Toggle', 0), control('Wave', 'Button'), control('Hue', 'Radial', null, [[255, 0, 0, 255], [0, 0, 255, 255]]), control('More', 'Submenu')], standing: [[false, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.25, 0.5]], [false, [0.5, 0.5]]] };
-  const inner = { open: true, path: [3], controls: [control('Lean', 'TwoAxis')], standing: [[false, [0.5, 0.75]]] };
-  const icons = [{ width: 1, height: 1, rgba: new Uint8Array([64, 0, 0, 128]) }];
+  const control = (name, kind, icon = null, strip = null, controls = []) => ({ name, kind, icon, strip, controls });
+  const root = { open: true, path: [], standing: [[false, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.25, 0.5]], [false, [0.5, 0.5]]] };
+  const inner = { open: true, path: [3], standing: [[false, [0.5, 0.75]]] };
+  const figure = { controls: [control('Hat', 'Toggle', 0), control('Wave', 'Button'), control('Hue', 'Radial', null, [[255, 0, 0, 255], [0, 0, 255, 255]]), control('More', 'Submenu', null, null, [control('Lean', 'TwoAxis')])], icons: [{ width: 1, height: 1, rgba: new Uint8Array([64, 0, 0, 128]) }] };
   const out = {};
   acts();
   testPuppet.menu = null;
@@ -748,11 +748,11 @@ window.addEventListener('test-ready', async () => {
   document.querySelector('#card-toggle').click();
   out.without = shown('#menu-open');
   testPuppet.menu = root;
-  testPuppet.onMenu({ ...root, open: false }, icons);
+  testPuppet.onMenu({ ...root, open: false }, figure);
   out.offered = [shown('#menu-open'), shown('#figure-menu')];
   at('#menu-open').click();
   out.asked = acts();
-  testPuppet.onMenu(root, icons);
+  testPuppet.onMenu(root, figure);
   out.open = [shown('#menu-open'), shown('#puppet-choice'), shown('#figure-menu'), document.activeElement.getAttribute('aria-label')];
   out.icon = [...at('.menu-toggle canvas').getContext('2d').getImageData(0, 0, 1, 1).data];
   Element.prototype.setPointerCapture = () => {};
@@ -771,14 +771,18 @@ window.addEventListener('test-ready', async () => {
   point(hue, 'pointermove', 1, 0.1, 0.5);
   point(hue, 'pointerdown', 1, 0.2, 0.5);
   point(hue, 'pointermove', 1, 0.7, 0.5);
-  testPuppet.onMenu({ ...root, standing: [[true, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.7, 0.5]], [false, [0.5, 0.5]]] }, icons);
+  testPuppet.onMenu({ ...root, standing: [[true, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.7, 0.5]], [false, [0.5, 0.5]]] }, figure);
   out.kept = at('.menu-radial') === hue;
   point(hue, 'pointercancel', 1, 0.7, 0.5);
   out.radial = rounded();
+  const turn = (type, name) => hue.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true }));
+  turn('keydown', 'ArrowUp');
+  turn('keyup', 'ArrowUp');
+  out.turned = rounded();
   out.standing = [at('.menu-toggle').getAttribute('aria-pressed'), hue.getAttribute('aria-valuenow')];
   at('.menu-submenu').click();
   out.submenu = acts();
-  testPuppet.onMenu(inner, icons);
+  testPuppet.onMenu(inner, figure);
   const lean = at('.menu-twoaxis');
   const key = (type, name) => lean.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true }));
   key('keydown', 'ArrowUp');
@@ -789,7 +793,7 @@ window.addEventListener('test-ready', async () => {
   out.back = acts();
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
   out.closed = acts();
-  testPuppet.onMenu({ ...root, open: false }, icons);
+  testPuppet.onMenu({ ...root, open: false }, figure);
   out.rest = at('#figure-menu').childElementCount;
   document.body.dataset.result = JSON.stringify(out);
 });
@@ -803,10 +807,11 @@ window.addEventListener('test-ready', async () => {
     toggle: [{ kind: 'press', index: 0 }],
     button: [{ kind: 'press', index: 1, at: [0.5, 0.5] }, { kind: 'let-go' }],
     kept: true,
-    radial: [{ kind: 'press', index: 2, at: [0.2, 0.5] }, { kind: 'slide', index: 2, at: [0.7, 0.5] }, { kind: 'let-go' }],
+    radial: [{ kind: 'press', index: 2, at: [0.2, 0.5] }, { kind: 'slide', at: [0.7, 0.5] }, { kind: 'slide', at: [0.25, 0.5] }, { kind: 'let-go' }],
+    turned: [{ kind: 'press', index: 2, at: [0.75, 0.5] }, { kind: 'let-go' }],
     standing: ['true', '70'],
     submenu: [{ kind: 'press', index: 3 }],
-    pad: [{ kind: 'press', index: 0, at: [0.5, 0.8] }, { kind: 'slide', index: 0, at: [0.45, 0.75] }, { kind: 'let-go' }],
+    pad: [{ kind: 'press', index: 0, at: [0.5, 0.8] }, { kind: 'slide', at: [0.45, 0.75] }, { kind: 'let-go' }],
     back: [{ kind: 'back' }],
     closed: [{ kind: 'close' }],
     rest: 0,

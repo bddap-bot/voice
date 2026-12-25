@@ -338,10 +338,6 @@ impl Puppet {
 }
 
 impl Puppet {
-    fn defaults(&mut self) {
-        self.restore(&vrm::expressions::Configuration::default());
-    }
-
     /// Sets the menu as `remembered` left it, the rest at the file's values.
     fn restore(&mut self, remembered: &vrm::expressions::Configuration) {
         self.mover.core.restore(remembered);

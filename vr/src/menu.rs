@@ -24,8 +24,8 @@ pub struct Menu {
     controls: Vec<Control>,
     path: Vec<usize>,
     open: bool,
-    /// The button, radial or pad pressed and not let go, with its index on its page.
-    held: Option<(usize, Control)>,
+    /// The button, radial or pad pressed and not let go, with its index on its page and the place last touched on it.
+    held: Option<(usize, Control, [f32; 2])>,
     /// What the submenus open at the last `work` hold their parameters at.
     opened: Vec<(String, f32)>,
 }
@@ -50,7 +50,7 @@ impl Menu {
     }
 
     pub fn held(&self) -> Option<usize> {
-        self.held.as_ref().map(|&(index, _)| index)
+        self.held.as_ref().map(|&(index, _, _)| index)
     }
 
     pub fn turn(&mut self, open: bool) {
@@ -58,12 +58,8 @@ impl Menu {
         self.path.clear();
     }
 
-    pub fn back(&mut self) {
-        self.path.pop();
-    }
-
-    /// The shown page's control of this index, whose own page is then shown where it is a submenu.
-    pub fn control(&mut self, index: usize) -> Option<Control> {
+    /// The shown page's control of this index, whose own page it turns to where it is a submenu.
+    pub fn enter(&mut self, index: usize) -> Option<Control> {
         let control = self.page().get(index)?.clone();
         if control.kind == Kind::Submenu {
             self.path.push(index);
@@ -72,7 +68,7 @@ impl Menu {
     }
 
     /// The parameter and value of each submenu open on the way to the page shown.
-    pub fn opened(&self) -> Vec<(String, f32)> {
+    fn opened(&self) -> Vec<(String, f32)> {
         let mut controls = &self.controls;
         let mut out = Vec::new();
         for &at in &self.path {
@@ -87,35 +83,41 @@ impl Menu {
 
     /// The parameters held only while touched or open: a held button's or puppet's own and each open submenu's.
     pub fn momentary(&self) -> Vec<String> {
-        let held = self.held.iter().map(|(_, control)| control.parameter.clone()).filter(|parameter| !parameter.is_empty());
+        let held = self.held.iter().map(|(_, control, _)| control.parameter.clone()).filter(|parameter| !parameter.is_empty());
         held.chain(self.opened().into_iter().map(|(parameter, _)| parameter)).collect()
     }
 
-    /// Works a frame's act, if it has one. Any but a slide lets go of what was held, and each submenu open on the way to
-    /// the page shown holds its parameter at its value, as VRChat sets it each frame, back to 0 once closed.
+    /// Works a frame's act, if it has one. Any but a slide lets go of what was held. A held radial or pad sets its
+    /// parameters each frame, over what the animator writes them, and so does each submenu open on the way to the page
+    /// shown, back to 0 once closed.
     pub fn work(&mut self, act: Option<Act>, parameters: &mut dyn Parameters) {
         if !matches!(act, None | Some(Act::Slide(_))) {
-            if let Some((_, control)) = self.held.take() {
+            if let Some((_, control, _)) = self.held.take() {
                 release(parameters, &control);
             }
         }
         match act {
             Some(Act::Open(open)) => self.turn(open),
-            Some(Act::Back) => self.back(),
+            Some(Act::Back) => {
+                self.path.pop();
+            }
             Some(Act::Defaults) => parameters.reset(),
             Some(Act::Press(index, at)) if self.open => {
-                if let Some(control) = self.control(index) {
+                if let Some(control) = self.enter(index) {
                     tracing::info!("menu {:?} {:?} at {at:.2?}", control.kind, control.name);
                     operate(parameters, &control, at);
-                    self.held = matches!(control.kind, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis).then_some((index, control));
+                    self.held = control.kind.holds().then_some((index, control, at));
                 }
             }
             Some(Act::Slide(at)) => {
-                if let Some((_, control)) = self.held.as_ref().filter(|(_, control)| control.kind != Kind::Button) {
-                    operate(parameters, control, at);
+                if let Some((_, _, place)) = &mut self.held {
+                    *place = at;
                 }
             }
             Some(Act::Press(..) | Act::LetGo) | None => {}
+        }
+        if let Some((_, control, at)) = self.held.as_ref().filter(|(_, control, _)| control.kind != Kind::Button) {
+            operate(parameters, control, *at);
         }
         let open = self.opened();
         for (parameter, _) in self.opened.iter().filter(|(parameter, _)| !open.iter().any(|(still, _)| still == parameter)) {
@@ -158,7 +160,7 @@ pub fn operate(parameters: &mut dyn Parameters, control: &Control, at: [f32; 2])
 
 /// What letting go of a held button or puppet sets: its own parameter back to 0, as VRChat does.
 pub fn release(parameters: &mut dyn Parameters, control: &Control) {
-    if matches!(control.kind, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) && !control.parameter.is_empty() {
+    if control.kind.holds() && !control.parameter.is_empty() {
         parameters.set(&control.parameter, 0.0);
     }
 }

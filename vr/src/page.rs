@@ -15,13 +15,14 @@ mod vrm;
 mod webgl;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
 use glam::Mat4;
 use drawing::PAGE_HEIGHT;
 use menu::Menu;
 use mover::{Mover, Row};
-use vrm::expressions::{Kind, Parameters};
+use vrm::expressions::{Control, Kind, Parameters};
 use vrm::{Bone, Model};
 use webgl::{Screen, Shown};
 
@@ -157,8 +158,16 @@ pub extern "C" fn frame() -> *const Shown {
     with(|page| page.screen.frame(&mut page.mover, &page.worlds, page.body, page.view))
 }
 
+/// Each of `controls`: its name, kind and icon, what each value of a radial's parameter shows, and a submenu's own.
+fn described(controls: &[Control], strips: &HashMap<String, Vec<[u8; 4]>>) -> Vec<serde_json::Value> {
+    controls.iter().map(|control| {
+        let strip = control.axes.first().filter(|_| control.kind == Kind::Radial).and_then(|parameter| strips.get(parameter));
+        serde_json::json!({ "name": control.name, "kind": format!("{:?}", control.kind), "icon": control.icon, "strip": strip, "controls": described(&control.controls, strips) })
+    }).collect()
+}
+
 /// What the page asks of the figure once: its humanoid bones in input order, the standing pose, its hips' rest and the
-/// faces it draws, and its menu's icons, their colour premultiplied by their alpha.
+/// faces it draws, the acts a row names, its menu's controls, and their icons, their colour premultiplied by their alpha.
 #[no_mangle]
 pub extern "C" fn describe() -> usize {
     say(with(|page| {
@@ -166,7 +175,8 @@ pub extern "C" fn describe() -> usize {
         let bones: Vec<&str> = Bone::all().map(Bone::name).collect();
         let standing: Vec<Option<[f32; 4]>> = Bone::all().map(|bone| page.mover.standing.rotations.at(bone).map(|turn| turn.to_array())).collect();
         let icons: Vec<_> = model.controls.iter().flat_map(|controls| &controls.icons).map(|icon| serde_json::json!({ "width": icon.width, "height": icon.height, "rgba": { "at": icon.rgba.as_ptr() as usize, "length": icon.rgba.len() } })).collect();
-        serde_json::json!({ "icons": icons, "bones": bones, "standing": standing, "hips": model.rest_hips().map(|hips| hips.to_array()), "faces": page.faces, "own": model.own_expressions(), "nodes": model.nodes(), "hipsNode": model.humanoid.at(Bone::HIPS) }).to_string()
+        let controls = model.controls.as_ref().map_or_else(Vec::new, |controls| described(&controls.menu, &page.mover.core.strips));
+        serde_json::json!({ "acts": Row::ACTS, "controls": controls, "icons": icons, "bones": bones, "standing": standing, "hips": model.rest_hips().map(|hips| hips.to_array()), "faces": page.faces, "own": model.own_expressions(), "nodes": model.nodes(), "hipsNode": model.humanoid.at(Bone::HIPS) }).to_string()
     }))
 }
 
@@ -196,8 +206,8 @@ pub extern "C" fn worlds() -> *const f32 {
     })
 }
 
-/// The page of the figure's menu now shown, null for a figure without one: whether it is open, the submenus on the way to
-/// it, its controls, and how each stands: whether it is on, and how far across and up it.
+/// How the figure's menu stands, null for a figure without one: whether it is open, the submenus on the way to the page
+/// shown, and for each control there whether it is on, and how far across and up it.
 #[no_mangle]
 pub extern "C" fn menu() -> usize {
     say(with(|page| {
@@ -205,12 +215,8 @@ pub extern "C" fn menu() -> usize {
             return "null".to_owned();
         }
         let core = &page.mover.core;
-        let controls: Vec<_> = page.menu.page().iter().map(|control| {
-            let strip = control.axes.first().filter(|_| control.kind == Kind::Radial).and_then(|parameter| core.strips.get(parameter));
-            serde_json::json!({ "name": control.name, "kind": format!("{:?}", control.kind), "icon": control.icon, "strip": strip })
-        }).collect();
         let standing: Vec<_> = page.menu.page().iter().map(|control| menu::standing(control, |name| core.get(name))).collect();
-        serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "controls": controls, "standing": standing }).to_string()
+        serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "standing": standing }).to_string()
     }))
 }
 

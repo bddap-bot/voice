@@ -10,8 +10,6 @@ const LOOK = 4;
 const HIPS = 7;
 const ACT = 11;
 const ROTATIONS = 15;
-// Each act by its number less one.
-const ACTS = ['open', 'close', 'back', 'defaults', 'press', 'slide', 'let-go'];
 
 const PAGE = 65536;
 
@@ -97,16 +95,17 @@ export class Figure {
     return ROTATIONS + 4 * this.bones.length + this.faces.length;
   }
   // `rotations` by bone name; `hips` in the model's own space or null; `faces` weights by name; `act` what a touch does
-  // to its menu: a `kind` of ACTS, a press's control by its `index` on the page shown, and `at`, the share across and up it.
+  // to its menu: a `kind` of `acts`, a press's control by its `index` on the page shown, and `at`, the share across and up it.
   row({ elapsed, mouth = 0, viseme = 0, blink = 0, look, hips = null, rotations, faces = {}, act = null }) {
     const row = new Float32Array(this.width);
+    if (act && !this.acts.includes(act.kind)) throw new Error(`no act ${act.kind}`);
     row[0] = elapsed;
     row[MOUTH] = mouth;
     row[VISEME] = viseme;
     row[BLINK] = blink;
     row.set(look, LOOK);
     if (hips) row.set([1, ...hips], HIPS);
-    if (act) row.set([ACTS.indexOf(act.kind) + 1, act.index ?? 0, ...act.at ?? [0.5, 0.5]], ACT);
+    if (act) row.set([this.acts.indexOf(act.kind) + 1, act.index ?? 0, ...act.at ?? [0.5, 0.5]], ACT);
     this.bones.forEach((bone, at) => { if (rotations[bone]) row.set(rotations[bone], ROTATIONS + 4 * at); });
     this.faces.forEach((face, at) => { row[ROTATIONS + 4 * this.bones.length + at] = faces[face] ?? 0; });
     return row;
@@ -122,7 +121,7 @@ export class Figure {
   hipsHeight() {
     return this.hipsNode === null ? undefined : this.worlds()[16 * this.hipsNode + 13];
   }
-  // The page of its menu now shown, as vr/src/page.rs describes it.
+  // How its menu stands, as vr/src/page.rs describes it.
   menu() {
     return JSON.parse(this.words(this.call('menu')));
   }

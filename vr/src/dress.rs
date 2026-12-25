@@ -93,7 +93,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         let mut kept = load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
         let before = still(&mut kept, &mut renderer, &mut figure, runtime, head)?;
-        kept.defaults();
+        kept.parameters().ok_or("the menu went away")?.1.reset();
         settings.forget(&avatar.id)?;
         let after = still(&mut kept, &mut renderer, &mut figure, runtime, head)?;
         let worn = still(&mut load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?, &mut renderer, &mut figure, runtime, head)?;
@@ -123,7 +123,7 @@ fn board_pages(controls: &[Control], path: &mut Vec<usize>, puppet: &Puppet, out
     board.wear(puppet.menu(), puppet.settings());
     board.toggle_menu();
     for &at in path.iter() {
-        board.control(at);
+        board.enter(at);
     }
     let canvas = board.take_image().ok_or("the board drew nothing")?;
     overlay.texture(&mut texture.upload(&canvas)?)?;
@@ -192,10 +192,10 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
         board.wear(puppet.menu(), puppet.settings());
         board.toggle_menu();
         for &at in &path[..path.len() - 1] {
-            board.control(at);
+            board.enter(at);
         }
         let index = *path.last().unwrap();
-        let control = board.control(index).ok_or("the control left the page")?;
+        let control = board.enter(index).ok_or("the control left the page")?;
         if control.kind != Kind::Radial {
             worked(&mut puppet, &control, &mut board, index, &mut renderer, head, &frames)?;
             println!("{name}: {}", frames.display());

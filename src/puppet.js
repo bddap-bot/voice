@@ -445,7 +445,7 @@ export class PuppetRuntime {
   }
   showMenu(menu) {
     this.menu = menu;
-    this.onMenu?.(menu, this.figure?.icons);
+    this.onMenu?.(menu, this.figure);
   }
   // Works `act`, as `Figure.row` takes one, on the figure's menu: one a frame, so what is pressed stays so for a frame at least.
   touchMenu(act) {
@@ -490,7 +490,7 @@ export class PuppetRuntime {
     this.onAnimation({ clips, hip_height: height === undefined ? null : Number(height.toFixed(4)) });
   }
   resting() {
-    return this.sleeping && !this.menu?.open && (!this.clipAction || this.clipAction.getClip() === this.clips.get(this.idleClip));
+    return this.sleeping && !this.acts.length && (!this.clipAction || this.clipAction.getClip() === this.clips.get(this.idleClip));
   }
   tick(now) {
     this.frame = requestAnimationFrame(this.tick);

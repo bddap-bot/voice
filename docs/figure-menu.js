@@ -1,4 +1,5 @@
 const STEP = 0.05;
+// What each arrow key adds across and up.
 const ARROWS = { ArrowLeft: [-STEP, 0], ArrowRight: [STEP, 0], ArrowDown: [0, -STEP], ArrowUp: [0, STEP] };
 const percent = (share) => `${Math.round(share * 100)}%`;
 
@@ -9,17 +10,18 @@ export class FigureMenu {
     this.root = root;
     this.act = act;
   }
-  // `menu` as vr/src/page.rs describes it, or null for a figure without one.
-  show(menu, icons) {
-    const page = menu?.open ? JSON.stringify([menu.path, menu.controls]) : '';
-    if (page !== this.page) {
+  // `menu` as `Figure.menu` gives it for `figure`, null for one without a menu.
+  show(menu, figure) {
+    const page = menu?.open ? menu.path.join('/') : null;
+    if (page !== this.page || figure !== this.figure) {
       this.page = page;
+      this.figure = figure;
       this.held = null;
       this.controls = [];
-      this.root.replaceChildren(...page ? this.build(menu, icons) : []);
+      this.root.replaceChildren(...page === null ? [] : this.build(menu.path, figure));
       this.root.querySelector('button')?.focus({ preventScroll: true });
     }
-    if (!page) return;
+    if (page === null) return;
     this.standing = menu.standing;
     menu.standing.forEach(([on, [x, y]], index) => {
       const { element, kind } = this.controls[index];
@@ -31,7 +33,8 @@ export class FigureMenu {
       if (kind !== 'Radial') element.setAttribute('aria-valuetext', `${percent(x)} across, ${percent(y)} up`);
     });
   }
-  build({ path, controls }, icons) {
+  build(path, { controls, icons }) {
+    const shown = path.reduce((page, at) => page[at].controls, controls);
     const button = (text, label, act) => {
       const made = document.createElement('button');
       made.type = 'button';
@@ -44,7 +47,7 @@ export class FigureMenu {
     bar.className = 'menu-bar';
     bar.append(button('‹', path.length ? 'back' : 'close menu', { kind: path.length ? 'back' : 'close' }));
     if (!path.length) bar.append(button('Defaults', '', { kind: 'defaults' }));
-    this.controls = controls.map((control, index) => ({ kind: control.kind, element: this.control(control, index, icons) }));
+    this.controls = shown.map((control, index) => ({ kind: control.kind, element: this.control(control, index, icons) }));
     return [bar, ...this.controls.map(({ element }) => element)];
   }
   control({ name, kind, icon, strip }, index, icons) {
@@ -65,11 +68,13 @@ export class FigureMenu {
       element.style.setProperty('--strip', `linear-gradient(90deg, ${strip.map(([r, g, b], at) => `rgb(${r} ${g} ${b}) ${percent(at / strip.length)} ${percent((at + 1) / strip.length)}`).join(', ')})`);
     }
     if (kind === 'Toggle' || kind === 'Submenu') element.addEventListener('click', () => this.act({ kind: 'press', index }));
-    else this.hold(element, index, slides);
+    else this.hold(element, index, kind);
     return element;
   }
   // Presses control `index` for as long as a pointer or key is down on it, one at a time as a fingertip does.
-  hold(element, index, slides) {
+  hold(element, index, kind) {
+    const slides = kind !== 'Button';
+    let from;
     const place = (event) => {
       const { left, bottom, width, height } = element.getBoundingClientRect();
       return [(event.clientX - left) / width, (bottom - event.clientY) / height];
@@ -78,7 +83,8 @@ export class FigureMenu {
       const again = this.held === by;
       if (this.held !== null && !again) return;
       this.held = by;
-      this.act({ kind: again ? 'slide' : 'press', index, at });
+      if (!again) from = this.standing[index][1];
+      this.act(again ? { kind: 'slide', at } : { kind: 'press', index, at });
     };
     const letGo = (by) => {
       if (this.held !== by) return;
@@ -92,10 +98,13 @@ export class FigureMenu {
       press(event.pointerId, place(event));
     });
     if (slides) element.addEventListener('pointermove', (event) => { if (this.held === event.pointerId) press(event.pointerId, place(event)); });
+    // A browser cancels the touch it takes to scroll the card, which was then no drag.
+    if (slides) element.addEventListener('pointercancel', (event) => { if (this.held === event.pointerId) press(event.pointerId, from); });
     for (const end of ['pointerup', 'pointercancel', 'lostpointercapture']) element.addEventListener(end, (event) => letGo(event.pointerId));
     element.addEventListener('keydown', (event) => {
-      const arrow = slides ? ARROWS[event.key] : [0, 0];
-      if (!arrow || (!slides && event.key !== 'Enter' && event.key !== ' ')) return;
+      const [across, up] = slides ? ARROWS[event.key] ?? [] : [0, 0];
+      const arrow = kind === 'Radial' ? [across + up, 0] : [across, up];
+      if (across === undefined || (!slides && event.key !== 'Enter' && event.key !== ' ')) return;
       event.preventDefault();
       if (!slides && event.repeat) return;
       const [, at] = this.standing[index];

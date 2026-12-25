@@ -10,7 +10,7 @@
 // For each figure it prints the largest difference over all frames: `millimetres` between a node's two places, `axes` between
 // its two axes as a share of their length, `weights` between two blendshape weights, `parameters`
 // between two values of an animator parameter, and `shown`, the frames in which only one shows a renderer. `controls` counts
-// its menu's by kind, and how many of each moved a parameter: it fails where none of a kind moved any on any figure.
+// its menu's by kind, and how many of each moved a parameter the rest of the input leaves alone. Without FIGURE it fails where no control of a kind did.
 //
 // It fails past 1 mm or 0.001, with one allowance. A spring at the edge of a contact amplifies float rounding, so the overlay
 // is then also stepped over the same input with each value but the time moved a float or two. `own` is how far that parts it
@@ -28,18 +28,19 @@ const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/
 const scratch = await mkdtemp(path.join(tmpdir(), 'pose-parity-'));
 
 // The acts that work every control of the menu `figure` shows, one a frame, null for a frame without one.
-function* worked(figure, moved) {
+// `driven` are the parameters the other input moves.
+function* worked(figure, moved, driven) {
   // Past a transition of the animator.
   const wait = function* () { for (let frame = 0; frame < 20; frame++) yield null; };
-  const page = function* () {
-    for (const [index, { kind }] of figure.menu().controls.entries()) {
+  const page = function* (controls) {
+    for (const [index, { kind, controls: inner }] of controls.entries()) {
       const before = figure.parameters().slice();
-      const changed = () => figure.parameters().some((value, at) => value !== before[at]);
+      const changed = () => figure.parameters().some((value, at) => !driven.has(at) && value !== before[at]);
       yield { kind: 'press', index, at: [0.3, 0.8] };
       let moves = changed();
       yield* wait();
       if (kind === 'Submenu') {
-        yield* page();
+        yield* page(inner);
         yield { kind: 'back' };
       } else if (kind !== 'Toggle') {
         const to = kind === 'Button' ? [] : [[0, 0], [0.45, 1], [1, 0.4], [0.7, 0.15]];
@@ -58,7 +59,7 @@ function* worked(figure, moved) {
   };
   if (!figure.menu()) return;
   yield { kind: 'open' };
-  yield* page();
+  yield* page(figure.controls);
   yield { kind: 'defaults' };
   yield* wait();
   yield { kind: 'close' };
@@ -95,14 +96,22 @@ function inputs(figure, motion, frame, act) {
 const motion = JSON.parse(await readFile(new URL('../vr/golden/idle.json', import.meta.url), 'utf8'));
 const module = await WebAssembly.compile(await readFile(new URL('../docs/figure.wasm', import.meta.url)));
 let parted = 0;
-const kinds = {};
+const kinds = Object.fromEntries(['Toggle', 'Button', 'Submenu', 'Radial', 'TwoAxis', 'FourAxis'].map((kind) => [kind, 0]));
 const scale = { millimetres: 1, axes: 1e-3, weights: 1e-3, parameters: 1e-3, shown: 0 };
 for (const [index, file] of files.entries()) {
-  const figure = await Figure.wake(module, (await Figure.read(module, await readFile(file))).still());
+  const still = (await Figure.read(module, await readFile(file))).still();
+  const untouched = await Figure.wake(module, still);
+  const driven = new Set();
+  const standing = untouched.parameters().slice();
+  for (let frame = 0; frame < FRAMES; frame++) {
+    untouched.step(untouched.row(inputs(untouched, motion, frame, null)));
+    untouched.parameters().forEach((value, at) => { if (value !== standing[at]) driven.add(at); });
+  }
+  const figure = await Figure.wake(module, still);
   const rows = [];
   const pages = [];
   const controls = {};
-  const acts = worked(figure, controls);
+  const acts = worked(figure, controls, driven);
   let spent = 0;
   for (let act = acts.next(); rows.length < FRAMES || !act.done; act = acts.next()) {
     const row = figure.row(inputs(figure, motion, rows.length, act.value));
@@ -161,10 +170,10 @@ for (const [index, file] of files.entries()) {
     parted += over((name) => Math.max(scale[name], 2 * own[name]));
   }
   console.log(JSON.stringify({ figure: index + 1, nodes: figure.nodes, stepMs: Number((spent / rows.length).toFixed(3)), memoryMB: Math.round(figure.exports.memory.buffer.byteLength / 2 ** 20), ...far, own, frames: rows.length, controls }));
-  for (const [kind, [, moves]] of Object.entries(controls)) kinds[kind] = (kinds[kind] ?? 0) + moves;
+  for (const [kind, [, moves]] of Object.entries(controls)) kinds[kind] += moves;
 }
 await rm(scratch, { recursive: true });
 if (parted) console.error('the page and the overlay part');
-const idle = Object.keys(kinds).filter((kind) => !kinds[kind]);
+const idle = process.argv.length > 2 ? [] : Object.keys(kinds).filter((kind) => !kinds[kind]);
 if (idle.length) console.error(`no ${idle.join(' or ')} control moved a parameter`);
 if (parted || idle.length) process.exit(1);

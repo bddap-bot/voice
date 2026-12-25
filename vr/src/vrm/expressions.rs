@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
@@ -63,7 +63,7 @@ pub enum End {
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Configuration {
-    pub parameters: HashMap<String, f32>,
+    pub parameters: BTreeMap<String, f32>,
 }
 
 /// What a menu control reads and sets: the core's evaluator moving the worn figure.

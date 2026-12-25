@@ -1001,7 +1001,7 @@ mod tests {
         let counted = live.get("Counter");
         assert!(counted >= 1.0 && live.get("Setter") == 1.0, "waving drives both: Counter {counted}, Setter {}", live.get("Setter"));
         let kept = live.kept(&[]);
-        assert_eq!(kept.parameters, HashMap::from([("Counter".to_owned(), counted), ("Hat".to_owned(), 0.0), ("Wave".to_owned(), 0.0)]), "only what the avatar saves");
+        assert_eq!(kept.parameters, std::collections::BTreeMap::from([("Counter".to_owned(), counted), ("Hat".to_owned(), 0.0), ("Wave".to_owned(), 0.0)]), "only what the avatar saves");
 
         let directory = std::env::temp_dir().join(format!("voice-vr-saved-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
@@ -1010,7 +1010,7 @@ mod tests {
         let mut again = worn(&bytes).1.unwrap();
         again.restore(&crate::settings::Settings::read(&directory).of("fixture"));
         assert_eq!((again.get("Counter"), again.get("Setter")), (counted, 0.0), "worn again after a restart");
-        again.restore(&Configuration { parameters: HashMap::from([("Setter".to_owned(), 1.0)]) });
+        again.restore(&Configuration { parameters: std::collections::BTreeMap::from([("Setter".to_owned(), 1.0)]) });
         assert_eq!(again.get("Setter"), 0.0, "a kept value of a parameter the avatar does not save is not restored");
         let _ = std::fs::remove_dir_all(&directory);
     }

@@ -122,6 +122,7 @@ function setCard(open) {
   if (!open && puppetRuntime?.menu) puppetRuntime.touchMenu({ kind: 'close' });
 }
 const PANES_KEY = `${KEY}.panes`;
+const FIGURE_KEY = `${KEY}.figure.`;
 const PANE_SIZES = ['ledger-w', 'display-w', 'ledger-h', 'display-h'];
 const stacked = matchMedia('(max-width: 720px) and (orientation: portrait)');
 const grips = document.querySelectorAll('.grip');
@@ -1464,7 +1465,10 @@ async function loadPuppet(id, epoch, request, stage) {
   const bytes = await puppetBytes;
   if (!current()) throw new Error('puppet load replaced');
   if (!puppetRuntime) throw new Error('puppet renderer unavailable');
-  const loaded = await puppetRuntime.load(bytes, current, () => puppetChannel.select(id), stage);
+  const loaded = await puppetRuntime.load(bytes, current, () => puppetChannel.select(id), stage, {
+    read: () => localStorage.getItem(FIGURE_KEY + id),
+    write: (kept) => localStorage.setItem(FIGURE_KEY + id, kept),
+  });
   if (!loaded) throw new Error('puppet load replaced');
   $('puppet-credit').textContent = avatar.licenseFlags.creditRequired ? avatar.creditLine : '';
   if (current()) $('puppet-choice').value = id;
@@ -1553,7 +1557,7 @@ $('voice-filter').addEventListener('click', toggleVoiceFilter);
 syncVoiceprint();
 prepareVoice();
 $('reenter').addEventListener('click', async () => { listening = false; setMicrophoneMuted(microphoneMuted); stopConversation('', 'token'); await recorderFlush; setStatus('finishing private uploads…'); await persistenceUploads.idle(); await telemetry.idle(); savedState(false); $('token').focus(); });
-$('forget').addEventListener('click', async () => { listening = false; setMicrophoneMuted(microphoneMuted); stopConversation('', 'token'); await recorderFlush; stopLearning(); localStorage.removeItem(KEY); localStorage.removeItem(VOICEPRINT); syncVoiceprint(); setStatus('finishing private uploads…'); await persistenceUploads.idle(); await telemetry.idle(); await sendFrame('bye').catch(() => {}); generation++; connected = false; resetPuppetConnection(new Error('connection replaced'), true); await puppetChannel.clearCache().catch(() => {}); savedState(false); setStatus('token forgotten'); });
+$('forget').addEventListener('click', async () => { listening = false; setMicrophoneMuted(microphoneMuted); stopConversation('', 'token'); await recorderFlush; stopLearning(); localStorage.removeItem(KEY); localStorage.removeItem(VOICEPRINT); syncVoiceprint(); setStatus('finishing private uploads…'); await persistenceUploads.idle(); await telemetry.idle(); await sendFrame('bye').catch(() => {}); generation++; connected = false; resetPuppetConnection(new Error('connection replaced'), true); for (const key of Object.keys(localStorage)) if (key.startsWith(FIGURE_KEY)) localStorage.removeItem(key); await puppetChannel.clearCache().catch(() => {}); savedState(false); setStatus('token forgotten'); });
 navigator.mediaDevices?.addEventListener('devicechange', syncSpotter);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') hiddenAt = performance.now(); syncScreenLock(); keepPage(); if (document.hidden) puppetRuntime?.pause(); else if (!$('conversation').classList.contains('hidden')) puppetRuntime?.start(); });
 window.addEventListener('beforeunload', () => puppetRuntime?.dispose());

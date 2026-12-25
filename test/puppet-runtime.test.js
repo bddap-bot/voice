@@ -458,7 +458,7 @@ test('the paintOff pose cancels a queued standing gesture before the stand compl
 test('model reload drops clip and queued gestures and resumes idle rotation', async (t) => {
   const runtime = gestureRuntime();
   const replacement = gestureRuntime();
-  t.mock.method(Figure, 'load', async () => ({ bones: [], standing: [], hips: null, faces: [], own: [], row: () => [], step() {}, menu: () => null }));
+  t.mock.method(Figure, 'load', async () => ({ bones: [], standing: [], hips: null, faces: [], own: [], row: () => [], step() {}, menu: () => null, kept: () => 'null' }));
   for (const queued of [false, true]) {
     runtime.poseName = queued ? 'sit' : 'stand';
     runtime.playIdle(0);

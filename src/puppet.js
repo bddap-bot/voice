@@ -12,6 +12,7 @@ const CLIP_GESTURES = new Set(['nod', 'shrug', 'think', 'wave', 'no', 'laugh', '
 const ACTIVE_FPS = 60;
 const RESTING_FPS = 15;
 const FRAME_SLACK = 1;
+const KEEP_MS = 1000;
 const ease = (perFrame, delta) => 1 - (1 - perFrame) ** (delta * ACTIVE_FPS);
 const IDLES = { stand: 'idle', sit: 'sit-idle' };
 
@@ -162,10 +163,12 @@ export class PuppetRuntime {
     if (!this.frame) this.frame = requestAnimationFrame(this.tick);
   }
   pause() {
+    this.keep();
     cancelAnimationFrame(this.frame);
     this.frame = 0;
   }
-  async load(bytes, valid = () => true, beforeCommit = async () => {}, stage = (name, work) => work()) {
+  // `memory` holds what the figure's saved parameters were last kept as, null for none, and takes them as they change.
+  async load(bytes, valid = () => true, beforeCommit = async () => {}, stage = (name, work) => work(), memory = { read: () => null, write() {} }) {
     const module = await this.module();
     const figure = await stage('parse', () => Figure.load(module, bytes));
     if (!valid()) return false;
@@ -173,6 +176,11 @@ export class PuppetRuntime {
     await stage('fit', () => this.picture.dress(figure));
     this.unrig();
     this.figure = figure;
+    this.memory = memory;
+    const remembered = memory.read();
+    if (remembered !== null) figure.restore(remembered);
+    this.kept = figure.kept();
+    this.keptAt = performance.now();
     this.rig = rigOf(figure);
     this.acts = [];
     this.faces = Object.fromEntries(figure.faces.map((name) => [name, 0]));
@@ -221,6 +229,7 @@ export class PuppetRuntime {
   }
   unrig() {
     if (!this.rig) return;
+    this.keep();
     for (const clip of this.clips.values()) this.mixer.existingAction(clip, this.rig)?.stop();
     this.mixer.uncacheRoot(this.rig);
     this.figure = null;
@@ -443,6 +452,14 @@ export class PuppetRuntime {
       this.faces[name] = this.mouthValues[name];
     }
   }
+  // Writes only a change of its own, so that two pages showing one figure do not undo each other's.
+  keep() {
+    if (!this.figure) return;
+    const kept = this.figure.kept();
+    if (kept === this.kept) return;
+    this.memory.write(kept);
+    this.kept = kept;
+  }
   showMenu(menu) {
     this.menu = menu;
     this.onMenu?.(menu, this.figure);
@@ -506,6 +523,10 @@ export class PuppetRuntime {
     if (this.figure) {
       this.updateFace(now, delta);
       this.show(delta);
+      if (now >= this.keptAt + KEEP_MS) {
+        this.keptAt = now;
+        this.keep();
+      }
     }
     this.recordAnimation();
   }

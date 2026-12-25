@@ -106,7 +106,7 @@ pub extern "C" fn text_length() -> usize {
     TEXT.with_borrow(String::len)
 }
 
-/// `length` bytes for JavaScript to write a file into, which `load` takes.
+/// `length` bytes for JavaScript to write a file into, which `load` or `restore` takes.
 #[no_mangle]
 pub extern "C" fn reserve(length: usize) -> *mut u8 {
     Box::into_raw(vec![0u8; length].into_boxed_slice()) as *mut u8
@@ -220,6 +220,25 @@ pub extern "C" fn menu() -> usize {
         }
         serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "standing": page.standing }).to_string()
     }))
+}
+
+/// The figure's saved parameters, as `restore` takes them back and in one order while they stand, null for one without a menu.
+#[no_mangle]
+pub extern "C" fn kept() -> usize {
+    say(with(|page| {
+        let kept = page.mover.model.controls.as_ref().map(|_| page.mover.core.kept(&page.menu.momentary()));
+        serde_json::to_string(&kept).expect("names and numbers")
+    }))
+}
+
+/// Sets each saved parameter as the words `kept` once handed back hold it, the rest at the file's values.
+///
+/// # Safety
+/// `bytes` and `length` are one `reserve`'s, not taken before.
+#[no_mangle]
+pub unsafe extern "C" fn restore(bytes: *mut u8, length: usize) {
+    let bytes = Box::from_raw(std::ptr::slice_from_raw_parts_mut(bytes, length));
+    with(|page| page.mover.core.restore(&serde_json::from_slice(&bytes).unwrap_or_default()));
 }
 
 /// Every parameter of the figure's animator.

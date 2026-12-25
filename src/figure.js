@@ -1,6 +1,7 @@
 // The figure the page shows, moved by the overlay's own modules in figure.wasm (vr/src/page.rs).
 
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 // Where a step's row holds each part, as vr/src/mover.rs's `Row` reads it.
 const MOUTH = 1;
@@ -29,9 +30,7 @@ export class Figure {
   // the memory it is left with, so the page has `figure-worker.js` read it.
   static async read(module, file) {
     const figure = await Figure.instance(module);
-    const at = figure.call('reserve', file.byteLength);
-    figure.bytes(at, file.byteLength).set(new Uint8Array(file));
-    const fault = figure.call('load', at, file.byteLength);
+    const fault = figure.give('load', new Uint8Array(file));
     if (fault) throw new Error(figure.words(fault));
     figure.about = copied(figure.words(figure.call('describe')), (from, size) => figure.bytes(from, size));
     return Object.assign(figure, figure.about);
@@ -91,6 +90,11 @@ export class Figure {
     try { return this.exports[name](...args); }
     catch (error) { throw new Error(`${name}: ${this.words(this.exports.text()) || error.message}`, { cause: error }); }
   }
+  give(name, bytes) {
+    const at = this.call('reserve', bytes.length);
+    this.bytes(at, bytes.length).set(bytes);
+    return this.call(name, at, bytes.length);
+  }
   get width() {
     return ROTATIONS + 4 * this.bones.length + this.faces.length;
   }
@@ -124,6 +128,13 @@ export class Figure {
   // How its menu stands, as vr/src/page.rs describes it.
   menu() {
     return JSON.parse(this.words(this.call('menu')));
+  }
+  // Its saved parameters in words that change only as they do, which `restore` takes back.
+  kept() {
+    return this.words(this.call('kept'));
+  }
+  restore(kept) {
+    this.give('restore', encoder.encode(kept));
   }
   parameters() {
     return this.floats(this.call('parameters'), this.call('parameters_length'));

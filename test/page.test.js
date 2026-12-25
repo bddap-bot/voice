@@ -7,6 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
 import { WIDTH, WINDOW } from '../docs/wake.js';
 import { MODEL } from '../docs/speaker.js';
+import { syntheticFigure } from './synthetic.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
 import { assessSmoke, canvasAspectMatches, clipClearsStage, evidenceRegion, installSmokeMeasurements, smokeLimits, smokeStatusText, smokeViewports } from './smoke-measurements.js';
 
@@ -238,7 +239,7 @@ globalThis.__voiceLoadEmbedder = async () => async (texts) => texts.map((text) =
   return vector;
 });
 const puppetCache = new Map();
-Object.defineProperty(globalThis, 'caches', { value: { open: async () => ({
+Object.defineProperty(globalThis, 'caches', { value: { delete: async () => { puppetCache.clear(); return true; }, open: async () => ({
   match: async (request) => puppetCache.get(request.url)?.clone(),
   put: async (request, response) => puppetCache.set(request.url, response.clone()),
 }) } });
@@ -369,7 +370,7 @@ async function dumpDom(url, args, { virtualTime = false } = {}) {
   }
 }
 
-async function pageServer(testSetup) {
+async function pageServer(testSetup, files = {}) {
   const index = (await readFile(new URL('../docs/index.html', import.meta.url), 'utf8'))
     .replace('</head>', '<script src="/test-setup.js"></script></head>');
   const setup = `${browserSetup}${testSetup}`;
@@ -386,9 +387,9 @@ async function pageServer(testSetup) {
     requests.push(path);
     if (path === '/panel-link-destination') { destinations++; destinationArrived(); response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }); response.end('<!doctype html><script>window.close()</script>'); return; }
     if (path === '/panel-links-loaded') { while (destinations < Number(searchParams.get('count'))) await new Promise((resolve) => { destinationArrived = resolve; }); response.end(); return; }
-    const served = path === '/test-setup.js' ? setup : path === '/main.js' ? main : path === '/botq_dash_wasm.js' ? mockWasm : path === '/fake-puppet.js' ? fakePuppet : path === '/puppet-client.js' ? puppetClient : path === '/puppet-drivers.js' ? puppetDrivers : path === '/live.js' ? live : path === '/' ? index : await readFile(new URL(`../docs${path}`, import.meta.url)).catch(() => null);
+    const served = files[path] ?? (path === '/test-setup.js' ? setup : path === '/main.js' ? main : path === '/botq_dash_wasm.js' ? mockWasm : path === '/fake-puppet.js' ? fakePuppet : path === '/puppet-client.js' ? puppetClient : path === '/puppet-drivers.js' ? puppetDrivers : path === '/live.js' ? live : path === '/' ? index : await readFile(new URL(`../docs${path}`, import.meta.url)).catch(() => null));
     if (served === null) { response.writeHead(404); response.end(); return; }
-    response.writeHead(200, { 'content-type': path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.woff2') ? 'font/woff2' : 'text/html' });
+    response.writeHead(200, { 'content-type': path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.woff2') ? 'font/woff2' : path.endsWith('.wasm') ? 'application/wasm' : 'text/html' });
     response.end(served);
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -416,9 +417,9 @@ async function runPage(testSetup, { virtualTime, scale = 1, size = '390,844', mo
   }
 }
 
-async function driveLifecycle(testSetup, drive) {
-  const { server, url } = await pageServer(testSetup);
-  const chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox', '--disable-gpu', '--autoplay-policy=no-user-gesture-required'] });
+async function driveLifecycle(testSetup, drive, { files, args = ['--disable-gpu'] } = {}) {
+  const { server, url } = await pageServer(testSetup, files);
+  const chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox', ...args, '--autoplay-policy=no-user-gesture-required'] });
   const { listen, closed } = chrome.devtools;
   let fail, expectingCrash = false;
   const failure = new Promise(resolve => { fail = resolve; });
@@ -3542,4 +3543,73 @@ for (const [screenWidth, screenHeight] of [[390, 844], [844, 390]]) for (const [
   assert.deepEqual(result.panel, [true, true], JSON.stringify(result));
   assert.deepEqual([result.full.whole, result.full.fills, result.full.dockHidden], [true, true, true], JSON.stringify(result));
   assert.ok(result.full.screen > 0.75, JSON.stringify(result));
+});
+
+test("a figure's saved choice in the page's menu survives a reload, another figure and a lost context, and an unsaved one does not; Defaults and forgetting the token clear it", async () => {
+  const setup = `
+globalThis.skipTap = true;
+puppetCache.get = (url) => ({ clone: () => fetch(url.endsWith('.vrm') ? '/figure.glb' : '/clip.json') });
+Element.prototype.setPointerCapture = () => {};
+globalThis.at = (selector) => document.querySelector(selector);
+globalThis.standing = () => at('.menu-toggle') && [at('.menu-toggle').getAttribute('aria-pressed'), at('[aria-label="Hue"]').getAttribute('aria-valuenow')].join();
+globalThis.kept = () => Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('voice.token.figure.')).map(([key, value]) => [key.slice(19), JSON.parse(value).parameters.Hat]));
+globalThis.worn = (id) => at('#puppet-choice').value === id && at('#menu-open').matches(':not(.hidden)');
+globalThis.slide = (share) => {
+  const { left, bottom, width, height } = at('[aria-label="Hue"]').getBoundingClientRect();
+  for (const type of ['pointerdown', 'pointerup']) at('[aria-label="Hue"]').dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: left + share * width, clientY: bottom - height / 2, bubbles: true }));
+};
+`;
+  const files = { '/fake-puppet.js': await readFile(new URL('../docs/puppet.js', import.meta.url)), '/figure.glb': await syntheticFigure(), '/clip.json': await readFile(new URL('../vr/golden/idle.json', import.meta.url)) };
+  await driveLifecycle(setup, async ({ page, evaluate, until, event, events }) => {
+    const open = async (id) => {
+      await until(`worn('${id}')`);
+      await evaluate(`at('#controls').classList.contains('open') || at('#card-toggle').click(); at('#menu-open').click(); 0`);
+      await until('standing()');
+      return evaluate('standing()');
+    };
+    const reload = async () => {
+      events.length = 0;
+      await page('Page.reload');
+      await event('lifecycle:load');
+    };
+    const wear = async (id) => {
+      // The menu button goes with the figure before.
+      await evaluate(`new Promise((resolve) => {
+        new MutationObserver(() => resolve(0)).observe(at('#menu-open'), { attributes: true });
+        at('#puppet-choice').value = '${id}';
+        at('#puppet-choice').dispatchEvent(new Event('change'));
+      })`);
+      return open(id);
+    };
+    const choose = async () => {
+      await evaluate(`at('.menu-toggle').click(); slide(0.75); 0`);
+      await until(`standing() === 'true,75'`);
+    };
+    assert.equal(await open('42'), 'false,25');
+    await choose();
+    await reload();
+    assert.equal(await open('42'), 'true,25', 'reloaded');
+    assert.equal(await wear('43'), 'false,25', 'another figure');
+    assert.equal(await wear('42'), 'true,25', 'worn again');
+    await evaluate(`at('.menu-toggle').click(); 0`);
+    await until(`standing() === 'false,25'`);
+    await choose();
+    await evaluate(`new Promise((resolve) => {
+      const canvas = at('#puppet');
+      const context = canvas.getContext('webgl2').getExtension('WEBGL_lose_context');
+      canvas.addEventListener('webglcontextlost', () => setTimeout(() => { context.restoreContext(); resolve(0); }), { once: true });
+      context.loseContext();
+    })`);
+    await until('!standing()');
+    assert.equal(await open('42'), 'true,25', 'its context lost');
+    await evaluate(`at('.menu-bar button:last-child').click(); 0`);
+    await until(`standing() === 'false,25'`);
+    await reload();
+    assert.equal(await open('42'), 'false,25', 'Defaults');
+    await choose();
+    await until('kept()[42] === 1');
+    await evaluate(`at('.menu-bar button').click(); at('#forget').click(); 0`);
+    await until(`at('#status').textContent === 'token forgotten'`);
+    assert.deepEqual(await evaluate('kept()'), {});
+  }, { files, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
 });

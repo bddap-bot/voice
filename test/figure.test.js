@@ -4,6 +4,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 import { Figure } from '../src/figure.js';
 import { PuppetRuntime } from '../src/puppet.js';
+import { syntheticFigure } from './synthetic.js';
 
 const read = async (path) => new Uint8Array(await readFile(new URL(path, import.meta.url)));
 const module = await WebAssembly.compile(await read('../docs/figure.wasm'));
@@ -170,4 +171,57 @@ test('the page hears of the menu after each act and while it is open, and of non
   for (let frame = 0; frame < 2; frame++) runtime.show(1 / 60);
   runtime.unrig();
   assert.deepEqual(heard, [false, true, true, false, null]);
+});
+
+test("a figure's saved parameters return when it is worn again and its unsaved ones do not, each change written once", async (t) => {
+  const synthetic = await syntheticFigure();
+  const unsaved = /("name": ?"Wave", ?"default": ?\{"bool": ?false\}, ?"saved": ?)false/;
+  assert.match(synthetic.toString('latin1'), unsaved);
+  const saving = Buffer.from(synthetic.toString('latin1').replace(unsaved, '$1true '), 'latin1');
+  const still = (await Figure.read(module, saving)).still();
+  let written = [];
+  const memory = { read: () => written.at(-1) ?? null, write: (kept) => written.push(kept) };
+  let now = performance.now();
+  t.mock.method(performance, 'now', () => now);
+  const wear = async () => {
+    const { runtime, load } = runtimeOf(await Figure.wake(module, still));
+    Object.assign(runtime, { clock: { getDelta: () => 1 / 60 }, sleeping: true, nextSaccade: Infinity, gazeMode: 'camera', gazeDestination: new THREE.Vector3(), saccade: new THREE.Vector3() });
+    await load(t, undefined, undefined, undefined, memory);
+    const frames = (count) => { for (let frame = 0; frame < count; frame++) runtime.animate(now += 1000 / 60); };
+    runtime.touchMenu({ kind: 'open' });
+    frames(1);
+    return { runtime, frames, standing: () => { const { standing } = runtime.figure.menu(); return [standing[HAT][0], standing[HUE][1][0]]; } };
+  };
+  const [HAT, WAVE, HUE] = [0, 3, 5];
+  const hats = () => written.map((kept) => JSON.parse(kept).parameters.Hat);
+  const first = await wear();
+  first.frames(90);
+  assert.deepEqual([first.standing(), written], [[false, 0.25], []], 'an untouched figure writes nothing');
+  for (const act of [{ kind: 'press', index: HAT }, { kind: 'press', index: HUE, at: [0.75, 0.5] }, { kind: 'let-go' }]) first.runtime.touchMenu(act);
+  first.frames(150);
+  assert.deepEqual([first.standing(), hats()], [[true, 0.75], [1]]);
+
+  const second = await wear();
+  assert.deepEqual(second.standing(), [true, 0.25]);
+  second.runtime.touchMenu({ kind: 'defaults' });
+  second.frames(1);
+  second.runtime.unrig();
+  assert.deepEqual(hats(), [1, 0], 'a change is written as the figure goes');
+  assert.deepEqual((await wear()).standing(), [false, 0.25], 'Defaults clears what was kept');
+
+  written = ['{"parameters":{"Hat":1,"Hue":0.9,"Gone":1}}'];
+  const third = await wear();
+  assert.deepEqual(third.standing(), [true, 0.25], 'only what the figure still saves is restored');
+  third.runtime.touchMenu({ kind: 'press', index: HAT });
+  third.runtime.touchMenu({ kind: 'press', index: WAVE });
+  third.frames(2);
+  assert.equal(third.runtime.figure.menu().standing[WAVE][0], true);
+  globalThis.cancelAnimationFrame = () => {};
+  t.after(() => delete globalThis.cancelAnimationFrame);
+  third.runtime.pause();
+  const { Hat, Wave } = JSON.parse(written.at(-1)).parameters;
+  assert.deepEqual([Hat, Wave], [0, 0], 'a button held as the page pauses is kept as letting go leaves it');
+
+  written = ['not what it wrote'];
+  assert.deepEqual((await wear()).standing(), [false, 0.25]);
 });

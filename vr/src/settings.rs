@@ -49,6 +49,7 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use crate::menu::shown;
     use crate::vrm::expressions::{Control, Kind, Parameters};
 
@@ -79,14 +80,14 @@ mod tests {
         values.set("Hat", 1.0);
         values.set("Wave", 1.0);
         let mut settings = Settings::read(&directory);
-        settings.keep("a", Configuration { parameters: shown(&menu, &values) }).unwrap();
+        settings.keep("a", Configuration { parameters: shown(&menu, &values).into_iter().collect() }).unwrap();
         let again = Settings::read(&directory);
-        assert_eq!(again.of("a").parameters, HashMap::from([("Hat".to_owned(), 1.0)]));
+        assert_eq!(again.of("a").parameters, BTreeMap::from([("Hat".to_owned(), 1.0)]));
         assert!(again.of("b").parameters.is_empty());
-        settings.keep("b", Configuration { parameters: shown(&menu, &values) }).unwrap();
+        settings.keep("b", Configuration { parameters: shown(&menu, &values).into_iter().collect() }).unwrap();
         settings.forget("a").unwrap();
         let reset = Settings::read(&directory);
         assert!(reset.of("a").parameters.is_empty(), "defaults clear what was kept");
-        assert_eq!(reset.of("b").parameters, HashMap::from([("Hat".to_owned(), 1.0)]), "and only for that avatar");
+        assert_eq!(reset.of("b").parameters, BTreeMap::from([("Hat".to_owned(), 1.0)]), "and only for that avatar");
     }
 }

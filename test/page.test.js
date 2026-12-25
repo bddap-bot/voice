@@ -739,7 +739,7 @@ window.addEventListener('test-ready', async () => {
   const acts = () => testPuppet.calls.splice(0).filter(([call]) => call === 'menu').map(([, act]) => act);
   const control = (name, kind, icon = null, strip = null, controls = []) => ({ name, kind, icon, strip, controls });
   const root = { open: true, path: [], standing: [[false, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.25, 0.5]], [false, [0.5, 0.5]]] };
-  const inner = { open: true, path: [3], standing: [[false, [0.5, 0.75]]] };
+  const inner = { open: true, path: [3], standing: [[false, [0.02, 0.75]]] };
   const figure = { controls: [control('Hat', 'Toggle', 0), control('Wave', 'Button'), control('Hue', 'Radial', null, [[255, 0, 0, 255], [0, 0, 255, 255]]), control('More', 'Submenu', null, null, [control('Lean', 'TwoAxis')])], icons: [{ width: 1, height: 1, rgba: new Uint8Array([64, 0, 0, 128]) }] };
   const out = {};
   acts();
@@ -767,6 +767,13 @@ window.addEventListener('test-ready', async () => {
   point(wave, 'pointerup', 1, 0.6, 0.5);
   point(wave, 'lostpointercapture', 1, 0.6, 0.5);
   out.button = rounded();
+  const tap = (type, repeat = false) => wave.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', repeat, bubbles: true }));
+  tap('keydown');
+  tap('keydown', true);
+  wave.dispatchEvent(new FocusEvent('blur'));
+  out.byKey = rounded();
+  at('.menu-bar button:last-child').click();
+  out.defaults = acts();
   const hue = at('.menu-radial');
   point(hue, 'pointermove', 1, 0.1, 0.5);
   point(hue, 'pointerdown', 1, 0.2, 0.5);
@@ -782,8 +789,13 @@ window.addEventListener('test-ready', async () => {
   out.standing = [at('.menu-toggle').getAttribute('aria-pressed'), hue.getAttribute('aria-valuenow')];
   at('.menu-submenu').click();
   out.submenu = acts();
+  point(wave, 'pointerdown', 5, 0.5, 0.5);
   testPuppet.onMenu(inner, figure);
   const lean = at('.menu-twoaxis');
+  acts();
+  point(lean, 'pointerdown', 6, 0.8, 0.9);
+  point(lean, 'pointerup', 6, 0.8, 0.9);
+  out.drag = rounded();
   const key = (type, name) => lean.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true }));
   key('keydown', 'ArrowUp');
   key('keydown', 'ArrowLeft');
@@ -806,12 +818,15 @@ window.addEventListener('test-ready', async () => {
     icon: [128, 0, 0, 128],
     toggle: [{ kind: 'press', index: 0 }],
     button: [{ kind: 'press', index: 1, at: [0.5, 0.5] }, { kind: 'let-go' }],
+    byKey: [{ kind: 'press', index: 1, at: [0.5, 0.5] }, { kind: 'let-go' }],
+    defaults: [{ kind: 'defaults' }],
     kept: true,
     radial: [{ kind: 'press', index: 2, at: [0.2, 0.5] }, { kind: 'slide', at: [0.7, 0.5] }, { kind: 'slide', at: [0.25, 0.5] }, { kind: 'let-go' }],
     turned: [{ kind: 'press', index: 2, at: [0.75, 0.5] }, { kind: 'let-go' }],
     standing: ['true', '70'],
     submenu: [{ kind: 'press', index: 3 }],
-    pad: [{ kind: 'press', index: 0, at: [0.5, 0.8] }, { kind: 'slide', at: [0.45, 0.75] }, { kind: 'let-go' }],
+    drag: [{ kind: 'press', index: 0, at: [0.8, 0.9] }, { kind: 'let-go' }],
+    pad: [{ kind: 'press', index: 0, at: [0.02, 0.8] }, { kind: 'slide', at: [0, 0.75] }, { kind: 'let-go' }],
     back: [{ kind: 'back' }],
     closed: [{ kind: 'close' }],
     rest: 0,

@@ -149,3 +149,25 @@ test("a touch on the menu lasts a frame at least, and only a drag's last place c
   for (let frame = 0; frame < 5; frame++) runtime.show(1 / 60);
   assert.deepEqual(rows, [[1, 0, 0.5, 0.5], [5, 3, 0.25, 0.5], [6, 0, 0.75, 1], [7, 0, 0.5, 0.5], [0, 0, 0, 0]]);
 });
+
+test('the page hears of the menu after each act and while it is open, and of none once the figure goes', async (t) => {
+  const figure = await Figure.read(module, file);
+  const { runtime, load } = runtimeOf(figure);
+  const heard = [];
+  let open = false;
+  t.mock.method(figure, 'menu', () => ({ open }));
+  runtime.onMenu = (menu) => heard.push(menu?.open ?? null);
+  await load(t);
+  runtime.show(1 / 60);
+  runtime.touchMenu({ kind: 'open' });
+  open = true;
+  runtime.sleeping = true;
+  assert.equal(runtime.resting(), false, 'an act waits for no resting frame');
+  for (let frame = 0; frame < 2; frame++) runtime.show(1 / 60);
+  assert.equal(runtime.resting(), true);
+  runtime.touchMenu({ kind: 'close' });
+  open = false;
+  for (let frame = 0; frame < 2; frame++) runtime.show(1 / 60);
+  runtime.unrig();
+  assert.deepEqual(heard, [false, true, true, false, null]);
+});

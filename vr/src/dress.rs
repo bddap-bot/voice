@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use glam::Vec3;
 
-use crate::board::Board;
+use crate::board::{Board, Press};
+use crate::menu::{operate, release};
 use crate::placement::{facing, Pose};
 use crate::openvr::{Overlay, Runtime};
 use crate::relay::{Relay, Token};
@@ -12,7 +13,7 @@ use crate::render::{eye_projection, Lights, Renderer, PAGE_HEIGHT};
 use crate::settings::Settings;
 use crate::vrm::expressions::{Control, Kind};
 use crate::vulkan::{Flat, Gpu};
-use crate::{load, operate, Puppet, DELTA, FLOOR, HEIGHT, QUAD, SETTLE};
+use crate::{load, Puppet, DELTA, FLOOR, HEIGHT, QUAD, SETTLE};
 
 const MOVED: u8 = 8;
 
@@ -200,14 +201,13 @@ pub fn sweep(args: &[String]) -> Result<(), String> {
             println!("{name}: {}", frames.display());
             continue;
         }
-        let mut opened = Vec::new();
         let mut tips: Vec<(f32, f32)> = (0..10).map(|step| (0.05, 0.05 - 0.005 * step as f32)).collect();
         tips.extend((0..=SWEEP).map(|step| (0.05 + 0.9 * step as f32 / SWEEP as f32, -0.01)));
         tips.extend((0..10).map(|step| (0.95, -0.01 + 0.006 * step as f32)));
         for (number, (share, depth)) in tips.into_iter().enumerate() {
-            let [x, y] = board.spot(index, [share, 0.5]).ok_or("the radial left the page")?;
+            let [x, y] = board.spot(Press::Control(index), [share, 0.5]).ok_or("the radial left the page")?;
             let touch = board.touch(Some([x, y, depth]));
-            crate::work_menu(&mut board, &touch, puppet.parameters().map(|(_, controller)| controller), &mut opened);
+            board.work(&touch, &mut puppet.mover.core);
             board.set_values(puppet.settings());
             let eyes = posed(&mut puppet, head, 2);
             renderer.render(&puppet.drawn, eyes, glam::Mat4::IDENTITY, renderer.eye[0])?;
@@ -286,7 +286,7 @@ const SWAY_PERIOD: f32 = 1.2;
 
 /// Steps the puppet as the overlay does, a frame each `CLOCK`, through a toggle or button turned off, on and off again.
 fn worked(puppet: &mut Puppet, control: &Control, board: &mut Board, index: usize, renderer: &mut Renderer, head: [f32; 3], frames: &Path) -> Result<(), String> {
-    let [x, y] = board.spot(index, [0.5, 0.5]).ok_or("the control left the page")?;
+    let [x, y] = board.spot(Press::Control(index), [0.5, 0.5]).ok_or("the control left the page")?;
     let [off, on, _] = WORKED.map(|seconds| (seconds / CLOCK).round() as usize);
     let mut pointing = crate::point::Pointing::default();
     for number in 0..(WORKED.iter().sum::<f32>() / CLOCK).round() as usize {
@@ -295,7 +295,7 @@ fn worked(puppet: &mut Puppet, control: &Control, board: &mut Board, index: usiz
         if pressed && (control.kind == Kind::Toggle || number == off) {
             operate(controller, control, [0.5, 0.5]);
         } else if pressed {
-            crate::release(controller, control);
+            release(controller, control);
         }
         board.set_values(puppet.settings());
         let sway = SWAY * (std::f32::consts::TAU * number as f32 * CLOCK / SWAY_PERIOD).sin();

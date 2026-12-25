@@ -1,13 +1,16 @@
-// Checks that the page poses a figure as the overlay does: both step the same 600 frames of input over the same file.
+// Checks that the page poses a figure as the overlay does: both step the same frames of input over the same file, 600 or as
+// many as its menu takes. In them every control of the figure's own menu is worked, on the page as a touch there works it and
+// on the overlay by a fingertip on its board.
 //
 // usage: pose-parity.mjs [FIGURE...]
 //
-// Without FIGURE it takes the golden figure and avatar-core's fixture. The page is the one `npm run build` left in docs/;
+// Without FIGURE it takes the golden figure and avatar-core's fixtures. The page is the one `npm run build` left in docs/;
 // the overlay is the binary $VOICE_VR names, else the one vr/default.nix builds.
 //
 // For each figure it prints the largest difference over all frames: `millimetres` between a node's two places, `axes` between
-// its two axes as a share of their length, `weights` between two blendshape weights, and `shown`, the frames in which only
-// one shows a renderer.
+// its two axes as a share of their length, `weights` between two blendshape weights, `parameters`
+// between two values of an animator parameter, and `shown`, the frames in which only one shows a renderer. `controls` counts
+// its menu's by kind, and how many of each moved a parameter: it fails where none of a kind moved any on any figure.
 //
 // It fails past 1 mm or 0.001, with one allowance. A spring at the edge of a contact amplifies float rounding, so the overlay
 // is then also stepped over the same input with each value but the time moved a float or two. `own` is how far that parts it
@@ -21,8 +24,45 @@ import { Figure } from '../src/figure.js';
 const FRAMES = 600;
 const built = (...given) => execFileSync('nix-build', [new URL('../vr/default.nix', import.meta.url).pathname, '--no-out-link', ...given], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
 const overlay = process.env.VOICE_VR ?? `${built()}/bin/voice-vr`;
-const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, `${built('-A', 'crates')}/avatar-core-0.1.0/fixtures/synthetic.glb`];
+const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic'].map((name) => `${built('-A', 'crates')}/avatar-core-0.1.0/fixtures/${name}.glb`)];
 const scratch = await mkdtemp(path.join(tmpdir(), 'pose-parity-'));
+
+// The acts that work every control of the menu `figure` shows, one a frame, null for a frame without one.
+function* worked(figure, moved) {
+  // Past a transition of the animator.
+  const wait = function* () { for (let frame = 0; frame < 20; frame++) yield null; };
+  const page = function* () {
+    for (const [index, { kind }] of figure.menu().controls.entries()) {
+      const before = figure.parameters().slice();
+      const changed = () => figure.parameters().some((value, at) => value !== before[at]);
+      yield { kind: 'press', index, at: [0.3, 0.8] };
+      let moves = changed();
+      yield* wait();
+      if (kind === 'Submenu') {
+        yield* page();
+        yield { kind: 'back' };
+      } else if (kind !== 'Toggle') {
+        const to = kind === 'Button' ? [] : [[0, 0], [0.45, 1], [1, 0.4], [0.7, 0.15]];
+        for (const at of to) {
+          yield { kind: 'slide', at };
+          moves ||= changed();
+          yield* wait();
+        }
+        yield { kind: 'let-go' };
+      }
+      const count = moved[kind] ??= [0, 0];
+      count[0]++;
+      count[1] += moves;
+      yield* wait();
+    }
+  };
+  if (!figure.menu()) return;
+  yield { kind: 'open' };
+  yield* page();
+  yield { kind: 'defaults' };
+  yield* wait();
+  yield { kind: 'close' };
+}
 
 const beside = (float, way) => {
   const value = new Float32Array([float]);
@@ -37,7 +77,7 @@ const sample = (times, values, width, at) => {
   return values.slice(key * width, key * width + width);
 };
 
-function inputs(figure, motion, frame) {
+function inputs(figure, motion, frame, act) {
   const elapsed = 1 / 60;
   const at = (frame * elapsed) % motion.duration;
   const rotations = Object.fromEntries(figure.bones.map((bone, index) => [bone, figure.standing[index]]));
@@ -49,42 +89,49 @@ function inputs(figure, motion, frame) {
   const mouth = Math.max(0, Math.sin(frame / 9));
   const blink = Math.max(0, Math.sin(frame / 23) * 5 - 4);
   const faces = Object.fromEntries(figure.faces.map((face, index) => [face, Math.max(0, Math.sin(frame / 40 + index))]));
-  return { elapsed, mouth, viseme: Math.floor(frame / 12) % 15, blink, look: [Math.sin(frame / 50), 1.4, 6.4], hips, rotations, faces };
+  return { elapsed, mouth, viseme: Math.floor(frame / 12) % 15, blink, look: [Math.sin(frame / 50), 1.4, 6.4], hips, rotations, faces, act };
 }
 
 const motion = JSON.parse(await readFile(new URL('../vr/golden/idle.json', import.meta.url), 'utf8'));
 const module = await WebAssembly.compile(await readFile(new URL('../docs/figure.wasm', import.meta.url)));
 let parted = 0;
-const scale = { millimetres: 1, axes: 1e-3, weights: 1e-3, shown: 0 };
+const kinds = {};
+const scale = { millimetres: 1, axes: 1e-3, weights: 1e-3, parameters: 1e-3, shown: 0 };
 for (const [index, file] of files.entries()) {
   const figure = await Figure.wake(module, (await Figure.read(module, await readFile(file))).still());
-  const rows = Array.from({ length: FRAMES }, (_, frame) => figure.row(inputs(figure, motion, frame)));
+  const rows = [];
   const pages = [];
+  const controls = {};
+  const acts = worked(figure, controls);
   let spent = 0;
-  for (const row of rows) {
+  for (let act = acts.next(); rows.length < FRAMES || !act.done; act = acts.next()) {
+    const row = figure.row(inputs(figure, motion, rows.length, act.value));
+    rows.push(row);
     const started = performance.now();
     figure.step(row);
     spent += performance.now() - started;
     const shown = Float32Array.from({ length: figure.nodes }, (_, node) => figure.call('hidden', node));
-    pages.push(Float32Array.from([...figure.worlds(), ...figure.weights(), ...shown]));
+    pages.push(Float32Array.from([...figure.worlds(), ...figure.weights(), ...shown, ...figure.parameters()]));
   }
   const at = path.join(scratch, String(index));
   const width = pages[0].length;
+  const parameters = figure.parameters().length;
   const overlaid = async (steps) => {
     await writeFile(`${at}.rows`, Buffer.concat(steps.map((row) => Buffer.from(row.buffer))));
-    execFileSync(overlay, ['poses', file, `${at}.rows`, `${at}.poses`], { stdio: ['ignore', 'inherit', 'inherit'] });
+    execFileSync(overlay, ['poses', file, `${at}.rows`, `${at}.poses`], { stdio: 'pipe' });
     const bytes = await readFile(`${at}.poses`);
     const poses = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
-    if (poses.length !== FRAMES * width) throw new Error(`${index}: the overlay wrote ${poses.length} values, the page ${FRAMES * width}`);
+    if (poses.length !== rows.length * width) throw new Error(`${index}: the overlay wrote ${poses.length} values, the page ${rows.length * width}`);
     return poses;
   };
   const poses = await overlaid(rows);
   const apart = (of) => {
-    const far = { millimetres: 0, axes: 0, weights: 0, shown: 0 };
-    for (let from = 0, frame = 0; frame < FRAMES; from += width, frame++) {
+    const far = Object.fromEntries(Object.keys(scale).map((name) => [name, 0]));
+    for (let from = 0, frame = 0; frame < rows.length; from += width, frame++) {
       const other = of(frame);
       const weights = 16 * figure.nodes;
-      const shown = width - figure.nodes;
+      const valued = width - parameters;
+      const shown = valued - figure.nodes;
       const off = (offset) => Math.abs(other[offset] - poses[from + offset]);
       for (let node = 0; node < figure.nodes; node++) {
         const world = 16 * node;
@@ -96,6 +143,7 @@ for (const [index, file] of files.entries()) {
         far.shown += off(shown + node) !== 0;
       }
       for (let slot = weights; slot < shown; slot++) far.weights = Math.max(far.weights, off(slot));
+      for (let slot = valued; slot < width; slot++) far.parameters = Math.max(far.parameters, off(slot));
     }
     if (!Object.values(far).every(Number.isFinite)) throw new Error(`${index}: a pose is not finite`);
     return far;
@@ -104,7 +152,7 @@ for (const [index, file] of files.entries()) {
   const over = (allowed) => Object.keys(scale).some((name) => far[name] > allowed(name));
   let own;
   if (over((name) => scale[name])) {
-    own = { millimetres: 0, axes: 0, weights: 0, shown: 0 };
+    own = Object.fromEntries(Object.keys(scale).map((name) => [name, 0]));
     for (const way of [1, -1, 2, -2]) {
       const nudged = await overlaid(rows.map((row) => row.map((value, part) => part === 0 ? value : beside(value, way))));
       const drift = apart((frame) => nudged.subarray(frame * width, (frame + 1) * width));
@@ -112,7 +160,11 @@ for (const [index, file] of files.entries()) {
     }
     parted += over((name) => Math.max(scale[name], 2 * own[name]));
   }
-  console.log(JSON.stringify({ figure: index + 1, nodes: figure.nodes, stepMs: Number((spent / FRAMES).toFixed(3)), memoryMB: Math.round(figure.exports.memory.buffer.byteLength / 2 ** 20), ...far, own }));
+  console.log(JSON.stringify({ figure: index + 1, nodes: figure.nodes, stepMs: Number((spent / rows.length).toFixed(3)), memoryMB: Math.round(figure.exports.memory.buffer.byteLength / 2 ** 20), ...far, own, frames: rows.length, controls }));
+  for (const [kind, [, moves]] of Object.entries(controls)) kinds[kind] = (kinds[kind] ?? 0) + moves;
 }
 await rm(scratch, { recursive: true });
-if (parted) { console.error('the page and the overlay part'); process.exit(1); }
+if (parted) console.error('the page and the overlay part');
+const idle = Object.keys(kinds).filter((kind) => !kinds[kind]);
+if (idle.length) console.error(`no ${idle.join(' or ')} control moved a parameter`);
+if (parted || idle.length) process.exit(1);

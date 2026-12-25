@@ -63,4 +63,6 @@ pub struct Configuration {
 pub trait Parameters {
     fn get(&self, name: &str) -> f32;
     fn set(&mut self, name: &str, value: f32);
+    /// Sets each to the file's value.
+    fn reset(&mut self);
 }

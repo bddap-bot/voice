@@ -8,6 +8,7 @@ mod builtins;
 mod drawing;
 mod evaluated;
 mod gaze;
+mod menu;
 mod motion;
 mod mover;
 mod vrm;
@@ -18,12 +19,16 @@ use std::sync::atomic::Ordering;
 
 use glam::Mat4;
 use drawing::PAGE_HEIGHT;
+use menu::Menu;
 use mover::{Mover, Row};
+use vrm::expressions::{Kind, Parameters};
 use vrm::{Bone, Model};
 use webgl::{Screen, Shown};
 
 struct Page {
     mover: Mover,
+    menu: Menu,
+    parameters: Vec<f32>,
     faces: Vec<String>,
     /// What JavaScript writes before a step, as a `Row`.
     input: Vec<f32>,
@@ -111,9 +116,10 @@ fn loaded(bytes: Box<[u8]>) -> Result<Page, String> {
     let mut mover = Mover::new(model, core, PAGE_HEIGHT)?;
     let screen = Screen::new(&mover, |words| unsafe { made(words.as_ptr(), words.len()) })?;
     mover.let_images_go();
+    let menu = Menu::new(mover.model.controls.as_ref().map_or_else(Vec::new, |controls| controls.menu.clone()));
     let faces = mover.model.faces();
     let input = vec![0.0; Row::width(faces.len())];
-    Ok(Page { mover, faces, input, worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
+    Ok(Page { mover, menu, parameters: Vec::new(), faces, input, worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
 }
 
 /// Reads the file `reserve` made room for as the figure shown, handing the page what its picture is made from. Zero, or
@@ -152,14 +158,15 @@ pub extern "C" fn frame() -> *const Shown {
 }
 
 /// What the page asks of the figure once: its humanoid bones in input order, the standing pose, its hips' rest and the
-/// faces it draws.
+/// faces it draws, and its menu's icons, their colour premultiplied by their alpha.
 #[no_mangle]
 pub extern "C" fn describe() -> usize {
     say(with(|page| {
         let model = &page.mover.model;
         let bones: Vec<&str> = Bone::all().map(Bone::name).collect();
         let standing: Vec<Option<[f32; 4]>> = Bone::all().map(|bone| page.mover.standing.rotations.at(bone).map(|turn| turn.to_array())).collect();
-        serde_json::json!({ "bones": bones, "standing": standing, "hips": model.rest_hips().map(|hips| hips.to_array()), "faces": page.faces, "own": model.own_expressions(), "nodes": model.nodes(), "hipsNode": model.humanoid.at(Bone::HIPS) }).to_string()
+        let icons: Vec<_> = model.controls.iter().flat_map(|controls| &controls.icons).map(|icon| serde_json::json!({ "width": icon.width, "height": icon.height, "rgba": { "at": icon.rgba.as_ptr() as usize, "length": icon.rgba.len() } })).collect();
+        serde_json::json!({ "icons": icons, "bones": bones, "standing": standing, "hips": model.rest_hips().map(|hips| hips.to_array()), "faces": page.faces, "own": model.own_expressions(), "nodes": model.nodes(), "hipsNode": model.humanoid.at(Bone::HIPS) }).to_string()
     }))
 }
 
@@ -173,7 +180,9 @@ pub extern "C" fn input() -> *mut f32 {
 pub extern "C" fn step() {
     with(|page| {
         let scene = &mut page.screen.scene;
-        (page.worlds, page.body) = Row(&page.input).step(&mut page.mover, &page.faces, &mut scene.hidden);
+        let row = Row(&page.input);
+        page.menu.work(row.act(), &mut page.mover.core);
+        (page.worlds, page.body) = row.step(&mut page.mover, &page.faces, &mut scene.hidden);
         scene.seconds += page.input[0] as f64;
     })
 }
@@ -185,6 +194,38 @@ pub extern "C" fn worlds() -> *const f32 {
         page.placed = page.worlds.iter().map(|world| page.body * *world).collect();
         page.placed.as_ptr() as *const f32
     })
+}
+
+/// The page of the figure's menu now shown, null for a figure without one: whether it is open, the submenus on the way to
+/// it, its controls, and how each stands: whether it is on, and how far across and up it.
+#[no_mangle]
+pub extern "C" fn menu() -> usize {
+    say(with(|page| {
+        if page.mover.model.controls.is_none() {
+            return "null".to_owned();
+        }
+        let core = &page.mover.core;
+        let controls: Vec<_> = page.menu.page().iter().map(|control| {
+            let strip = control.axes.first().filter(|_| control.kind == Kind::Radial).and_then(|parameter| core.strips.get(parameter));
+            serde_json::json!({ "name": control.name, "kind": format!("{:?}", control.kind), "icon": control.icon, "strip": strip })
+        }).collect();
+        let standing: Vec<_> = page.menu.page().iter().map(|control| menu::standing(control, |name| core.get(name))).collect();
+        serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "controls": controls, "standing": standing }).to_string()
+    }))
+}
+
+/// Every parameter of the figure's animator.
+#[no_mangle]
+pub extern "C" fn parameters() -> *const f32 {
+    with(|page| {
+        page.parameters = page.mover.core.parameters().collect();
+        page.parameters.as_ptr()
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn parameters_length() -> usize {
+    with(|page| page.mover.core.parameters().count())
 }
 
 /// Every blendshape's weight as the last step left it, mesh by mesh.

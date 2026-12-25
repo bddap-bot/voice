@@ -201,6 +201,10 @@ impl crate::vrm::expressions::Parameters for Evaluated {
     fn set(&mut self, name: &str, value: f32) {
         self.evaluator.set(name, value)
     }
+
+    fn reset(&mut self) {
+        self.restore(&Default::default());
+    }
 }
 
 impl Evaluated {
@@ -360,6 +364,11 @@ impl Evaluated {
     pub fn tip_places(&self) -> Vec<Vec3> {
         let space = &self.evaluator.output().space;
         self.tips.iter().map(|tip| vec3(space[tip.node].point(core_vec3(tip.at)))).collect()
+    }
+
+    /// Every parameter of the animator, in its order.
+    pub fn parameters(&self) -> impl Iterator<Item = f32> + '_ {
+        self.evaluator.animator().parameters().iter().map(|parameter| parameter.value)
     }
 
     pub fn posed(&self) -> &[usize] {
@@ -651,7 +660,7 @@ mod tests {
 
     #[test]
     fn the_menu_sets_the_evaluator_and_a_kept_setting_returns_on_the_next_wear() {
-        use crate::vrm::expressions::{Configuration, Kind};
+        use crate::vrm::expressions::Kind;
         let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
@@ -672,7 +681,7 @@ mod tests {
         let fresh = || worn(&bytes).1.unwrap();
         let before = drawn(&mut live);
         let mut toggled = fresh();
-        crate::operate(&mut toggled, hat, [0.5, 0.5]);
+        crate::menu::operate(&mut toggled, hat, [0.5, 0.5]);
         let after = drawn(&mut toggled);
         assert_ne!(before, after, "the toggle changes what the figure draws");
         let kept = toggled.kept(&[]);
@@ -681,8 +690,9 @@ mod tests {
         again.restore(&kept);
         assert_eq!(drawn(&mut again), after, "worn again with the kept setting");
         let mut reset = fresh();
-        crate::operate(&mut reset, hat, [0.5, 0.5]);
-        reset.restore(&Configuration::default());
+        crate::menu::operate(&mut reset, hat, [0.5, 0.5]);
+        let mut board = menu_board(&model);
+        press_button(&mut board, &mut reset, crate::board::Press::Defaults);
         assert_eq!(drawn(&mut reset), before, "the defaults return to the file's values");
     }
 
@@ -834,38 +844,47 @@ mod tests {
         avatar_core::write(&avatar).unwrap()
     }
 
-    /// A board showing `model`'s menu at its first page, and what its submenus leave open.
-    fn menu_board(model: &Model) -> (crate::board::Board, Vec<(String, f32)>) {
+    /// A board showing `model`'s menu at its first page.
+    fn menu_board(model: &Model) -> crate::board::Board {
         let menu = model.controls.as_ref().expect("an exporter file's menu reaches the board").menu.clone();
         let mut board = crate::board::Board::new(1, 0);
         board.wear(Some((menu, Vec::new(), HashMap::new())), HashMap::new());
         board.toggle_menu();
-        (board, Vec::new())
+        board
     }
 
     fn page_index(board: &crate::board::Board, name: &str) -> usize {
-        (0..).take_while(|&index| board.spot(index, [0.5; 2]).is_some()).find(|&index| board.page_control(index).is_some_and(|control| control.name == name)).unwrap_or_else(|| panic!("{name} on the page"))
+        (0..).take_while(|&index| board.spot(crate::board::Press::Control(index), [0.5; 2]).is_some()).find(|&index| board.page_control(index).is_some_and(|control| control.name == name)).unwrap_or_else(|| panic!("{name} on the page"))
     }
 
     /// The tip at `depth` in front of the face, `at` across and up the open page's control named `name`, worked into
     /// `live` as the host works it.
-    fn tip(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated, name: &str, at: [f32; 2], depth: f32) -> bool {
+    fn tip(board: &mut crate::board::Board, live: &mut Evaluated, name: &str, at: [f32; 2], depth: f32) -> bool {
         let index = page_index(board, name);
-        let [x, y] = board.spot(index, at).unwrap();
+        let [x, y] = board.spot(crate::board::Press::Control(index), at).unwrap();
         let touch = board.touch(Some([x, y, depth]));
-        crate::work_menu(board, &touch, Some(live as &mut dyn crate::vrm::expressions::Parameters), opened);
+        board.work(&touch, live);
         touch.press.is_some()
     }
 
     /// The tip coming in from in front onto `at` along the control `name` and through its face.
-    fn press(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated, name: &str, at: [f32; 2]) {
-        let pressed = [0.05, 0.03, 0.01, 0.0].into_iter().any(|depth| tip(board, opened, live, name, at, depth));
+    fn press(board: &mut crate::board::Board, live: &mut Evaluated, name: &str, at: [f32; 2]) {
+        let pressed = [0.05, 0.03, 0.01, 0.0].into_iter().any(|depth| tip(board, live, name, at, depth));
         assert!(pressed, "{name} pressed");
     }
 
-    fn draw_back(board: &mut crate::board::Board, opened: &mut Vec<(String, f32)>, live: &mut Evaluated) {
+    /// The tip coming in from in front onto a button of the board that is no control of the menu, and drawing back.
+    fn press_button(board: &mut crate::board::Board, live: &mut Evaluated, button: crate::board::Press) {
+        let [x, y] = board.spot(button, [0.5; 2]).unwrap();
+        for depth in [0.05, 0.0, 0.05] {
+            let touch = board.touch(Some([x, y, depth]));
+            board.work(&touch, live);
+        }
+    }
+
+    fn draw_back(board: &mut crate::board::Board, live: &mut Evaluated) {
         let touch = board.touch(None);
-        crate::work_menu(board, &touch, Some(live as &mut dyn crate::vrm::expressions::Parameters), opened);
+        board.work(&touch, live);
     }
 
     #[test]
@@ -874,14 +893,14 @@ mod tests {
         let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
-        let (mut board, mut opened) = menu_board(&model);
-        press(&mut board, &mut opened, &mut live, "Smile", [0.0, 0.5]);
+        let mut board = menu_board(&model);
+        press(&mut board, &mut live, "Smile", [0.0, 0.5]);
         let mut values = vec![live.get("Smile")];
         for step in 0..=300 {
-            tip(&mut board, &mut opened, &mut live, "Smile", [step as f32 / 300.0, 0.5], -0.01);
+            tip(&mut board, &mut live, "Smile", [step as f32 / 300.0, 0.5], -0.01);
             values.push(live.get("Smile"));
         }
-        draw_back(&mut board, &mut opened, &mut live);
+        draw_back(&mut board, &mut live);
         assert!(values.windows(2).all(|pair| pair[1] >= pair[0]), "the value follows the tip along the bar");
         assert!(values[0] == 0.0 && (live.get("Smile") - 1.0).abs() < 1e-4, "from its start to its end, kept on letting go: {values:?}");
         let mut distinct: Vec<u32> = values.iter().map(|value| value.to_bits()).collect();
@@ -895,58 +914,57 @@ mod tests {
         let bytes = unity_fixture();
         let (model, live) = worn(&bytes);
         let mut live = live.unwrap();
-        let (mut board, mut opened) = menu_board(&model);
+        let mut board = menu_board(&model);
         let mut hidden = HashSet::new();
         let read = |live: &Evaluated, names: &[&str]| names.iter().map(|name| (live.get(name) * 1e4).round() / 1e4).collect::<Vec<_>>();
 
-        press(&mut board, &mut opened, &mut live, "Outfit Tint", [0.5; 2]);
-        draw_back(&mut board, &mut opened, &mut live);
+        press(&mut board, &mut live, "Outfit Tint", [0.5; 2]);
+        draw_back(&mut board, &mut live);
         assert_eq!(live.get("Outfit"), 2.0, "a choice sets its value");
-        press(&mut board, &mut opened, &mut live, "Outfit Red", [0.5; 2]);
-        draw_back(&mut board, &mut opened, &mut live);
+        press(&mut board, &mut live, "Outfit Red", [0.5; 2]);
+        draw_back(&mut board, &mut live);
         assert_eq!(live.get("Outfit"), 1.0, "another choice of the same parameter replaces it");
-        press(&mut board, &mut opened, &mut live, "Outfit Red", [0.5; 2]);
-        draw_back(&mut board, &mut opened, &mut live);
+        press(&mut board, &mut live, "Outfit Red", [0.5; 2]);
+        draw_back(&mut board, &mut live);
         assert_eq!(live.get("Outfit"), 0.0, "the current choice pressed again turns off");
 
-        press(&mut board, &mut opened, &mut live, "Wave", [0.5; 2]);
+        press(&mut board, &mut live, "Wave", [0.5; 2]);
         for frame in 0..180 {
-            tip(&mut board, &mut opened, &mut live, "Wave", [0.5; 2], -0.005);
+            tip(&mut board, &mut live, "Wave", [0.5; 2], -0.005);
             live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
             assert_eq!(live.get("Wave"), 1.0, "a button holds its parameter while pressed, frame {frame}");
         }
-        draw_back(&mut board, &mut opened, &mut live);
+        draw_back(&mut board, &mut live);
         assert_eq!(live.get("Wave"), 0.0, "and lets it go on drawing back");
 
-        press(&mut board, &mut opened, &mut live, "Puppets", [0.5; 2]);
-        draw_back(&mut board, &mut opened, &mut live);
+        press(&mut board, &mut live, "Puppets", [0.5; 2]);
+        draw_back(&mut board, &mut live);
         assert_eq!(live.get("InPuppets"), 1.0, "the open submenu holds its parameter");
         let lean = ["PuppetX", "PuppetY"];
-        press(&mut board, &mut opened, &mut live, "Lean", [0.5, 1.0]);
+        press(&mut board, &mut live, "Lean", [0.5, 1.0]);
         assert_eq!(read(&live, &lean), [0.0, 1.0], "a two-axis pad pressed at its top");
         for (at, expected) in [([1.0, 0.5], [1.0, 0.0]), ([0.5, 0.0], [0.0, -1.0]), ([0.0, 0.5], [-1.0, 0.0])] {
-            tip(&mut board, &mut opened, &mut live, "Lean", at, -0.01);
+            tip(&mut board, &mut live, "Lean", at, -0.01);
             assert_eq!(read(&live, &lean), expected, "dragged to {at:?}");
         }
-        draw_back(&mut board, &mut opened, &mut live);
+        draw_back(&mut board, &mut live);
         let blend = ["Up", "Right", "Down", "Left"];
-        press(&mut board, &mut opened, &mut live, "Blend", [0.5, 1.0]);
+        press(&mut board, &mut live, "Blend", [0.5, 1.0]);
         assert_eq!(read(&live, &blend), [1.0, 0.0, 0.0, 0.0], "a four-axis pad pressed at its top");
         for (at, expected) in [([1.0, 0.5], [0.0, 1.0, 0.0, 0.0]), ([0.5, 0.0], [0.0, 0.0, 1.0, 0.0]), ([0.0, 0.5], [0.0, 0.0, 0.0, 1.0])] {
-            tip(&mut board, &mut opened, &mut live, "Blend", at, -0.01);
+            tip(&mut board, &mut live, "Blend", at, -0.01);
             assert_eq!(read(&live, &blend), expected, "dragged to {at:?}");
         }
-        draw_back(&mut board, &mut opened, &mut live);
-        press(&mut board, &mut opened, &mut live, "Dial", [0.75, 0.5]);
-        draw_back(&mut board, &mut opened, &mut live);
+        draw_back(&mut board, &mut live);
+        press(&mut board, &mut live, "Dial", [0.75, 0.5]);
+        draw_back(&mut board, &mut live);
         assert_eq!(read(&live, &["Dial"]), [0.75], "a radial in a submenu");
-        board.back();
-        draw_back(&mut board, &mut opened, &mut live);
+        press_button(&mut board, &mut live, crate::board::Press::Back);
         assert_eq!(live.get("InPuppets"), 0.0, "leaving the submenu lets its parameter go");
         let own = crate::vrm::expressions::Control { name: "Own".to_owned(), kind: crate::vrm::expressions::Kind::Radial, parameter: "Swap".to_owned(), value: 1.0, axes: vec!["Dial".to_owned()], controls: Vec::new(), icon: None };
-        crate::operate(&mut live, &own, [0.3, 0.5]);
+        crate::menu::operate(&mut live, &own, [0.3, 0.5]);
         assert_eq!(read(&live, &["Swap", "Dial"]), [1.0, 0.3], "a puppet with a parameter of its own sets it while held");
-        crate::release(&mut live, &own);
+        crate::menu::release(&mut live, &own);
         assert_eq!(read(&live, &["Swap", "Dial"]), [0.0, 0.3], "and lets only that go");
     }
 
@@ -961,15 +979,15 @@ mod tests {
         }
         let menu = &model.controls.as_ref().unwrap().menu;
         assert!(!named(menu, "Counter") && !named(menu, "Setter"), "no control sets them: only the animator's drivers do");
-        let (mut board, mut opened) = menu_board(&model);
+        let mut board = menu_board(&model);
         let mut hidden = HashSet::new();
-        press(&mut board, &mut opened, &mut live, "Wave", [0.5; 2]);
+        press(&mut board, &mut live, "Wave", [0.5; 2]);
         for _ in 0..90 {
-            tip(&mut board, &mut opened, &mut live, "Wave", [0.5; 2], -0.005);
+            tip(&mut board, &mut live, "Wave", [0.5; 2], -0.005);
             live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
         }
         assert_eq!((live.get("Wave"), live.kept(&board.momentary()).parameters["Wave"]), (1.0, 0.0), "a saved button kept while held is kept as letting go leaves it");
-        draw_back(&mut board, &mut opened, &mut live);
+        draw_back(&mut board, &mut live);
         for _ in 0..90 {
             live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
         }

@@ -74,6 +74,24 @@
   #share-target { border: 1px dashed #414148; border-radius: 8px; padding: 10px; text-align: center; color: #a5a5aa; }
   #share-target.over { border-color: #8eabff; color: #ececed; }
   .saved-note { color: #a5a5aa; }
+  #figure-menu, #controls.menu .group:not(#figure-menu) { display: none; }
+  #controls.menu #figure-menu { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #controls.open.menu .card-body { max-height: 40svh; }
+  #figure-menu > * { min-width: 0; touch-action: manipulation; user-select: none; }
+  #figure-menu > .menu-bar, .menu-radial, .menu-twoaxis, .menu-fouraxis { grid-column: 1 / -1; }
+  .menu-bar { display: flex; justify-content: space-between; }
+  #figure-menu > :not(.menu-bar) { display: flex; align-items: center; justify-content: center; gap: 8px; }
+  #figure-menu span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
+  #figure-menu canvas { max-height: 28px; pointer-events: none; }
+  #figure-menu [aria-pressed="true"] { background: #2668c4; border-color: #2668c4; }
+  .menu-submenu::after { content: '›'; }
+  #figure-menu > [role="slider"] { position: relative; min-height: 44px; padding: 0 14px; border: 1px solid #414148; border-radius: 8px; overflow: hidden; cursor: pointer; touch-action: pan-y; }
+  .menu-radial { background: linear-gradient(90deg, #2668c4 var(--x), #1d1d20 var(--x)); }
+  .menu-radial.strip { background: var(--strip) bottom / 100% 40% no-repeat #1d1d20; }
+  .menu-radial.strip > * { transform: translateY(-8px); }
+  .menu-radial.strip::after { content: ''; position: absolute; top: 0; bottom: 0; left: var(--x); width: 3px; margin-left: -1px; background: #f4eee5; box-shadow: 0 0 0 1px #111; }
+  #figure-menu > :is(.menu-twoaxis, .menu-fouraxis) { height: 160px; align-items: start; touch-action: none; padding-top: 10px; background: linear-gradient(#0000 calc(50% - 1px), #111 0 50%, #0000 0), linear-gradient(90deg, #1d1d20 calc(50% - 1px), #111 0 50%, #1d1d20 0); }
+  :is(.menu-twoaxis, .menu-fouraxis)::after { content: ''; position: absolute; left: var(--x); bottom: var(--y); width: 16px; height: 16px; margin: 0 0 -8px -8px; border-radius: 50%; background: #2668c4; }
   @media (max-height: 540px) {
     :root { --pad: 8px; --desk: 96px; --status: 24px; }
     main { min-height: 0; }
@@ -120,7 +138,8 @@
   <section id="controls" aria-label="controls">
     <div class="card-body" id="card-body">
       <section class="group" aria-label="microphone"><h3>Microphone</h3><button id="voice-filter" type="button" aria-pressed="true">Voice ID on</button><button id="voice-print" type="button">Learn my voice</button></section>
-      <section class="group" aria-label="appearance"><h3>Appearance</h3><select id="puppet-choice" aria-label="puppet appearance"></select></section>
+      <section class="group" aria-label="appearance"><h3>Appearance</h3><select id="puppet-choice" aria-label="puppet appearance"></select><button id="menu-open" class="hidden" type="button">Menu</button></section>
+      <section id="figure-menu" class="group wide" aria-label="figure menu"></section>
       <section class="group" aria-label="conversation"><h3>Conversation</h3><button id="reset" type="button">Reset</button></section>
       <section class="group wide" aria-label="send text or image"><h3>Send to the hub</h3>
         <textarea id="share-text" maxlength="8192" placeholder="Paste text, a URL, or an image"></textarea>

@@ -5,6 +5,7 @@ import { PuppetChannel } from './puppet-client.js';
 import { TranscriptActionDriver, webGpuAdapter } from './puppet-drivers.js';
 import { StageTrace, traceStages } from './stage-trace.js';
 import { LivePlayback, decodeSpeech } from './live-playback.js';
+import { FigureMenu } from './figure-menu.js';
 import { PuppetRuntime } from './puppet.js';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from './identity.js';
 import { loadHead, startWakeSpotter } from './wake.js';
@@ -118,6 +119,7 @@ function setStatus(text = '', kind = '') { $('status').textContent = text; $('st
 function setCard(open) {
   $('controls').classList.toggle('open', open);
   $('card-toggle').setAttribute('aria-expanded', String(open));
+  if (!open && puppetRuntime?.menu) puppetRuntime.touchMenu({ kind: 'close' });
 }
 const PANES_KEY = `${KEY}.panes`;
 const PANE_SIZES = ['ledger-w', 'display-w', 'ledger-h', 'display-h'];
@@ -348,6 +350,12 @@ render(trace.entries);
 try {
   puppetRuntime = new PuppetRuntime($('puppet'));
   puppetRuntime.onAnimation = (state) => recordSession('animation', JSON.stringify(state));
+  const figureMenu = new FigureMenu($('figure-menu'), (act) => puppetRuntime.touchMenu(act));
+  puppetRuntime.onMenu = (menu, icons) => {
+    $('menu-open').classList.toggle('hidden', !menu);
+    $('controls').classList.toggle('menu', Boolean(menu?.open));
+    figureMenu.show(menu, icons);
+  };
   puppetRuntime.pause();
 } catch (error) {
   console.warn('puppet:', error);
@@ -1530,6 +1538,7 @@ $('puppet-choice').addEventListener('change', () => showPuppet($('puppet-choice'
   reportPuppetError(error);
 }));
 $('connect').addEventListener('click', () => start($('token').value).catch((error) => setStatus(error.message, 'err')));
+$('menu-open').addEventListener('click', () => puppetRuntime.touchMenu({ kind: 'open' }));
 $('card-toggle').addEventListener('click', () => setCard(!$('controls').classList.contains('open')));
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;

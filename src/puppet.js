@@ -132,6 +132,8 @@ export class PuppetRuntime {
     this.clock = new THREE.Clock();
     this.poseName = 'sit';
     this.faces = {};
+    this.acts = [];
+    this.menu = null;
     this.saccade = new THREE.Vector3();
     this.gazePoint = new THREE.Vector3(...GAZE_POINTS.camera);
     this.gazeDestination = this.gazePoint.clone();
@@ -172,6 +174,7 @@ export class PuppetRuntime {
     this.unrig();
     this.figure = figure;
     this.rig = rigOf(figure);
+    this.acts = [];
     this.faces = Object.fromEntries(figure.faces.map((name) => [name, 0]));
     this.clips.clear();
     this.clipAction = null;
@@ -180,6 +183,7 @@ export class PuppetRuntime {
     this.pose(this.poseName);
     await stage('render', () => {
       this.show(0);
+      this.showMenu(figure.menu());
       this.picture.finish();
     });
     return true;
@@ -221,6 +225,7 @@ export class PuppetRuntime {
     this.mixer.uncacheRoot(this.rig);
     this.figure = null;
     this.rig = null;
+    this.showMenu(null);
   }
   async attachAudio(stream, owner = stream) {
     const epoch = ++this.audioEpoch;
@@ -438,8 +443,18 @@ export class PuppetRuntime {
       this.faces[name] = this.mouthValues[name];
     }
   }
+  showMenu(menu) {
+    this.menu = menu;
+    this.onMenu?.(menu, this.figure?.icons);
+  }
+  // Works `act`, as `Figure.row` takes one, on the figure's menu: one a frame, so what is pressed stays so for a frame at least.
+  touchMenu(act) {
+    if (act.kind === 'slide' && this.acts.at(-1)?.kind === 'slide') this.acts.pop();
+    this.acts.push(act);
+  }
   // Steps the figure as its clips, faces and gaze stand, and draws it.
   show(elapsed) {
+    const act = this.acts.shift();
     const rotations = {};
     for (const { name, quaternion, userData } of this.rig.children) if (userData.stands || !quaternion.equals(STILL)) rotations[name] = quaternion.toArray();
     const loudest = VISEMES.reduce((most, name) => this.mouthValues[name] > this.mouthValues[most] ? name : most);
@@ -452,8 +467,10 @@ export class PuppetRuntime {
       hips: this.figure.hips && this.rig.getObjectByName('hips').position.toArray(),
       rotations,
       faces: this.faces,
+      act,
     }));
     this.picture.draw(this.view);
+    if (act || this.menu?.open) this.showMenu(this.figure.menu());
   }
   recordAnimation() {
     if (!this.onAnimation) return;
@@ -473,7 +490,7 @@ export class PuppetRuntime {
     this.onAnimation({ clips, hip_height: height === undefined ? null : Number(height.toFixed(4)) });
   }
   resting() {
-    return this.sleeping && (!this.clipAction || this.clipAction.getClip() === this.clips.get(this.idleClip));
+    return this.sleeping && !this.menu?.open && (!this.clipAction || this.clipAction.getClip() === this.clips.get(this.idleClip));
   }
   tick(now) {
     this.frame = requestAnimationFrame(this.tick);

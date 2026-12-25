@@ -191,6 +191,7 @@ export class PuppetRuntime {
   mood(...args) { this.calls.push(['mood', ...args]); }
   waiting(...args) { this.calls.push(['waiting', ...args]); }
   asleep(...args) { this.calls.push(['asleep', ...args]); }
+  touchMenu(act) { this.calls.push(['menu', act]); }
   speak(...args) { this.calls.push(['speak', ...args]); }
   start() {}
   pause() {}
@@ -728,6 +729,88 @@ window.addEventListener('test-ready', () => {
 `);
   const closed = { expanded: 'false', mute: true, rest: 0 };
   assert.deepEqual(result, [closed, { expanded: 'true', mute: true, rest: 4 }, closed, closed], stderr);
+});
+
+test("a figure's menu takes the card's place, holds what is pressed until it is let go, and shows how each control stands", async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  const at = (selector) => document.querySelector(selector);
+  const shown = (selector) => at(selector).getClientRects().length > 0;
+  const acts = () => testPuppet.calls.splice(0).filter(([call]) => call === 'menu').map(([, act]) => act);
+  const control = (name, kind, icon = null, strip = null) => ({ name, kind, icon, strip });
+  const root = { open: true, path: [], controls: [control('Hat', 'Toggle', 0), control('Wave', 'Button'), control('Hue', 'Radial', null, [[255, 0, 0, 255], [0, 0, 255, 255]]), control('More', 'Submenu')], standing: [[false, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.25, 0.5]], [false, [0.5, 0.5]]] };
+  const inner = { open: true, path: [3], controls: [control('Lean', 'TwoAxis')], standing: [[false, [0.5, 0.75]]] };
+  const icons = [{ width: 1, height: 1, rgba: new Uint8Array([64, 0, 0, 128]) }];
+  const out = {};
+  acts();
+  testPuppet.menu = null;
+  testPuppet.onMenu(null, undefined);
+  document.querySelector('#card-toggle').click();
+  out.without = shown('#menu-open');
+  testPuppet.menu = root;
+  testPuppet.onMenu({ ...root, open: false }, icons);
+  out.offered = [shown('#menu-open'), shown('#figure-menu')];
+  at('#menu-open').click();
+  out.asked = acts();
+  testPuppet.onMenu(root, icons);
+  out.open = [shown('#menu-open'), shown('#puppet-choice'), shown('#figure-menu'), document.activeElement.getAttribute('aria-label')];
+  out.icon = [...at('.menu-toggle canvas').getContext('2d').getImageData(0, 0, 1, 1).data];
+  Element.prototype.setPointerCapture = () => {};
+  const point = (element, type, pointerId, x, y) => { const box = element.getBoundingClientRect(); element.dispatchEvent(new PointerEvent(type, { pointerId, clientX: box.left + x * box.width, clientY: box.bottom - y * box.height, bubbles: true })); };
+  const rounded = () => acts().map((act) => act.at ? { ...act, at: act.at.map((share) => Math.round(share * 100) / 100) } : act);
+  at('.menu-toggle').click();
+  out.toggle = acts();
+  const wave = at('.menu-button');
+  point(wave, 'pointerdown', 1, 0.5, 0.5);
+  point(wave, 'pointermove', 1, 0.6, 0.5);
+  point(at('.menu-radial'), 'pointerdown', 2, 0.5, 0.5);
+  point(wave, 'pointerup', 1, 0.6, 0.5);
+  point(wave, 'lostpointercapture', 1, 0.6, 0.5);
+  out.button = rounded();
+  const hue = at('.menu-radial');
+  point(hue, 'pointermove', 1, 0.1, 0.5);
+  point(hue, 'pointerdown', 1, 0.2, 0.5);
+  point(hue, 'pointermove', 1, 0.7, 0.5);
+  testPuppet.onMenu({ ...root, standing: [[true, [0.5, 0.5]], [false, [0.5, 0.5]], [false, [0.7, 0.5]], [false, [0.5, 0.5]]] }, icons);
+  out.kept = at('.menu-radial') === hue;
+  point(hue, 'pointercancel', 1, 0.7, 0.5);
+  out.radial = rounded();
+  out.standing = [at('.menu-toggle').getAttribute('aria-pressed'), hue.getAttribute('aria-valuenow')];
+  at('.menu-submenu').click();
+  out.submenu = acts();
+  testPuppet.onMenu(inner, icons);
+  const lean = at('.menu-twoaxis');
+  const key = (type, name) => lean.dispatchEvent(new KeyboardEvent(type, { key: name, bubbles: true }));
+  key('keydown', 'ArrowUp');
+  key('keydown', 'ArrowLeft');
+  key('keyup', 'ArrowLeft');
+  out.pad = rounded();
+  at('.menu-bar button').click();
+  out.back = acts();
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  out.closed = acts();
+  testPuppet.onMenu({ ...root, open: false }, icons);
+  out.rest = at('#figure-menu').childElementCount;
+  document.body.dataset.result = JSON.stringify(out);
+});
+`);
+  assert.deepEqual(result, {
+    without: false,
+    offered: [true, false],
+    asked: [{ kind: 'open' }],
+    open: [false, false, true, 'close menu'],
+    icon: [128, 0, 0, 128],
+    toggle: [{ kind: 'press', index: 0 }],
+    button: [{ kind: 'press', index: 1, at: [0.5, 0.5] }, { kind: 'let-go' }],
+    kept: true,
+    radial: [{ kind: 'press', index: 2, at: [0.2, 0.5] }, { kind: 'slide', index: 2, at: [0.7, 0.5] }, { kind: 'let-go' }],
+    standing: ['true', '70'],
+    submenu: [{ kind: 'press', index: 3 }],
+    pad: [{ kind: 'press', index: 0, at: [0.5, 0.8] }, { kind: 'slide', index: 0, at: [0.45, 0.75] }, { kind: 'let-go' }],
+    back: [{ kind: 'back' }],
+    closed: [{ kind: 'close' }],
+    rest: 0,
+  }, stderr);
 });
 
 test('a page with no token opens on its token field', async () => {

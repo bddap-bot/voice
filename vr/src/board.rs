@@ -6,9 +6,10 @@ use std::collections::HashMap;
 
 use crate::calls::State;
 use crate::conversation::Entry;
+use crate::menu::{self, Act};
 use crate::placement::{Anchor, Vec3};
 use crate::voice::VoiceId;
-use crate::vrm::expressions::{Control, Kind};
+use crate::vrm::expressions::{Control, Kind, Parameters};
 use crate::vrm::menu_records::ROW_PIXELS;
 use crate::vrm::Image;
 
@@ -90,10 +91,8 @@ pub struct Touch {
     pub crossing: Option<[f32; 2]>,
     pub press: Option<Press>,
     pub marker: Option<Vec3>,
-    /// A radial or pad pressed and still held, at where along it the tip now is.
-    pub slide: Option<(Control, [f32; 2])>,
-    /// The button, radial or pad a held tip just drew back from.
-    pub let_go: Option<Control>,
+    /// What it does to the worn avatar's menu.
+    pub act: Option<Act>,
 }
 
 /// A fingertip pressing a face: a press is the tip crossing the face from in front; it fires once, and the next needs the tip drawn back.
@@ -134,24 +133,16 @@ pub fn marker_at([width, height]: [f32; 2], tip: Option<Vec3>) -> Option<Vec3> {
 /// its parameter shows, by parameter.
 pub type Worn = (Vec<Control>, Vec<Image>, HashMap<String, Vec<[u8; 4]>>);
 
-struct Menu {
-    controls: Vec<Control>,
+struct Shown {
+    menu: menu::Menu,
     icons: Vec<Image>,
     strips: HashMap<String, Vec<[u8; 4]>>,
-    path: Vec<usize>,
-    open: bool,
     values: HashMap<String, f32>,
-}
-
-impl Menu {
-    fn page(&self) -> &[Control] {
-        self.path.iter().fold(&self.controls, |controls, &at| &controls[at].controls)
-    }
 }
 
 pub struct Board {
     previews: Vec<Option<Vec<u8>>>,
-    menu: Option<Menu>,
+    menu: Option<Shown>,
     /// When the appearance library was last revealed, while it shows.
     library: Option<Instant>,
     shows_log: bool,
@@ -163,13 +154,12 @@ pub struct Board {
     pub anchor: Anchor,
     contact: Contact,
     hover: Option<Press>,
-    held: Option<(usize, Control)>,
     dirty: bool,
 }
 
 impl Board {
     pub fn new(appearances: usize, active: usize) -> Board {
-        Board { previews: vec![None; appearances], menu: None, library: None, shows_log: true, log: Vec::new(), active, pending: None, muted: false, voice: VoiceId::default(), anchor: Anchor::Riding, contact: Contact::default(), hover: None, held: None, dirty: true }
+        Board { previews: vec![None; appearances], menu: None, library: None, shows_log: true, log: Vec::new(), active, pending: None, muted: false, voice: VoiceId::default(), anchor: Anchor::Riding, contact: Contact::default(), hover: None, dirty: true }
     }
 
     /// As summoned: a hand already at the board must withdraw before it presses, and the appearance library is hidden.
@@ -177,9 +167,8 @@ impl Board {
         self.contact.reset();
         self.hover = None;
         self.library = None;
-        if let Some(menu) = &mut self.menu {
-            menu.open = false;
-            menu.path.clear();
+        if let Some(shown) = &mut self.menu {
+            shown.menu.turn(false);
         }
         self.dirty = true;
     }
@@ -187,78 +176,59 @@ impl Board {
     /// Shows the appearance library below the buttons, growing the board downward, for `LIBRARY_SHOWN` from `now`.
     pub fn reveal(&mut self, now: Instant) {
         self.library = Some(now);
-        if let Some(menu) = &mut self.menu {
-            menu.open = false;
+        if let Some(shown) = &mut self.menu {
+            shown.menu.turn(false);
         }
         self.dirty = true;
     }
 
     pub fn wear(&mut self, menu: Option<Worn>, values: HashMap<String, f32>) {
-        self.menu = menu.filter(|(controls, _, _)| !controls.is_empty()).map(|(controls, icons, strips)| Menu { controls, icons, strips, path: Vec::new(), open: false, values });
-        self.held = None;
+        self.menu = menu.filter(|(controls, _, _)| !controls.is_empty()).map(|(controls, icons, strips)| Shown { menu: menu::Menu::new(controls), icons, strips, values });
         self.dirty = true;
     }
 
     pub fn toggle_menu(&mut self) {
-        if let Some(menu) = &mut self.menu {
-            menu.open = !menu.open;
-            menu.path.clear();
+        if let Some(shown) = &mut self.menu {
+            shown.menu.turn(!shown.menu.is_open());
             self.library = None;
             self.dirty = true;
         }
     }
 
-    pub fn back(&mut self) {
-        if let Some(menu) = &mut self.menu {
-            menu.path.pop();
-            self.dirty = true;
-        }
-    }
-
     pub fn control(&mut self, index: usize) -> Option<Control> {
-        let menu = self.menu.as_mut()?;
-        let control = menu.page().get(index)?.clone();
-        if control.kind == Kind::Submenu {
-            menu.path.push(index);
-        }
         self.dirty = true;
-        Some(control)
+        self.menu.as_mut()?.menu.control(index)
     }
 
-    /// The parameter and value of each submenu open on the way to the page shown, which VRChat sets while it is open.
-    pub fn opened(&self) -> Vec<(String, f32)> {
-        let Some(menu) = self.menu_open() else { return Vec::new() };
-        let mut controls = &menu.controls;
-        let mut out = Vec::new();
-        for &at in &menu.path {
-            let control = &controls[at];
-            if !control.parameter.is_empty() {
-                out.push((control.parameter.clone(), control.value));
-            }
-            controls = &control.controls;
+    /// Works what `touch` does to the worn avatar's menu, whose controls read and set `parameters`, each frame it is worn.
+    pub fn work(&mut self, touch: &Touch, parameters: &mut dyn Parameters) {
+        let Some(shown) = &mut self.menu else { return };
+        shown.menu.work(touch.act, parameters);
+        if let Some(Act::Open(true)) = touch.act {
+            self.library = None;
         }
-        out
+        self.dirty |= touch.act.is_some();
     }
 
-    pub fn place_on(&self, index: usize, [x, y]: [f32; 2]) -> [f32; 2] {
+    /// The share across and up a control of the open page a point `[x, y]` of the board lies.
+    fn place_on(&self, index: usize, [x, y]: [f32; 2]) -> [f32; 2] {
         let [left, bottom, right, top] = self.menu_rects().into_iter().find(|&(press, _)| press == Press::Control(index)).map_or([0.0, 0.0, 1.0, 1.0], |(_, rect)| rect);
-        [((x - left) / (right - left)).clamp(0.0, 1.0), ((y - bottom) / (top - bottom)).clamp(0.0, 1.0)]
+        [(x - left) / (right - left), (y - bottom) / (top - bottom)]
     }
 
-    /// The parameters the menu holds only while touched or open: a held button's or puppet's own and each open submenu's.
+    /// The parameters the menu holds only while touched or open.
     pub fn momentary(&self) -> Vec<String> {
-        let held = self.held.iter().map(|(_, control)| control.parameter.clone()).filter(|parameter| !parameter.is_empty());
-        held.chain(self.opened().into_iter().map(|(parameter, _)| parameter)).collect()
+        self.menu.as_ref().map_or_else(Vec::new, |shown| shown.menu.momentary())
     }
 
     #[cfg(test)]
     pub fn page_control(&self, index: usize) -> Option<&Control> {
-        self.menu_open()?.page().get(index)
+        self.menu_open()?.menu.page().get(index)
     }
 
-    /// Where on the board, in metres from its centre, a point `[share across, share up]` a control of the open page lies.
-    pub fn spot(&self, index: usize, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
-        let [left, bottom, right, top] = self.menu_rects().into_iter().find(|&(press, _)| press == Press::Control(index))?.1;
+    /// Where on the board, in metres from its centre, a point `[share across, share up]` a button lies.
+    pub fn spot(&self, press: Press, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let [left, bottom, right, top] = self.buttons().into_iter().find(|button| button.press == press)?.rect;
         Some([left + x * (right - left), bottom + y * (top - bottom)])
     }
 
@@ -274,9 +244,9 @@ impl Board {
     }
 
     pub fn set_values(&mut self, values: HashMap<String, f32>) {
-        if let Some(menu) = &mut self.menu {
-            if menu.values != values {
-                menu.values = values;
+        if let Some(shown) = &mut self.menu {
+            if shown.values != values {
+                shown.values = values;
                 self.dirty = true;
             }
         }
@@ -286,12 +256,12 @@ impl Board {
         ROWS + self.menu.is_some() as usize
     }
 
-    fn menu_open(&self) -> Option<&Menu> {
-        self.menu.as_ref().filter(|menu| menu.open)
+    fn menu_open(&self) -> Option<&Shown> {
+        self.menu.as_ref().filter(|shown| shown.menu.is_open())
     }
 
     fn menu_rects(&self) -> Vec<(Press, [f32; 4])> {
-        let Some(menu) = self.menu_open() else { return Vec::new() };
+        let Some(Shown { menu, .. }) = self.menu_open() else { return Vec::new() };
         let (left, right) = (-WIDTH / 2.0 + GAP, WIDTH / 2.0 - GAP);
         let half = (right - left - GAP) / 2.0;
         let mut top = self.height() / 2.0 - GAP - self.rows() as f32 * (ROW + GAP) - self.log_height();
@@ -302,7 +272,7 @@ impl Board {
             }
             top -= height + GAP;
         };
-        if !menu.path.is_empty() {
+        if !menu.path().is_empty() {
             row(ROW, &[(Press::Back, left, right)], &mut out);
         }
         let mut pending: Option<usize> = None;
@@ -319,14 +289,14 @@ impl Board {
         if let Some(last) = pending {
             row(ROW, &[(Press::Control(last), left, left + half)], &mut out);
         }
-        if menu.path.is_empty() {
+        if menu.path().is_empty() {
             row(ROW, &[(Press::Defaults, left, right)], &mut out);
         }
         out
     }
 
     fn menu_height(&self) -> f32 {
-        let Some(menu) = self.menu_open() else { return 0.0 };
+        let Some(Shown { menu, .. }) = self.menu_open() else { return 0.0 };
         let pad = PAD_ROWS as f32 * ROW + (PAD_ROWS - 1) as f32 * GAP;
         let paired = menu.page().iter().filter(|control| !matches!(control.kind, Kind::Radial | Kind::TwoAxis | Kind::FourAxis)).count();
         let heights = ROW + GAP
@@ -447,28 +417,25 @@ impl Board {
     pub fn touch(&mut self, tip: Option<Vec3>) -> Touch {
         let crossing = self.contact.crossing(tip);
         let press = crossing.and_then(|[x, y]| self.under(x, y));
-        let (mut slide, mut let_go) = (None, None);
-        match (self.held.take(), tip) {
-            (Some((index, control)), Some([x, y, z])) if z <= RELEASE && self.menu_open().is_some() => {
-                if control.kind != Kind::Button {
-                    slide = Some((control.clone(), self.place_on(index, [x, y])));
-                }
-                self.held = Some((index, control));
-            }
-            (held, _) => let_go = held.map(|(_, control)| control),
-        }
-        if let Some(Press::Control(index)) = press {
-            if let Some(control) = self.menu_open().and_then(|menu| menu.page().get(index)).filter(|control| matches!(control.kind, Kind::Button | Kind::Radial | Kind::TwoAxis | Kind::FourAxis)) {
-                self.held = Some((index, control.clone()));
-            }
-        }
+        let held = self.menu.as_ref().and_then(|shown| shown.menu.held());
+        let act = match (held, tip) {
+            (Some(index), Some([x, y, z])) if z <= RELEASE && self.menu_open().is_some() => Some(Act::Slide(self.place_on(index, [x, y]))),
+            (Some(_), _) => Some(Act::LetGo),
+            (None, _) => match press {
+                Some(Press::Menu) => Some(Act::Open(self.menu_open().is_none())),
+                Some(Press::Back) => Some(Act::Back),
+                Some(Press::Defaults) => Some(Act::Defaults),
+                Some(Press::Control(index)) => crossing.map(|crossing| Act::Press(index, self.place_on(index, crossing))),
+                _ => None,
+            },
+        };
         let marker = marker_at([WIDTH, self.height()], tip);
         let hover = marker.filter(|_| self.contact.armed).and_then(|[x, y, _]| self.under(x, y));
         if hover != self.hover {
             self.hover = hover;
             self.dirty = true;
         }
-        Touch { crossing, press, marker, slide, let_go }
+        Touch { crossing, press, marker, act }
     }
 
     fn under(&self, x: f32, y: f32) -> Option<Press> {
@@ -515,12 +482,12 @@ impl Board {
                     continue;
                 }
                 Press::Control(index) => {
-                    let menu = self.menu_open().expect("a control shows only with the menu open");
-                    let control = &menu.page()[index];
+                    let shown = self.menu_open().expect("a control shows only with the menu open");
+                    let control = &shown.menu.page()[index];
                     let [left, top, right, bottom] = area;
-                    let icon = control.icon.map(|icon| &menu.icons[icon]).filter(|icon| icon.height <= ROW_PIXELS && 2 * icon.width <= right - left);
+                    let icon = control.icon.map(|icon| &shown.icons[icon]).filter(|icon| icon.height <= ROW_PIXELS && 2 * icon.width <= right - left);
                     let inset = icon.map_or(0, |icon| icon.width + (ROW_PIXELS - icon.height) / 2);
-                    self.draw_control(&mut image, area, inset, control, &menu.values, &menu.strips);
+                    self.draw_control(&mut image, area, inset, control, &shown.values, &shown.strips);
                     if let Some(icon) = icon {
                         let margin = (ROW_PIXELS - icon.height) / 2;
                         image.over([left + margin, top + margin.min(bottom - top - icon.height)], [icon.width, icon.height], &icon.rgba);
@@ -562,12 +529,11 @@ impl Board {
     }
 
     fn draw_control(&self, image: &mut Canvas, area: [u32; 4], inset: u32, control: &Control, values: &HashMap<String, f32>, strips: &HashMap<String, Vec<[u8; 4]>>) {
-        let value = |name: &str| values.get(name).copied().unwrap_or(0.0);
+        let (on, [x, y]) = menu::standing(control, |name| values.get(name).copied().unwrap_or(0.0));
         let [left, top, right, bottom] = area;
         let labelled = [left + inset, top, right, bottom];
         match control.kind {
             Kind::Toggle | Kind::Button => {
-                let on = !control.parameter.is_empty() && value(&control.parameter) == control.value;
                 image.fill(area, if on { ACTIVE } else { BUTTON });
                 image.small_label(labelled, &control.name);
             }
@@ -577,39 +543,30 @@ impl Board {
             }
             Kind::Radial => {
                 image.fill(area, BUTTON);
-                let parameter = control.axes.first().map_or("", String::as_str);
-                let fill = value(parameter).clamp(0.0, 1.0);
-                match strips.get(parameter).filter(|strip| !strip.is_empty()) {
+                match control.axes.first().and_then(|parameter| strips.get(parameter)).filter(|strip| !strip.is_empty()) {
                     Some(strip) => {
                         let band = top + (bottom - top) * 3 / 5;
                         for x in left..right {
                             let share = (x - left) as f32 / (right - left) as f32;
                             image.fill([x, band, x + 1, bottom], strip[((share * strip.len() as f32) as usize).min(strip.len() - 1)]);
                         }
-                        let at = (left + ((right - left) as f32 * fill).round() as u32).clamp(left + 1, right - 2);
+                        let at = (left + ((right - left) as f32 * x).round() as u32).clamp(left + 1, right - 2);
                         image.fill([at - 1, top, at + 2, bottom], BACKGROUND);
                         image.fill([at, top, at + 1, bottom], INK);
                         image.small_label([labelled[0], top, right, band], &control.name);
                     }
                     None => {
-                        image.fill([left, top, left + ((right - left) as f32 * fill).round() as u32, bottom], ACTIVE);
+                        image.fill([left, top, left + ((right - left) as f32 * x).round() as u32, bottom], ACTIVE);
                         image.small_label(labelled, &control.name);
                     }
                 }
             }
             Kind::TwoAxis | Kind::FourAxis => {
                 image.fill(area, BUTTON);
-                let [x, y] = match control.kind {
-                    Kind::TwoAxis => [(value(control.axes.first().map_or("", String::as_str)) + 1.0) / 2.0, (value(control.axes.get(1).map_or("", String::as_str)) + 1.0) / 2.0],
-                    _ => {
-                        let axis = |at: usize| value(control.axes.get(at).map_or("", String::as_str));
-                        [(1.0 + axis(1) - axis(3)) / 2.0, (1.0 + axis(0) - axis(2)) / 2.0]
-                    }
-                };
                 let (cx, cy) = ((right - left) / 2 + left, (bottom - top) / 2 + top);
                 image.fill([cx, top, cx + 1, bottom], BACKGROUND);
                 image.fill([left, cy, right, cy + 1], BACKGROUND);
-                let dot = [left + ((right - left) as f32 * x.clamp(0.0, 1.0)) as u32, bottom - ((bottom - top) as f32 * y.clamp(0.0, 1.0)) as u32];
+                let dot = [left + ((right - left) as f32 * x) as u32, bottom - ((bottom - top) as f32 * y) as u32];
                 image.fill([dot[0].saturating_sub(BORDER).max(left), dot[1].saturating_sub(BORDER).max(top), (dot[0] + BORDER).min(right), (dot[1] + BORDER).min(bottom)], ACTIVE);
                 image.small_label([left + inset, top, right, top + ROW_PIXELS], &control.name);
             }
@@ -1318,7 +1275,10 @@ mod tests {
         assert_eq!(board.control(0).map(|control| control.name), Some("Coat".to_owned()));
         assert!(board.buttons().iter().any(|button| button.press == Press::Back));
         assert!(board.buttons().iter().all(|button| button.press != Press::Defaults));
-        board.back();
+        let [x, y] = centre(&board, Press::Back);
+        for depth in [0.05, 0.0] {
+            worked(&mut board, &mut Values::default(), Some([x, y, depth]));
+        }
         assert_eq!(board.control(0).map(|control| control.name), Some("Hat".to_owned()));
     }
 
@@ -1334,63 +1294,87 @@ mod tests {
         assert_eq!(pixel(&board, &image.pixels, left + 0.001, (bottom + top) / 2.0), BUTTON, "an unset radial shows no fill");
     }
 
+    /// Parameters each at 0 until set.
+    #[derive(Default)]
+    struct Values(HashMap<String, f32>);
+
+    impl Parameters for Values {
+        fn get(&self, name: &str) -> f32 {
+            self.0.get(name).copied().unwrap_or(0.0)
+        }
+
+        fn set(&mut self, name: &str, value: f32) {
+            self.0.insert(name.to_owned(), value);
+        }
+
+        fn reset(&mut self) {
+            self.0.clear();
+        }
+    }
+
+    /// The tip at `tip`, worked into `values` as the host works it.
+    fn worked(board: &mut Board, values: &mut Values, tip: Option<Vec3>) -> Touch {
+        let touch = board.touch(tip);
+        board.work(&touch, values);
+        touch
+    }
+
+    fn opened(controls: Vec<Control>) -> Board {
+        let mut board = Board::new(1, 0);
+        board.wear(Some((controls, Vec::new(), HashMap::new())), HashMap::new());
+        board.toggle_menu();
+        board
+    }
+
     #[test]
     fn a_held_slider_follows_the_tip_until_it_draws_back() {
-        let mut board = Board::new(1, 0);
-        board.wear(Some((menu(), Vec::new(), HashMap::new())), HashMap::new());
-        board.toggle_menu();
+        let (mut board, mut values) = (opened(menu()), Values::default());
         let [left, bottom, right, top] = rect_of(&board, Press::Control(1));
         let along = |share: f32| left + share * (right - left);
         let y = (bottom + top) / 2.0;
-        assert!(board.touch(Some([along(0.25), y, 0.05])).slide.is_none());
-        let pressed = board.touch(Some([along(0.25), y, 0.0]));
-        assert_eq!(pressed.press, Some(Press::Control(1)));
-        for share in [0.3, 0.5, 0.75, 1.2] {
-            let held = board.touch(Some([along(share), y, -0.01]));
-            let (control, [x, _]) = held.slide.expect("the held slider follows the tip");
-            assert_eq!(control.name, "Colour");
-            assert!((x - share.min(1.0)).abs() < 1e-4, "{x} at {share}");
-            assert!(held.press.is_none() && held.let_go.is_none());
+        assert_eq!(worked(&mut board, &mut values, Some([along(0.25), y, 0.05])).act, None);
+        assert_eq!(worked(&mut board, &mut values, Some([along(0.25), y, 0.0])).press, Some(Press::Control(1)));
+        for share in [0.25, 0.3, 0.5, 0.75, 1.2] {
+            let held = worked(&mut board, &mut values, Some([along(share), y, -0.01]));
+            assert!((values.get("Hue") - share.min(1.0)).abs() < 1e-4, "{} at {share}", values.get("Hue"));
+            assert_eq!(held.press, None);
         }
-        assert!(board.touch(Some([along(0.6), y + 0.05, 0.015])).slide.is_some(), "slipping off the bar while still through the face keeps the hold");
-        let back = board.touch(Some([along(0.6), y, 0.03]));
-        assert!(back.slide.is_none());
-        assert_eq!(back.let_go.map(|control| control.name), Some("Colour".to_owned()));
-        assert!(board.touch(Some([along(0.6), y, 0.0])).slide.is_none(), "after drawing back nothing is held");
+        worked(&mut board, &mut values, Some([along(0.6), y + 0.05, 0.015]));
+        assert!((values.get("Hue") - 0.6).abs() < 1e-4, "slipping off the bar while still through the face keeps the hold");
+        assert_eq!(worked(&mut board, &mut values, Some([along(0.4), y, 0.03])).act, Some(Act::LetGo));
+        assert_eq!(worked(&mut board, &mut values, Some([along(0.4), y, 0.015])).act, None, "after drawing back nothing is held");
+        assert!((values.get("Hue") - 0.6).abs() < 1e-4, "and its value stays");
     }
 
     #[test]
     fn a_toggle_is_never_held() {
-        let mut board = Board::new(1, 0);
-        board.wear(Some((menu(), Vec::new(), HashMap::new())), HashMap::new());
-        board.toggle_menu();
+        let (mut board, mut values) = (opened(menu()), Values::default());
         let [x, y] = centre(&board, Press::Control(0));
-        board.touch(Some([x, y, 0.05]));
-        assert_eq!(board.touch(Some([x, y, 0.0])).press, Some(Press::Control(0)));
-        let after = board.touch(Some([x + 0.01, y, -0.01]));
-        assert!(after.slide.is_none() && after.let_go.is_none());
+        worked(&mut board, &mut values, Some([x, y, 0.05]));
+        worked(&mut board, &mut values, Some([x, y, 0.0]));
+        assert_eq!(worked(&mut board, &mut values, Some([x + 0.01, y, -0.01])).act, None);
+        assert_eq!(values.get("Hat"), 1.0);
     }
 
     #[test]
     fn a_button_is_held_while_the_tip_stays_through_the_face_and_lets_go_on_drawing_back() {
-        let control = |name: &str, kind: Kind, parameter: &str, value: f32| Control { name: name.to_owned(), kind, parameter: parameter.to_owned(), value, axes: Vec::new(), controls: Vec::new(), icon: None };
-        let mut board = Board::new(1, 0);
-        board.wear(Some((vec![control("Wave", Kind::Button, "Wave", 1.0)], Vec::new(), HashMap::new())), HashMap::new());
-        board.toggle_menu();
+        let wave = Control { name: "Wave".to_owned(), kind: Kind::Button, parameter: "Wave".to_owned(), value: 1.0, axes: Vec::new(), controls: Vec::new(), icon: None };
+        let (mut board, mut values) = (opened(vec![wave]), Values::default());
         let [x, y] = centre(&board, Press::Control(0));
-        board.touch(Some([x, y, 0.05]));
-        assert_eq!(board.touch(Some([x, y, 0.0])).press, Some(Press::Control(0)));
+        worked(&mut board, &mut values, Some([x, y, 0.05]));
+        worked(&mut board, &mut values, Some([x, y, 0.0]));
         for _ in 0..90 {
-            let held = board.touch(Some([x + 0.003, y, -0.005]));
-            assert!(held.press.is_none() && held.slide.is_none() && held.let_go.is_none(), "a held button neither slides nor lets go");
+            worked(&mut board, &mut values, Some([x + 0.003, y, -0.005]));
+            assert_eq!(values.get("Wave"), 1.0);
         }
-        assert_eq!(board.touch(Some([x, y, 0.03])).let_go.map(|control| control.name), Some("Wave".to_owned()));
-        assert!(board.touch(Some([x, y, 0.05])).let_go.is_none(), "it lets go once");
-        board.touch(Some([x, y, 0.05]));
-        board.touch(Some([x, y, 0.0]));
-        assert_eq!(board.momentary(), ["Wave"]);
+        assert_eq!(worked(&mut board, &mut values, Some([x, y, 0.03])).act, Some(Act::LetGo));
+        assert_eq!(values.get("Wave"), 0.0);
+        assert_eq!(worked(&mut board, &mut values, Some([x, y, 0.05])).act, None, "it lets go once");
+        worked(&mut board, &mut values, Some([x, y, 0.0]));
+        assert_eq!((values.get("Wave"), board.momentary()), (1.0, vec!["Wave".to_owned()]));
         board.reset();
-        assert_eq!(board.touch(None).let_go.map(|control| control.name), Some("Wave".to_owned()), "a board reset mid-hold still lets go");
+        worked(&mut board, &mut values, None);
+        assert_eq!(values.get("Wave"), 0.0, "a board reset mid-hold still lets go");
         assert!(board.momentary().is_empty());
     }
 
@@ -1399,20 +1383,28 @@ mod tests {
         let control = |name: &str, kind: Kind, parameter: &str, value: f32, controls: Vec<Control>| Control { name: name.to_owned(), kind, parameter: parameter.to_owned(), value, axes: Vec::new(), controls, icon: None };
         let inner = control("Inner", Kind::Submenu, "Deeper", 3.0, vec![control("Hat", Kind::Toggle, "Hat", 1.0, Vec::new())]);
         let outer = control("Outer", Kind::Submenu, "InOuter", 1.0, vec![inner, control("Plain", Kind::Submenu, "", 1.0, Vec::new())]);
-        let mut board = Board::new(1, 0);
-        board.wear(Some((vec![outer], Vec::new(), HashMap::new())), HashMap::new());
-        assert!(board.opened().is_empty(), "a closed menu opens nothing");
-        board.toggle_menu();
-        assert!(board.opened().is_empty());
-        board.control(0);
-        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0)]);
-        board.control(0);
-        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0), ("Deeper".to_owned(), 3.0)]);
-        board.back();
-        board.control(1);
-        assert_eq!(board.opened(), [("InOuter".to_owned(), 1.0)], "a submenu with no parameter sets none");
-        board.toggle_menu();
-        assert!(board.opened().is_empty(), "closing the menu closes its submenus");
+        let (mut menu, mut values) = (menu::Menu::new(vec![outer]), Values::default());
+        let mut work = |act: Act| {
+            menu.work(Some(act), &mut values);
+            [values.get("InOuter"), values.get("Deeper")]
+        };
+        assert_eq!(work(Act::Press(0, [0.5; 2])), [0.0, 0.0], "a closed menu opens nothing");
+        assert_eq!(work(Act::Open(true)), [0.0, 0.0]);
+        assert_eq!(work(Act::Press(0, [0.5; 2])), [1.0, 0.0]);
+        assert_eq!(work(Act::Press(0, [0.5; 2])), [1.0, 3.0]);
+        assert_eq!(work(Act::Back), [1.0, 0.0]);
+        assert_eq!(work(Act::Press(1, [0.5; 2])), [1.0, 0.0], "a submenu with no parameter sets none");
+        assert_eq!(work(Act::Open(false)), [0.0, 0.0], "closing the menu closes its submenus");
+    }
+
+    #[test]
+    fn a_second_press_lets_go_of_the_first() {
+        let button = |name: &str| Control { name: name.to_owned(), kind: Kind::Button, parameter: name.to_owned(), value: 1.0, axes: Vec::new(), controls: Vec::new(), icon: None };
+        let (mut menu, mut values) = (menu::Menu::new(vec![button("Wave"), button("Bow")]), Values::default());
+        for act in [Act::Open(true), Act::Press(0, [0.5; 2]), Act::Press(1, [0.5; 2])] {
+            menu.work(Some(act), &mut values);
+        }
+        assert_eq!([values.get("Wave"), values.get("Bow")], [0.0, 1.0]);
     }
 
     #[test]

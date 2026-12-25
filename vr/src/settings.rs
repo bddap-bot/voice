@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::vrm::expressions::{Configuration, Control, Kind, Parameters};
+use crate::vrm::expressions::Configuration;
 
 pub struct Settings {
     file: std::path::PathBuf,
@@ -46,25 +46,11 @@ impl Settings {
     }
 }
 
-pub fn shown(controls: &[Control], controller: &dyn Parameters) -> HashMap<String, f32> {
-    let mut out = HashMap::new();
-    for control in controls {
-        match control.kind {
-            Kind::Submenu => out.extend(shown(&control.controls, controller)),
-            Kind::Button => {}
-            _ => {
-                for name in std::iter::once(&control.parameter).chain(&control.axes).filter(|name| !name.is_empty()) {
-                    out.insert(name.clone(), controller.get(name));
-                }
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu::shown;
+    use crate::vrm::expressions::{Control, Kind, Parameters};
 
     struct Values(HashMap<String, f32>);
 
@@ -75,6 +61,10 @@ mod tests {
 
         fn set(&mut self, name: &str, value: f32) {
             self.0.insert(name.to_owned(), value);
+        }
+
+        fn reset(&mut self) {
+            self.0.clear();
         }
     }
 

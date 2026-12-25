@@ -62,8 +62,8 @@ test('each part of what the page shows is in its own place in the row', async (t
   Object.assign(runtime.faces, { blink: 0.75 });
   runtime.show(0.125);
   assert.deepEqual(row.slice(0, 11), [0.125, 0.5, 14, 0.75, 1, 2, 3, 1, 4, 5, 6]);
-  assert.deepEqual(row.slice(15, 19), [...new Float32Array(quarter)], 'the spine is the second bone');
-  assert.deepEqual(row.slice(11 + 4 * figure.bones.length), [0.75], 'its faces follow the bones');
+  assert.deepEqual(row.slice(19, 23), [...new Float32Array(quarter)], 'the spine is the second bone');
+  assert.deepEqual(row.slice(15 + 4 * figure.bones.length), [0.75], 'its faces follow the bones');
 });
 
 test('a file that holds no figure is refused with why', async () => {
@@ -137,4 +137,15 @@ test('the feet anchor the figure through sitting and standing while its hips mov
   advance(5);
   assert.ok(spread.feet < 1e-3, `the feet part from their place by ${spread.feet}`);
   assert.ok(spread.hips[1] - spread.hips[0] > 0.3, `the hips sink: ${spread.hips}`);
+});
+
+test("a touch on the menu lasts a frame at least, and only a drag's last place counts", async (t) => {
+  const figure = await Figure.read(module, file);
+  const { runtime, load } = runtimeOf(figure);
+  await load(t);
+  const rows = [];
+  t.mock.method(figure, 'step', (row) => { rows.push([...row.slice(11, 15)]); });
+  for (const act of [{ kind: 'open' }, { kind: 'press', index: 3, at: [0.25, 0.5] }, { kind: 'slide', at: [0.5, 0.5] }, { kind: 'slide', at: [0.75, 1] }, { kind: 'let-go' }]) runtime.touchMenu(act);
+  for (let frame = 0; frame < 5; frame++) runtime.show(1 / 60);
+  assert.deepEqual(rows, [[1, 0, 0.5, 0.5], [5, 3, 0.25, 0.5], [6, 0, 0.75, 1], [7, 0, 0.5, 0.5], [0, 0, 0, 0]]);
 });

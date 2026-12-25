@@ -7,6 +7,7 @@ use glam::{Mat4, Quat, Vec3};
 use crate::builtins;
 use crate::evaluated::{Evaluated, Inputs, Unbuilt};
 use crate::gaze::Gaze;
+use crate::menu::Act;
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::material_records::Looks;
 use crate::vrm::particles::Particles;
@@ -66,17 +67,33 @@ pub struct Acting<'a> {
 }
 
 /// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, the eyelids, where the figure
-/// looks, whether its hips are placed and where, each bone's rotation (zeros for one left alone) and each face's weight.
+/// looks, whether its hips are placed and where, what a touch does to its menu (see `act`), each bone's rotation (zeros for one left alone) and each face's weight.
 pub struct Row<'a>(pub &'a [f32]);
 
 impl<'a> Row<'a> {
     const LOOK: usize = 4;
     const HIPS: usize = 7;
-    const ROTATIONS: usize = 11;
+    const ACT: usize = 11;
+    const ROTATIONS: usize = 15;
     const FACES: usize = Row::ROTATIONS + 4 * Bone::COUNT;
 
     pub fn width(faces: usize) -> usize {
         Row::FACES + faces
+    }
+
+    /// Which act, the index of the control it presses, and its place on it.
+    pub fn act(&self) -> Option<Act> {
+        let [act, index, x, y] = self.0[Row::ACT..Row::ROTATIONS] else { unreachable!("an act is four values") };
+        match act as u32 {
+            1 => Some(Act::Open(true)),
+            2 => Some(Act::Open(false)),
+            3 => Some(Act::Back),
+            4 => Some(Act::Defaults),
+            5 => Some(Act::Press(index as usize, [x, y])),
+            6 => Some(Act::Slide([x, y])),
+            7 => Some(Act::LetGo),
+            _ => None,
+        }
     }
 
     /// Steps `mover`, standing at the origin, whose faces are named `faces`, as `Mover::step` returns it.

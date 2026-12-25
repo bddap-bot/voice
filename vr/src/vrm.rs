@@ -263,7 +263,7 @@ pub struct Model {
     skins: Vec<Skin>,
     pub materials: Vec<Material>,
     pub images: Vec<Image>,
-    humanoid: Bones<usize>,
+    pub humanoid: Bones<usize>,
     /// Each face's blendshape binds by name: mesh, morph target and weight.
     expressions: HashMap<String, Vec<(usize, usize, f32)>>,
     /// The expressions the file names beyond the VRM presets, as it orders them.
@@ -382,6 +382,12 @@ impl Weights {
     }
 }
 
+impl Weights {
+    pub fn values(&self) -> &[f32] {
+        &self.values
+    }
+}
+
 impl Default for Weights {
     fn default() -> Weights {
         Weights::new([])
@@ -426,6 +432,11 @@ pub struct Bone(u8);
 
 impl Bone {
     pub const HIPS: Bone = Bone(0);
+    pub const COUNT: usize = BONES.len();
+
+    pub fn all() -> impl Iterator<Item = Bone> {
+        (0..BONES.len()).map(|at| Bone(at as u8))
+    }
 
     pub fn named(name: &str) -> Option<Bone> {
         BONES.iter().position(|&bone| bone == name).map(|at| Bone(at as u8))
@@ -1189,7 +1200,7 @@ impl Model {
             _ => None,
         };
         let spreads = object && extensions[SPREAD].is_object();
-        let controls = exporter.filter(|avatar| !avatar.menu.controls.is_empty()).map(|avatar| menu_records::read(&avatar.menu, crate::board::ROW_PIXELS, &|texture| {
+        let controls = exporter.filter(|avatar| !avatar.menu.controls.is_empty()).map(|avatar| menu_records::read(&avatar.menu, &|texture| {
             document.texture_image(&Value::from(texture)).and_then(|image| document.image(image).map_err(|error| tracing::warn!("a menu icon: {error}")).ok())
         }));
         let (looks, styles) = match &exported {
@@ -1354,9 +1365,9 @@ impl Model {
         let standing = model.pose_spread(&model.standing(), 0.0);
         let mut pose = standing.clone();
         let mut hidden = HashSet::new();
-        for _ in 0..crate::SETTLE {
+        for _ in 0..crate::mover::SETTLE {
             pose.clone_from(&standing);
-            core.step(&model, &mut pose, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::DELTA, &mut hidden);
+            core.step(&model, &mut pose, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::mover::DELTA, &mut hidden);
         }
         let posed: HashSet<usize> = core.posed().iter().copied().collect();
         for (at, node) in model.nodes.iter_mut().enumerate() {
@@ -1399,6 +1410,13 @@ impl Model {
     /// The expressions the figure's file names beyond the VRM presets.
     pub fn own_expressions(&self) -> Vec<String> {
         self.own.clone()
+    }
+
+    /// The faces it draws of its own by name.
+    pub fn faces(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.expressions.keys().cloned().collect();
+        names.sort();
+        names
     }
 
     /// Whether it draws faces of its own by name: a figure imported from a VRM file, whose moods, blink and mouth are its expressions.
@@ -1444,7 +1462,7 @@ impl Model {
         }
     }
 
-    /// Turns the eyes `yaw` degrees toward the figure's left and `pitch` degrees up through the look-at range maps, the up map for an upward gaze as the maps are named (three-vrm's bone applier swaps them).
+    /// Turns the eyes `yaw` degrees toward the figure's left and `pitch` degrees up through the look-at range maps, the up map for an upward gaze as the maps are named.
     pub fn turn_eyes(&self, pose: &mut Pose, yaw: f32, pitch: f32) {
         let look = &self.look_at;
         let vertical = if pitch >= 0.0 { -look.up.map(pitch) } else { look.down.map(-pitch) };
@@ -2903,9 +2921,9 @@ pub mod tests {
         let mut core = core.unwrap().build().unwrap();
         let standing = file.pose_spread(&file.standing(), 0.0);
         let (mut drawn, mut hidden) = (standing.clone(), HashSet::new());
-        for _ in 0..crate::SETTLE {
+        for _ in 0..crate::mover::SETTLE {
             drawn.clone_from(&standing);
-            core.step(&file, &mut drawn, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::DELTA, &mut hidden);
+            core.step(&file, &mut drawn, Mat4::IDENTITY, &[], crate::evaluated::Inputs::default(), crate::mover::DELTA, &mut hidden);
         }
         let model = Model::standing_drawn(&bytes).unwrap();
         let (rest, at_file) = (model.rest(), file.rest());

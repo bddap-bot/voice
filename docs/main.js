@@ -52,6 +52,7 @@ let puppetCatalog;
 let puppetLoadTail = Promise.resolve();
 let puppetEpoch = 0;
 let puppetRequest;
+let puppetAsked;
 let puppetLoading = false;
 let puppetMotions;
 let puppetActive;
@@ -277,6 +278,7 @@ function resetPuppetConnection(error = new Error('connection replaced'), clearAp
     $('puppet-choice').replaceChildren();
     $('puppet-credit').textContent = '';
   }
+  puppetAsked = puppetActive;
   puppetChannel.fail(error);
   syncPuppetUi();
 }
@@ -1426,10 +1428,14 @@ function showPuppet(id) {
   const epoch = puppetEpoch;
   const request = Symbol('puppet request');
   puppetRequest = request;
+  puppetAsked = id;
   puppetLoading = true;
   syncPuppetUi();
   const operation = puppetLoadTail.then(() => traceStages((span) => traces.add(span), 'avatar-load', { 'avatar.file': puppetCatalog?.avatars.find((item) => item.id === id)?.file ?? '', 'user_agent.original': navigator.userAgent }, (stage) => loadPuppet(id, epoch, request, stage))).catch((error) => {
-    throw puppetRequest === request ? error : new Error('puppet load replaced');
+    if (puppetRequest !== request) throw new Error('puppet load replaced');
+    // One a lost context fails is still asked for: it may fail before the loss is announced.
+    if (!puppetRuntime?.lost) puppetAsked = puppetActive;
+    throw error;
   });
   puppetLoadTail = operation.catch(() => {});
   return operation.finally(() => {
@@ -1444,7 +1450,7 @@ async function loadPuppet(id, epoch, request, stage) {
   if (!current()) throw new Error('puppet load replaced');
   const avatar = puppetCatalog.avatars.find((item) => item.id === id);
   if (!avatar) throw new Error('puppet is unavailable');
-  const puppetBytes = stage('bytes', () => puppetChannel.bytes(id, avatar.contentHash), (loaded) => ({ 'puppet.bytes': loaded.byteLength }));
+  const puppetBytes = stage('bytes', () => puppetChannel.avatarBytes(avatar), (loaded) => ({ 'puppet.bytes': loaded.byteLength }));
   const motions = clipMotions();
   const bytes = await puppetBytes;
   if (!current()) throw new Error('puppet load replaced');
@@ -1469,7 +1475,7 @@ async function loadPuppet(id, epoch, request, stage) {
 function clipMotions() {
   const motions = puppetMotions ??= puppetChannel.clips().then(async (catalog) => {
     const clips = [];
-    for (const entry of catalog.clips) clips.push(['fbx', 'motion'].includes(entry.format) ? { ...entry, format: 'motion', data: JSON.parse(dec.decode(await puppetChannel.motionBytes(entry))) } : { ...entry, data: await puppetChannel.clipBytes(entry) });
+    for (const entry of catalog.clips) clips.push({ action: entry.action, data: JSON.parse(dec.decode(await puppetChannel.motionBytes(entry))) });
     return clips;
   });
   motions.catch(() => { if (puppetMotions === motions) puppetMotions = undefined; });
@@ -1477,7 +1483,7 @@ function clipMotions() {
 }
 
 function reportPuppetError(error) {
-  if (connected && error.message !== 'puppet load replaced') setStatus(`puppet unavailable: ${error.message}`, 'err');
+  if (connected && error.message !== 'puppet load replaced' && !puppetRuntime?.lost) setStatus(`puppet unavailable: ${error.message}`, 'err');
 }
 
 async function loadPrivatePuppets() {
@@ -1541,6 +1547,13 @@ $('forget').addEventListener('click', async () => { listening = false; setMicrop
 navigator.mediaDevices?.addEventListener('devicechange', syncSpotter);
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') hiddenAt = performance.now(); syncScreenLock(); keepPage(); if (document.hidden) puppetRuntime?.pause(); else if (!$('conversation').classList.contains('hidden')) puppetRuntime?.start(); });
 window.addEventListener('beforeunload', () => puppetRuntime?.dispose());
+// A context takes the figure's textures with it, so none is active until one is loaded again: here once the context is
+// back, or by a reconnection.
+$('puppet').addEventListener('webglcontextlost', () => {
+  puppetActive = undefined;
+  syncPuppetUi();
+});
+$('puppet').addEventListener('webglcontextrestored', () => { if (puppetAsked && puppetCatalog) showPuppet(puppetAsked).catch(reportPuppetError); });
 // Not stopConversation: the hidden-page save already recorded Live as open, so a reload resumes it.
 window.addEventListener('pagehide', (event) => { if (!event.persisted && conversation) { sendFrame('cancel').catch(() => {}); sendUnrelayed(); } });
 if (location.hash === FORMER_ORIGIN_RETURN) { localStorage.setItem(FORMER_ORIGIN_CLEARED, '1'); history.replaceState(null, '', location.pathname + location.search); }

@@ -1,64 +1,37 @@
 use ash::vk::{self, Handle};
-use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
+use glam::{Mat4, Vec3};
 
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::vrm::particles::{Blend, Instance, Mode, Particles};
-use crate::vrm::look::{self, Features, Look, MaterialData, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH, MAPS};
-use crate::vrm::{Alpha, Cull, Model, OutlineWidth, Skinned, Vertex};
+use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, SystemDraw, Texels, ANISOTROPY, BASE, CUBES, MATCAPS, OUTLINE_WIDTH, SHADE};
+pub use crate::drawing::{Lights, PAGE_HEIGHT};
+use crate::vrm::look::{Look, Map, MaterialData};
+use crate::vrm::particles::{Blend, Instance, Particles};
+use crate::vrm::{Cull, Model, Skinned, Vertex};
 use crate::vulkan::{vk_error, Gpu};
 
 pub const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const RING: usize = 3;
 const NEAR: f32 = 0.01;
-pub const PAGE_HEIGHT: f32 = 2.7;
 const FAR: f32 = 10.0;
 /// Samples per pixel, resolved into the overlay's texture: one sample breaks outlines thinner than a texel into dots.
 const SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
 /// Pixels per radian a render with no headset is sized for: 2160 pixels across a 110° field.
 pub const OFF_HEADSET_DENSITY: f32 = 2160.0 / (110.0 * std::f32::consts::PI / 180.0);
-/// The widest anisotropic filtering the avatar's textures take: on the Frame 16x cost about 0.3 ms a frame more than 4x.
-const ANISOTROPY: f32 = 4.0;
 /// The closest a window is seen from: the puppet held up on the hand.
 pub const NEAREST: f32 = 0.35;
 
-/// A WGSL shader parsed and validated once, compiled to SPIR-V for each set of override constants it is used with.
-struct Shader {
-    module: naga::Module,
-    info: naga::valid::ModuleInfo,
-}
+const BINDINGS: &str = include_str!("../shaders/avatar.vulkan.wgsl");
+static AVATAR_SHADER: std::sync::LazyLock<std::sync::Arc<Shader>> = std::sync::LazyLock::new(|| std::sync::Arc::new(Lights::PAGE.shader(BINDINGS)));
+static PARTICLE_SHADER: std::sync::LazyLock<Shader> = std::sync::LazyLock::new(|| particle_shader(include_str!("../shaders/particles.vulkan.wgsl")));
 
-impl Shader {
-    fn parse(text: &str) -> Shader {
-        let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(text)));
-        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::PUSH_CONSTANT).validate(&module).unwrap_or_else(|error| panic!("{error:?}"));
-        Shader { module, info }
-    }
-
-    fn spirv(&self, stage: naga::ShaderStage, entry: &str, constants: &naga::back::PipelineConstants) -> Result<Vec<u32>, String> {
-        let (module, info) = naga::back::pipeline_constants::process_overrides(&self.module, &self.info, Some((stage, entry)), constants).map_err(|error| format!("{entry}: {error:?}"))?;
-        let options = naga::back::spv::Options { flags: naga::back::spv::Options::default().flags - naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE, ..Default::default() };
-        let pipeline = naga::back::spv::PipelineOptions { shader_stage: stage, entry_point: entry.into() };
-        naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| format!("{entry}: {error:?}"))
-    }
-}
-
-static AVATAR_SHADER: std::sync::LazyLock<std::sync::Arc<Shader>> = std::sync::LazyLock::new(|| std::sync::Arc::new(Lights::PAGE.shader()));
-static PARTICLE_SHADER: std::sync::LazyLock<Shader> = std::sync::LazyLock::new(|| Shader::parse(include_str!("../shaders/particles.wgsl")));
-
-/// The override constants a figure pipeline's shaders are compiled with.
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-struct Shading {
-    features: Features,
-    outline_unlit: bool,
-}
-
-impl Shading {
-    fn constants(self) -> naga::back::PipelineConstants {
-        self.features.constants().chain([("outline_unlit", self.outline_unlit as u8 as f64)]).map(|(name, value)| (name.to_owned(), value)).collect()
-    }
+fn spirv(shader: &Shader, stage: naga::ShaderStage, entry: &str, constants: &naga::back::PipelineConstants) -> Result<Vec<u32>, String> {
+    let (module, info) = shader.set(stage, entry, constants)?;
+    let options = naga::back::spv::Options { flags: naga::back::spv::Options::default().flags - naga::back::spv::WriterFlags::ADJUST_COORDINATE_SPACE, ..Default::default() };
+    let pipeline = naga::back::spv::PipelineOptions { shader_stage: stage, entry_point: entry.into() };
+    naga::back::spv::write_vec(&module, &info, &options, Some(&pipeline)).map_err(|error| format!("{entry}: {error:?}"))
 }
 
 #[repr(C)]
@@ -69,113 +42,7 @@ struct Push {
     eye: u32,
 }
 
-/// What a drawing reads that changes from frame to frame, kept out of its recorded commands so that a target whose
-/// draws are unchanged submits the commands it recorded before.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Frame {
-    eyes: [Eye; 2],
-    /// The rotation from the space the figure is placed in back to its model space, where a clear coat's fallback is
-    /// looked up.
-    model: [f32; 4],
-    outline_scale: f32,
-    /// Seconds the figure's expressions have run, wrapped at THEME_WRAP, which turns a theme colour's hue at its speed.
-    seconds: f32,
-    pad: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct Eye {
-    view_projection: [f32; 16],
-    camera: [f32; 3],
-    focal: f32,
-}
-
-/// The seconds a figure has shown wrap at this before the shader reads them as an f32, which past a day would step them
-/// too coarsely to turn a theme colour's hue; a whole turn at any speed in thousandths.
-const THEME_WRAP: f64 = 20_000.0;
-
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct ParticlePush {
-    view_projection: [f32; 16],
-    eye: [f32; 3],
-    now: f32,
-    right: [f32; 3],
-    system: u32,
-    up: [f32; 3],
-    focal: f32,
-}
-
-/// One particle system's values the shader reads, in `particles.wgsl`'s `System` layout.
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct SystemData {
-    emitter: [f32; 16],
-    tint: [f32; 4],
-    emission: [f32; 3],
-    cutoff: f32,
-    uv: [f32; 4],
-    pivot: [f32; 3],
-    length_scale: f32,
-    speed_ranges: [f32; 4],
-    velocity_scale: f32,
-    noise_frequency: f32,
-    damping: f32,
-    flags: u32,
-    mode: u32,
-    align: u32,
-    blend: u32,
-    max_size: f32,
-}
-
-/// The view's right and up axes in the space `view_projection` maps from, and its focal length up: a perspective's
-/// clip x runs along the view's right and its w against the view's forward.
-fn view_axes(view_projection: Mat4) -> (Vec3, Vec3, f32) {
-    let ahead = view_projection.row(3).truncate();
-    let back = -ahead.normalize();
-    let across = view_projection.row(0).truncate();
-    let right = (across - across.dot(back) * back).normalize();
-    let up = back.cross(right);
-    (right, up, view_projection.row(1).truncate().dot(up).abs() / ahead.length())
-}
-
-/// Where the eye whose view and projection make `view_projection` sits: the point every clip coordinate but depth
-/// leaves at zero.
-fn camera(view_projection: Mat4) -> Vec3 {
-    let rows = view_projection.transpose();
-    let solve = Mat3::from_cols(rows.x_axis.truncate(), rows.y_axis.truncate(), rows.w_axis.truncate()).transpose();
-    solve.inverse() * -Vec3::new(rows.x_axis.w, rows.y_axis.w, rows.w_axis.w)
-}
-
 const _: () = assert!(crate::audio::RATE == avatar_core::audio_link::RATE, "AudioLink's bins and time constants assume its rate");
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PipelineKey {
-    /// How it lays its colour over what is behind it, None to replace it.
-    blend: Option<(vk::BlendFactor, vk::BlendFactor)>,
-    cull: Cull,
-    depth_write: bool,
-    pass: Pass,
-    shading: Shading,
-}
-
-/// How a draw meets the depth buffer. A fragment shader that may discard is shaded before its depth test, and an
-/// opaque or alpha-tested surface that writes depth is shaded only where it is the nearest.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Pass {
-    /// Lays down the depth of what passes the alpha test, before anything is shaded.
-    Depth { cutout: bool },
-    /// Shades where the depth pass left this surface's own depth. An alpha-tested surface still discards here, where
-    /// another surface coplanar with its holes left that depth; with depth writes off a discard keeps the early test.
-    Equal { cutout: bool },
-    /// Shades whatever passes the depth test: a blended surface that discards none.
-    Shade,
-    /// Shades what passes the alpha test: an outline hull, a blended surface that discards, or an alpha-tested one that
-    /// writes no depth.
-    Cutout,
-}
 
 /// Texels across one eye's image of a window `width` metres wide seen from `distance` on a display of `density` pixels per radian: the compositor samples a window without mipmaps, so a denser image aliases.
 pub fn eye_texels(density: f32, width: f32, distance: f32) -> u32 {
@@ -227,22 +94,6 @@ impl Drawing {
         unsafe { self.gpu.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vk_error("vkWaitForFences"))?;
         Ok(self.texture)
     }
-}
-
-struct DrawCall {
-    first: u32,
-    count: u32,
-    set: vk::DescriptorSet,
-    depth: Option<vk::Pipeline>,
-    pipeline: vk::Pipeline,
-    material: u32,
-    outline: bool,
-    switched: Option<usize>,
-    slot: Option<(usize, usize)>,
-    /// Its place among the draws, which a run of blended ones of one queue shares: they draw farthest first.
-    run: usize,
-    /// Where a blended one is sorted from: a joint and a point it carries.
-    centre: Option<(u16, Vec3)>,
 }
 
 type Buffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
@@ -302,45 +153,6 @@ pub struct Renderer {
     particle_layout: vk::PipelineLayout,
     particle_pipelines: HashMap<Blend, vk::Pipeline>,
     shader: std::sync::Arc<Shader>,
-}
-
-#[derive(Clone, Copy)]
-pub struct Lights {
-    pub key_direction: Vec3,
-    pub key_color: Vec3,
-    pub rim_direction: Vec3,
-    pub rim_color: Vec3,
-    pub sky: Vec3,
-    pub ground: Vec3,
-    /// What Poiyomi's reflection and clear coat read from a fallback cube a material names none of, decoded.
-    pub unassigned_reflection: Vec3,
-    /// What Poiyomi's cube map reads from a cube a material names none of.
-    pub unassigned_cube_map: Vec4,
-}
-
-impl Lights {
-    pub const PAGE: Lights = Lights {
-        key_direction: Vec3::new(0.4685, 0.7496, 0.5622),
-        key_color: Vec3::new(0.987, 0.685, 0.514),
-        rim_direction: Vec3::new(-0.7276, 0.4851, -0.4851),
-        rim_color: Vec3::new(0.157, 0.200, 0.764),
-        sky: Vec3::new(0.596, 0.681, 0.859),
-        ground: Vec3::new(0.0064, 0.0048, 0.0106),
-        // Avatar Workshop's reference records them, in its probe scene as in every other, as `lighting.unassigned_cube`.
-        unassigned_reflection: Vec3::splat(0.216638029),
-        unassigned_cube_map: Vec4::new(0.216638029, 0.216638029, 0.216638029, 0.5019608),
-    };
-
-    fn shader(&self) -> Shader {
-        let constants: String = [("KEY_DIRECTION", self.key_direction), ("KEY_COLOR", self.key_color), ("RIM_DIRECTION", self.rim_direction), ("RIM_COLOR", self.rim_color), ("SKY", self.sky), ("GROUND", self.ground)]
-            .map(|(name, light)| format!("const {name} = vec3<f32>({:?}, {:?}, {:?});\n", light.x, light.y, light.z)).concat();
-        let (reflection, cube_map) = (self.unassigned_reflection, self.unassigned_cube_map);
-        let unassigned = format!(
-            "const UNASSIGNED_REFLECTION = vec3<f32>({:?}, {:?}, {:?});\nconst UNASSIGNED_CUBE_MAP = vec4<f32>({:?}, {:?}, {:?}, {:?});\n",
-            reflection.x, reflection.y, reflection.z, cube_map.x, cube_map.y, cube_map.z, cube_map.w
-        );
-        Shader::parse(&(constants + &unassigned + &look::declarations() + include_str!("../shaders/avatar.wgsl")))
-    }
 }
 
 /// The ratio between neighbouring densities. A window's texels move in whole steps, because each change of them
@@ -460,32 +272,18 @@ pub struct Appearance {
     vertices: Buffer,
     indices: Buffer,
     palette: Buffer,
-    joints: usize,
-    model: Quat,
     materials: Buffer,
     looks: Buffer,
-    data: Vec<(MaterialData, Look)>,
+    pub scene: Scene,
+    /// The scene's pipelines, by their places in its keys, and each material's set.
+    pipelines: Vec<vk::Pipeline>,
+    sets: Vec<vk::DescriptorSet>,
     rematerialed: Vec<usize>,
-    slots: HashMap<(usize, usize), usize>,
-    placed: Vec<Mat4>,
     /// AudioLink's texture, read by texel alone, so a buffer stands in for it, then whether a world sends it.
     audio_link: Buffer,
-    drawn: Vec<DrawCall>,
-    pub hidden: std::collections::HashSet<usize>,
-    /// Seconds the figure's expressions have run, which turns a theme colour's hue at its speed.
-    pub seconds: f64,
     /// The fence of the last frame drawn from these buffers, which `update` waits on before it rewrites them.
     drawing: std::cell::Cell<Option<vk::Fence>>,
     particles: Option<ParticleBuffers>,
-}
-
-/// Where a particle system's mesh and instances lie in its appearance's buffers.
-struct SystemDraw {
-    first: u32,
-    count: u32,
-    vertex_offset: i32,
-    instances: u64,
-    max: u32,
 }
 
 struct ParticleBuffers {
@@ -499,8 +297,8 @@ struct ParticleBuffers {
     /// A set for untextured materials, then one per image the materials name.
     sets: Vec<vk::DescriptorSet>,
     draws: Vec<SystemDraw>,
-    /// What the next frame draws: each system with a particle, solid ones first, by its set, blend and clock.
-    shown: Vec<(usize, vk::DescriptorSet, Blend, f32)>,
+    /// What the next frame draws.
+    shown: Vec<ShownSystem>,
     /// The map from the particles' world into the frame the figure is skinned into.
     space: Mat4,
 }
@@ -591,7 +389,7 @@ impl Renderer {
     }
 
     pub fn with_lights(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, lights: Lights) -> Result<Renderer, String> {
-        Renderer::shaded(gpu, eye, outline_scale, std::sync::Arc::new(lights.shader()))
+        Renderer::shaded(gpu, eye, outline_scale, std::sync::Arc::new(lights.shader(BINDINGS)))
     }
 
     fn shaded(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, shader: std::sync::Arc<Shader>) -> Result<Renderer, String> {
@@ -626,20 +424,18 @@ impl Renderer {
         let render_pass = unsafe { device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses), None) }.map_err(vk_error("vkCreateRenderPass"))?;
 
         let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
-        let bindings = [
-            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(both),
-            vk::DescriptorSetLayoutBinding::default().binding(3).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(both),
-            vk::DescriptorSetLayoutBinding::default().binding(4).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
-            vk::DescriptorSetLayoutBinding::default().binding(5).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(both),
-            vk::DescriptorSetLayoutBinding::default().binding(6).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(both),
-            vk::DescriptorSetLayoutBinding::default().binding(7).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(8).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(9).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(10).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
-            vk::DescriptorSetLayoutBinding::default().binding(11).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(MAPS as u32).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        let binding = |at: u32, kind: vk::DescriptorType, stages: vk::ShaderStageFlags| vk::DescriptorSetLayoutBinding::default().binding(at).descriptor_type(kind).descriptor_count(1).stage_flags(stages);
+        let fragment = vk::ShaderStageFlags::FRAGMENT;
+        let mut bindings = vec![
+            binding(2, vk::DescriptorType::SAMPLER, both),
+            binding(OUTLINE_WIDTH, vk::DescriptorType::SAMPLED_IMAGE, both),
+            binding(4, vk::DescriptorType::STORAGE_BUFFER, vk::ShaderStageFlags::VERTEX),
+            binding(5, vk::DescriptorType::STORAGE_BUFFER, both),
+            binding(6, vk::DescriptorType::STORAGE_BUFFER, both),
+            binding(7, vk::DescriptorType::STORAGE_BUFFER, fragment),
+            binding(10, vk::DescriptorType::SAMPLER, fragment),
         ];
+        bindings.extend([BASE, SHADE, MATCAPS, CUBES].into_iter().chain(Map::ALL.iter().map(|map| map.binding())).map(|at| binding(at, vk::DescriptorType::SAMPLED_IMAGE, fragment)));
         let set_layout = SetLayout::new(device, &bindings)?;
         let frame_layout = SetLayout::new(device, &[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(both)])?;
         let frame_sets = frame_layout.pool(device, RING as u32)?;
@@ -768,44 +564,14 @@ impl Renderer {
     }
 
     pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let looks = &model.looks;
-        let prepassed = |material: &crate::vrm::Material| material.alpha != Alpha::Blend && material.depth_write;
-        let key = |material: &crate::vrm::Material, outline: bool, depth: bool| {
-            let outline_unlit = outline && material.outline.as_ref().is_some_and(|outline| outline.layer.is_some() || outline.lighting_mix == 0.0);
-            let features = match material.features {
-                _ if depth && material.alpha == Alpha::Opaque => Features::default(),
-                features if depth => features.covering(),
-                // A layer is tinted by the adjusted albedo under its decals.
-                features if outline_unlit => Features { adjust: features.adjust, decals: features.decals, ..features.covering() },
-                features => features,
-            };
-            PipelineKey {
-                blend: (material.alpha == Alpha::Blend).then(|| (blend_factor(material.blend.0), blend_factor(material.blend.1))),
-                cull: if outline { Cull::Front } else { material.cull },
-                depth_write: material.depth_write,
-                shading: Shading { features, outline_unlit },
-                pass: match (outline, depth) {
-                    (true, _) => Pass::Cutout,
-                    (false, true) => Pass::Depth { cutout: material.alpha == Alpha::Cutout },
-                    (false, false) if prepassed(material) => Pass::Equal { cutout: material.alpha == Alpha::Cutout },
-                    (false, false) if material.discards => Pass::Cutout,
-                    (false, false) => Pass::Shade,
-                },
-            }
-        };
-        let keys: Vec<PipelineKey> = skinned.draws.iter().flat_map(|draw| {
-            let material = &model.materials[draw.material];
-            [Some(key(material, false, false)), prepassed(material).then(|| key(material, false, true)), material.outline.as_ref().map(|_| key(material, true, false))]
-        }).flatten().filter(|key| !self.pipelines.contains_key(key)).collect();
-        self.pipelines(&keys)?;
+        let scene = Scene::new(model, skinned);
+        self.pipelines(&scene.keys)?;
 
         let gpu = &self.gpu;
         let device = &gpu.device;
         let set_count = model.materials.len() as u32;
         let descriptors = self.set_layout.pool(device, set_count)?;
-        let joints = skinned.joints();
-        let data: Vec<(MaterialData, Look)> = model.materials.iter().map(|material| (material_data(material), *material.look)).collect();
-        let (material_data, look_data): (Vec<_>, Vec<_>) = data.iter().copied().unzip();
+        let (material_data, look_data): (Vec<_>, Vec<_>) = scene.data.iter().copied().unzip();
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut appearance = Appearance {
             id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -814,150 +580,62 @@ impl Renderer {
             textures: Vec::new(),
             vertices: upload(gpu, bytes_of(&skinned.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?,
             indices: upload(gpu, bytes_of(&skinned.indices), vk::BufferUsageFlags::INDEX_BUFFER)?,
-            palette: gpu.host_buffer((joints.max(1) * std::mem::size_of::<Mat4>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            joints,
-            model: Quat::IDENTITY,
+            palette: gpu.host_buffer((scene.palette.len().max(1) * std::mem::size_of::<Mat4>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?,
             materials: upload(gpu, bytes_of(&material_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
             looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            data,
+            pipelines: scene.keys.iter().map(|key| self.pipelines[key]).collect(),
+            sets: Vec::new(),
             rematerialed: Vec::new(),
-            slots: model.slots(),
-            placed: vec![Mat4::IDENTITY; joints],
+            scene,
             audio_link: upload(gpu, &[0; (avatar_core::audio_link::TEXELS + 1) * 4], vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            drawn: Vec::new(),
-            hidden: model.hidden_at_rest(),
-            seconds: 0.0,
             drawing: Default::default(),
             particles: None,
         };
-        for image in &model.images {
-            appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, FORMAT)?);
+        for picture in pictures(model)? {
+            appearance.textures.push(texture(gpu, &picture)?);
         }
-        let maps = appearance.textures.len();
-        for crate::vrm::material_records::MapImage { image, srgb } in &looks.images {
-            appearance.textures.push(texture(gpu, image.width, image.height, &image.rgba, if *srgb { FORMAT } else { vk::Format::R8G8B8A8_UNORM })?);
-        }
-        let matcaps = appearance.textures.len();
-        appearance.textures.push(match &looks.matcaps[..] {
-            [] => layered(gpu, 1, 1, 1, &[255; 4], FORMAT, vk::ImageViewType::TYPE_2D_ARRAY, true)?,
-            layers => layered(gpu, layers[0].width, layers[0].height, layers.len() as u32, &layers.iter().flat_map(|layer| layer.rgba.iter().copied()).collect::<Vec<_>>(), FORMAT, vk::ImageViewType::TYPE_2D_ARRAY, true)?,
-        });
-        let cubes_texture = {
-            let cubes = &looks.cubes[..];
-            let (width, height) = (FALLBACK_WIDTH, FALLBACK_LEVELS * FALLBACK_LEVEL_HEIGHT);
-            if cubes.iter().any(|cube| (cube.width, cube.height) != (width, height) || cube.rgba.len() != (4 * width * height) as usize) {
-                return Err(format!("a cube is not {width}x{height}"));
-            }
-            // RGBM's multiplier differs between neighbouring texels, so it is decoded before the sampler filters it.
-            let halves: Vec<[u16; 4]> = cubes.iter().flat_map(|cube| cube.rgba.chunks_exact(4)).map(|texel| {
-                let range = texel[3] as f32 / 255.0 * FALLBACK_RANGE;
-                [half(texel[0] as f32 / 255.0 * range), half(texel[1] as f32 / 255.0 * range), half(texel[2] as f32 / 255.0 * range), half(1.0)]
-            }).collect();
-            appearance.textures.push(match cubes {
-                [] => layered(gpu, 1, 1, 1, &[0; 8], vk::Format::R16G16B16A16_SFLOAT, vk::ImageViewType::TYPE_2D_ARRAY, false)?,
-                cubes => layered(gpu, width, height, cubes.len() as u32, bytes_of(&halves), vk::Format::R16G16B16A16_SFLOAT, vk::ImageViewType::TYPE_2D_ARRAY, false)?,
-            });
-            appearance.textures.len() - 1
-        };
-        let white = appearance.textures.len();
-        appearance.textures.push(texture(gpu, 1, 1, &[255; 4], FORMAT)?);
         let layouts = vec![self.set_layout.layout; model.materials.len()];
         let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
         for (material, &set) in model.materials.iter().zip(&sets) {
-            let view = |texture: usize| vk::DescriptorImageInfo::default().image_view(appearance.textures[texture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
-            let outline = material.outline.as_ref().and_then(|outline| outline.layer.map(|layer| maps + layer).or(outline.width_image));
-            let [base, shade, width] = [material.base_image, material.shade_image, outline].map(|image| [view(image.unwrap_or(white))]);
-            let (matcap, cubes) = ([view(matcaps)], [view(cubes_texture)]);
-            let own = material.maps.map(|map| view(map.map_or(white, |map| maps + map)));
+            let views: Vec<(u32, [vk::DescriptorImageInfo; 1])> = textures(model, material).into_iter().map(|(binding, picture)| (binding, [vk::DescriptorImageInfo::default().image_view(appearance.textures[picture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])).collect();
             let [sampler, edge_sampler] = [self.sampler, self.edge_sampler].map(|sampler| [vk::DescriptorImageInfo::default().sampler(sampler)]);
             let [palette, materials, looks, audio_link] = [&appearance.palette, &appearance.materials, &appearance.looks, &appearance.audio_link].map(|buffer| [vk::DescriptorBufferInfo::default().buffer(buffer.0).range(vk::WHOLE_SIZE)]);
             let to = |binding: u32, kind: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(kind);
-            let writes = [
-                to(0, vk::DescriptorType::SAMPLED_IMAGE).image_info(&base),
-                to(1, vk::DescriptorType::SAMPLED_IMAGE).image_info(&shade),
+            let mut writes = vec![
                 to(2, vk::DescriptorType::SAMPLER).image_info(&sampler),
-                to(3, vk::DescriptorType::SAMPLED_IMAGE).image_info(&width),
                 to(4, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&palette),
                 to(5, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&materials),
                 to(6, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&looks),
                 to(7, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
-                to(8, vk::DescriptorType::SAMPLED_IMAGE).image_info(&matcap),
-                to(9, vk::DescriptorType::SAMPLED_IMAGE).image_info(&cubes),
                 to(10, vk::DescriptorType::SAMPLER).image_info(&edge_sampler),
-                to(11, vk::DescriptorType::SAMPLED_IMAGE).image_info(&own),
             ];
+            writes.extend(views.iter().map(|(binding, view)| to(*binding, vk::DescriptorType::SAMPLED_IMAGE).image_info(view)));
             unsafe { device.update_descriptor_sets(&writes, &[]) };
         }
-        let mut sorting = None;
-        let mut run = 0;
-        appearance.drawn = skinned
-            .draws
-            .iter()
-            .flat_map(|draw| {
-                let queue = draw.centre.map(|_| model.materials[draw.material].queue);
-                run += (queue.is_none() || queue != sorting) as usize;
-                sorting = queue;
-                let material = &model.materials[draw.material];
-                let call = |outline: bool| DrawCall {
-                    first: draw.first,
-                    count: draw.count,
-                    set: sets[draw.material],
-                    depth: (!outline && prepassed(material)).then(|| self.pipelines[&key(material, false, true)]),
-                    pipeline: self.pipelines[&key(material, outline, false)],
-                    material: draw.material as u32,
-                    outline,
-                    switched: draw.switched,
-                    slot: draw.slot,
-                    run,
-                    centre: draw.centre,
-                };
-                [Some(call(false)), material.outline.as_ref().map(|_| call(true))]
-            })
-            .flatten()
-            .collect();
+        appearance.sets = sets;
         if !model.particles.systems.is_empty() {
             let blends: Vec<Blend> = model.particles.systems.iter().flat_map(|system| system.renderer.materials.iter().map(|material| material.blend)).filter(|blend| !self.particle_pipelines.contains_key(blend)).collect();
             self.particle_pipelines(&blends)?;
-            appearance.particles = Some(self.particle_buffers(model, &mut appearance.textures)?);
+            appearance.particles = Some(self.particle_buffers(&model.particles, &mut appearance.textures)?);
         }
         Ok(appearance)
     }
 
-    fn particle_buffers(&self, model: &Model, textures: &mut Vec<Texture>) -> Result<ParticleBuffers, String> {
+    fn particle_buffers(&self, definition: &crate::vrm::particles::Definition, textures: &mut Vec<Texture>) -> Result<ParticleBuffers, String> {
         let gpu = &self.gpu;
         let device = &gpu.device;
-        let definition = &model.particles;
-        let mut vertices: Vec<[f32; 5]> = vec![[-0.5, 0.5, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 1.0, 0.0], [0.5, -0.5, 0.0, 1.0, 1.0], [-0.5, -0.5, 0.0, 0.0, 1.0]];
-        let mut indices: Vec<u32> = vec![0, 1, 2, 0, 2, 3];
-        let mut meshes = Vec::new();
-        for mesh in &definition.meshes {
-            meshes.push((indices.len() as u32, mesh.indices.len() as u32, vertices.len() as i32));
-            vertices.extend(mesh.positions.iter().zip(&mesh.uvs).map(|(p, uv)| [p.x, p.y, p.z, uv.x, uv.y]));
-            indices.extend(&mesh.indices);
-        }
-        let mut instances = 0u64;
-        let draws: Vec<SystemDraw> = definition.systems.iter().map(|system| {
-            let (first, count, vertex_offset) = match system.renderer.mode {
-                Mode::Mesh(mesh) => meshes[mesh],
-                _ => (0, 6, 0),
-            };
-            let draw = SystemDraw { first, count, vertex_offset, instances, max: system.max as u32 };
-            instances += (system.max * std::mem::size_of::<Instance>()) as u64;
-            draw
-        }).collect();
-        let curves: Vec<[f32; 4]> = definition.systems.iter().flat_map(|system| system.curves()).collect();
-        let unborn: Vec<Instance> = definition.systems.iter().flat_map(|system| vec![crate::vrm::particles::EMPTY; system.max]).collect();
+        let ParticleMeshes { vertices, indices, instances, curves, draws } = ParticleMeshes::new(definition);
         let first_texture = textures.len();
-        textures.push(texture(gpu, 1, 1, &[255; 4], FORMAT)?);
+        textures.push(texture(gpu, &Picture::white())?);
         for image in &definition.images {
-            textures.push(texture(gpu, image.width, image.height, &image.rgba, FORMAT)?);
+            textures.push(texture(gpu, &Picture::of(image, Texels::Srgb))?);
         }
         let set_count = 1 + definition.images.len() as u32;
         let none = (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut());
         let mut buffers = ParticleBuffers { gpu: gpu.clone(), vertices: none, indices: none, instances: none, systems: none, curves: none, descriptors: vk::DescriptorPool::null(), sets: Vec::new(), draws, shown: Vec::new(), space: Mat4::IDENTITY };
         buffers.vertices = upload(gpu, bytes_of(&vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
         buffers.indices = upload(gpu, bytes_of(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
-        buffers.instances = upload(gpu, bytes_of(&unborn), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        buffers.instances = upload(gpu, bytes_of(&instances), vk::BufferUsageFlags::VERTEX_BUFFER)?;
         buffers.systems = gpu.host_buffer((definition.systems.len() * std::mem::size_of::<SystemData>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
         buffers.curves = upload(gpu, bytes_of(&curves), vk::BufferUsageFlags::STORAGE_BUFFER)?;
         buffers.descriptors = self.particle_set_layout.pool(device, set_count)?;
@@ -987,7 +665,7 @@ impl Renderer {
         }
         let gpu = self.gpu.clone();
         let no_constants = naga::back::PipelineConstants::default();
-        let (vertex, fragment) = (Module::new(&gpu.device, &PARTICLE_SHADER.spirv(naga::ShaderStage::Vertex, "vertex", &no_constants)?)?, Module::new(&gpu.device, &PARTICLE_SHADER.spirv(naga::ShaderStage::Fragment, "fragment", &no_constants)?)?);
+        let (vertex, fragment) = (Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Vertex, "vertex", &no_constants)?)?, Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Fragment, "fragment", &no_constants)?)?);
         let bindings = [
             vk::VertexInputBindingDescription::default().binding(0).stride(20).input_rate(vk::VertexInputRate::VERTEX),
             vk::VertexInputBindingDescription::default().binding(1).stride(std::mem::size_of::<Instance>() as u32).input_rate(vk::VertexInputRate::INSTANCE),
@@ -1003,26 +681,11 @@ impl Renderer {
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex.module).name(c"vertex"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment.module).name(c"fragment"),
         ];
-        use vk::BlendFactor as F;
         for &blend in blends {
             if self.particle_pipelines.contains_key(&blend) {
                 continue;
             }
-            let ([color_from, color_to], [alpha_from, alpha_to]) = match blend {
-                Blend::Opaque | Blend::Cutout => ([F::ONE, F::ZERO], [F::ONE, F::ZERO]),
-                Blend::Alpha | Blend::Premultiplied => ([F::ONE, F::ONE_MINUS_SRC_ALPHA], [F::ONE, F::ONE_MINUS_SRC_ALPHA]),
-                Blend::Add => ([F::ONE, F::ONE], [F::ONE, F::ONE]),
-                Blend::Multiply => ([F::DST_COLOR, F::ZERO], [F::ZERO, F::ONE]),
-            };
-            let attachment = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(!blend.solid())
-                .src_color_blend_factor(color_from)
-                .dst_color_blend_factor(color_to)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(alpha_from)
-                .dst_alpha_blend_factor(alpha_to)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::RGBA)];
+            let attachment = [blending(particle_blends(blend))];
             let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
             let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(blend.solid()).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
             let pipeline = self.pipeline(self.particle_layout, &stages, &input, &raster, &depth, &color)?;
@@ -1035,21 +698,17 @@ impl Renderer {
     /// whatever fails after.
     fn pipelines(&mut self, keys: &[PipelineKey]) -> Result<(), String> {
         let gpu = self.gpu.clone();
-        let vertex = |key: &PipelineKey| (naga::ShaderStage::Vertex, c"vertex", Shading { features: Features { normal: key.shading.features.normal, ..Features::default() }, outline_unlit: false });
-        let shader = |key: &PipelineKey| {
-            let entry = match key.pass {
-                Pass::Depth { cutout: false } => return None,
-                Pass::Depth { cutout: true } => c"depth",
-                Pass::Equal { cutout: false } | Pass::Shade => c"fragment",
-                Pass::Equal { cutout: true } | Pass::Cutout => c"cutout",
-            };
-            Some((naga::ShaderStage::Fragment, entry, key.shading))
-        };
+        let vertex = |key: &PipelineKey| (naga::ShaderStage::Vertex, c"vertex", key.vertex());
+        let shader = |key: &PipelineKey| key.fragment().map(|entry| (naga::ShaderStage::Fragment, match entry {
+            "depth" => c"depth",
+            "cutout" => c"cutout",
+            _ => c"fragment",
+        }, key.shading));
         let mut modules = HashMap::new();
-        for key in keys {
+        for key in keys.iter().filter(|key| !self.pipelines.contains_key(key)) {
             for (stage, entry, shading) in std::iter::once(vertex(key)).chain(shader(key)) {
                 if let std::collections::hash_map::Entry::Vacant(unmade) = modules.entry((entry, shading)) {
-                    unmade.insert(Module::new(&gpu.device, &self.shader.spirv(stage, entry.to_str().unwrap(), &shading.constants())?)?);
+                    unmade.insert(Module::new(&gpu.device, &spirv(&self.shader, stage, entry.to_str().unwrap(), &shading.constants())?)?);
                 }
             }
         }
@@ -1073,26 +732,13 @@ impl Renderer {
                 Cull::Front => vk::CullModeFlags::FRONT,
             };
             let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(cull).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
-            let (compare, write) = match key.pass {
-                Pass::Equal { .. } => (vk::CompareOp::EQUAL, false),
-                _ => (vk::CompareOp::LESS_OR_EQUAL, key.depth_write),
-            };
+            let (equal, write) = key.depth();
+            let compare = if equal { vk::CompareOp::EQUAL } else { vk::CompareOp::LESS_OR_EQUAL };
             let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(write).depth_compare_op(compare);
-            let (from, to) = key.blend.unwrap_or((vk::BlendFactor::ONE, vk::BlendFactor::ZERO));
-            // The image holds how much of what is behind the figure it hides: only a surface that dims it hides more.
-            let (alpha_from, alpha_to) = match to {
-                vk::BlendFactor::ONE_MINUS_SRC_ALPHA | vk::BlendFactor::ONE_MINUS_SRC_COLOR => (vk::BlendFactor::ONE, vk::BlendFactor::ONE_MINUS_SRC_ALPHA),
-                _ => (vk::BlendFactor::ZERO, vk::BlendFactor::ONE),
-            };
-            let attachment = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(key.blend.is_some())
-                .src_color_blend_factor(from)
-                .dst_color_blend_factor(to)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(alpha_from)
-                .dst_alpha_blend_factor(alpha_to)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(if matches!(key.pass, Pass::Depth { .. }) { vk::ColorComponentFlags::empty() } else { vk::ColorComponentFlags::RGBA })];
+            let attachment = [match key.colors() {
+                true => blending(key.blends()),
+                false => vk::PipelineColorBlendAttachmentState::default(),
+            }];
             let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
             let stage = |stage: vk::ShaderStageFlags, entry: &'static std::ffi::CStr, shading: Shading| vk::PipelineShaderStageCreateInfo::default().stage(stage).module(modules[&(entry, shading)].module).name(entry);
             let (_, entry, shading) = vertex(&key);
@@ -1183,23 +829,18 @@ impl Renderer {
         self.time_drawing(self.next)?;
         let [width, height] = self.eye;
         assert!(texels <= width && texels <= height, "{texels} texels per eye overflow the {width}x{height} target");
-        let mut frame = Frame { model: appearance.model.to_array(), outline_scale: self.outline_scale, seconds: (appearance.seconds % THEME_WRAP) as f32, ..Frame::default() };
-        for (side, projection) in eyes.iter().enumerate() {
-            let Some(projection) = projection else { continue };
-            let view_projection = *projection * space;
-            frame.eyes[side] = Eye { view_projection: view_projection.to_cols_array(), camera: camera(view_projection).to_array(), focal: projection.y_axis.y };
-        }
+        let frame = appearance.scene.frame(eyes, space, self.outline_scale);
         let target = &mut self.targets[self.next];
         unsafe { (target.frame.2 as *mut Frame).write(frame) };
         // Particles are drawn from push constants that change every frame, so a figure showing any records anew.
         let particles = appearance.particles.as_ref().is_some_and(|particles| !particles.shown.is_empty());
         let camera = eyes.iter().flatten().map(|&projection| camera(projection * space)).sum::<Vec3>() / eyes.iter().flatten().count().max(1) as f32;
-        let draws = appearance.draws(camera);
+        let draws: Vec<(&DrawCall, vk::Pipeline)> = appearance.scene.draws(camera).into_iter().map(|(drawn, pipeline)| (drawn, appearance.pipelines[pipeline])).collect();
         let recording = &mut self.recording;
         recording.clear();
         recording.extend([appearance.id, texels as u64, eyes[0].is_some() as u64 | (eyes[1].is_some() as u64) << 1]);
         for (drawn, pipeline) in &draws {
-            recording.extend([pipeline.as_raw(), drawn.set.as_raw(), drawn.material as u64 | (drawn.outline as u64) << 32, drawn.first as u64 | (drawn.count as u64) << 32]);
+            recording.extend([pipeline.as_raw(), appearance.sets[drawn.material].as_raw(), drawn.material as u64 | (drawn.outline as u64) << 32, drawn.first as u64 | (drawn.count as u64) << 32]);
         }
         if particles || target.recorded != *recording {
             target.recorded.clear();
@@ -1248,26 +889,25 @@ impl Renderer {
                     device.cmd_bind_vertex_buffers(target.commands, 0, &[appearance.vertices.0], &[0]);
                     device.cmd_bind_index_buffer(target.commands, appearance.indices.0, 0, vk::IndexType::UINT32);
                     for &(drawn, pipeline) in draws {
-                        let push = Push { material: drawn.material, outline: drawn.outline as u32, eye: side as u32 };
+                        let push = Push { material: drawn.material as u32, outline: drawn.outline as u32, eye: side as u32 };
                         let bytes = std::slice::from_raw_parts(&push as *const Push as *const u8, std::mem::size_of::<Push>());
                         device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[drawn.set, target.set], &[]);
+                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[appearance.sets[drawn.material], target.set], &[]);
                         device.cmd_push_constants(target.commands, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                         device.cmd_draw_indexed(target.commands, drawn.count, 1, drawn.first, 0, 0);
                     }
                     let Some(particles) = &appearance.particles else { continue };
                     let view_projection = *projection * space * particles.space;
-                    let (right, up, focal) = view_axes(view_projection);
                     device.cmd_bind_index_buffer(target.commands, particles.indices.0, 0, vk::IndexType::UINT32);
-                    for &(system, set, blend, now) in &particles.shown {
-                        let draw = &particles.draws[system];
-                        let push = ParticlePush { view_projection: view_projection.to_cols_array(), eye: camera(view_projection).to_array(), now, right: right.to_array(), system: system as u32, up: up.to_array(), focal };
+                    for shown in &particles.shown {
+                        let draw = &particles.draws[shown.system];
+                        let push = shown.push(view_projection);
                         let bytes = std::slice::from_raw_parts(&push as *const ParticlePush as *const u8, std::mem::size_of::<ParticlePush>());
-                        device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_pipelines[&blend]);
-                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_layout, 0, &[set], &[]);
+                        device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_pipelines[&shown.blend]);
+                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_layout, 0, &[particles.sets[shown.image.map_or(0, |image| image + 1)]], &[]);
                         device.cmd_push_constants(target.commands, self.particle_layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
-                        device.cmd_bind_vertex_buffers(target.commands, 0, &[particles.vertices.0, particles.instances.0], &[0, draw.instances]);
-                        device.cmd_draw_indexed(target.commands, draw.count, draw.max, draw.first, draw.vertex_offset, 0);
+                        device.cmd_bind_vertex_buffers(target.commands, 0, &[particles.vertices.0, particles.instances.0], &[0, (draw.instances * std::mem::size_of::<Instance>()) as u64]);
+                        device.cmd_draw_indexed(target.commands, draw.count, draw.max as u32, draw.first, 0, 0);
                     }
                 }
             }
@@ -1289,27 +929,6 @@ impl Renderer {
     }
 }
 
-/// `value`, finite and not negative, as the nearest half float, infinity past its range.
-fn half(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let exponent = (bits >> 23) as i32 - 127 + 15;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent >= 31 {
-        0x7c00
-    } else if exponent > 0 {
-        (((exponent as u32) << 10 | mantissa >> 13) + (mantissa >> 12 & 1)) as u16
-    } else if exponent >= -10 {
-        let shifted = (mantissa | 0x80_0000) >> (1 - exponent);
-        ((shifted + 0x1000) >> 13) as u16
-    } else {
-        0
-    }
-}
-
-fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
-    unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
-}
-
 fn blend_factor(factor: avatar_core::model::BlendFactor) -> vk::BlendFactor {
     use avatar_core::model::BlendFactor::*;
     match factor {
@@ -1327,37 +946,15 @@ fn blend_factor(factor: avatar_core::model::BlendFactor) -> vk::BlendFactor {
     }
 }
 
-fn material_data(material: &crate::vrm::Material) -> MaterialData {
-    let outline = material.outline.as_ref();
-    MaterialData {
-        base: material.base,
-        shade: material.shade,
-        blend: (material.alpha == Alpha::Blend) as u8 as f32,
-        shading_shift: material.shading_shift,
-        shading_toony: material.shading_toony,
-        cutoff: if material.alpha == Alpha::Opaque { 0.0 } else { material.cutoff },
-        equalization: material.equalization,
-        outline_color: outline.map_or([0.0; 3], |outline| outline.color),
-        outline_lighting_mix: outline.map_or(0.0, |outline| outline.lighting_mix),
-        outline_width: outline.map_or(0.0, |outline| outline.factor),
-        outline_screen: outline.is_some_and(|outline| outline.width == OutlineWidth::Screen) as u8 as f32,
-        outline_layered: outline.is_some_and(|outline| outline.layer.is_some()) as u8 as f32,
-        outline_tint: outline.map_or(0.0, |outline| outline.tint),
-        alpha_add: material.alpha_add,
-        ..MaterialData::default()
-    }
+/// A colour attachment blended by `factors`, the colour's source and destination then the alpha's, or replaced.
+fn blending(factors: Option<[avatar_core::model::BlendFactor; 4]>) -> vk::PipelineColorBlendAttachmentState {
+    let state = vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA);
+    let Some(factors) = factors else { return state };
+    let [from, to, alpha_from, alpha_to] = factors.map(blend_factor);
+    state.blend_enable(true).src_color_blend_factor(from).dst_color_blend_factor(to).color_blend_op(vk::BlendOp::ADD).src_alpha_blend_factor(alpha_from).dst_alpha_blend_factor(alpha_to).alpha_blend_op(vk::BlendOp::ADD)
 }
 
 impl Appearance {
-    /// What is drawn, in order: the depth of the solid surfaces, then every surface, the blended ones of each queue
-    /// farthest from `camera` first.
-    fn draws(&self, camera: Vec3) -> Vec<(&DrawCall, vk::Pipeline)> {
-        let mut shown: Vec<&DrawCall> = self.drawn.iter().filter(|drawn| drawn.switched.is_none_or(|node| !self.hidden.contains(&node)) && drawn.slot.is_none_or(|slot| self.slots.get(&slot) == Some(&(drawn.material as usize)))).collect();
-        // A float that is not negative sorts as its bits do.
-        shown.sort_by_cached_key(|drawn| (drawn.run, drawn.centre.map(|(joint, at)| std::cmp::Reverse(self.placed[joint as usize].transform_point3(at).distance_squared(camera).to_bits()))));
-        shown.iter().filter_map(|drawn| Some((*drawn, drawn.depth?))).chain(shown.iter().map(|drawn| (*drawn, drawn.pipeline))).collect()
-    }
-
     fn settled(&self) {
         if let Some(fence) = self.drawing.take() {
             unsafe { self.gpu.device.wait_for_fences(&[fence], true, u64::MAX) }.expect("vkWaitForFences");
@@ -1365,13 +962,11 @@ impl Appearance {
     }
 
     pub fn update(&mut self, skinned: &Skinned, worlds: &[Mat4], placement: Mat4, changed: &[u32]) {
-        self.model = placement.to_scale_rotation_translation().1.inverse();
         self.settled();
-        // Sorting reads the palette back, which the mapped memory is slow at.
-        skinned.write_palette(worlds, placement, &mut self.placed);
-        unsafe { std::ptr::copy_nonoverlapping(self.placed.as_ptr(), self.palette.2 as *mut Mat4, self.joints) };
+        self.scene.place(skinned, worlds, placement);
+        unsafe { std::ptr::copy_nonoverlapping(self.scene.palette.as_ptr(), self.palette.2 as *mut Mat4, self.scene.palette.len()) };
         for index in self.rematerialed.drain(..) {
-            let (material, look) = self.data[index];
+            let (material, look) = self.scene.data[index];
             unsafe {
                 (self.materials.2 as *mut MaterialData).add(index).write(material);
                 (self.looks.2 as *mut Look).add(index).write(look);
@@ -1400,16 +995,7 @@ impl Appearance {
 impl Appearance {
     /// Draws the figure's materials as its clips move and fill them from the next frame on.
     pub fn rematerial(&mut self, shown: &mut crate::evaluated::Shown) {
-        for at in std::mem::take(&mut shown.moved) {
-            let (index, material) = &shown.materials[at];
-            let data = (material_data(material), *material.look);
-            let written = &mut self.data[*index];
-            if *written != data {
-                *written = data;
-                self.rematerialed.push(*index);
-            }
-        }
-        self.slots.extend(&shown.slots);
+        self.rematerialed.extend(self.scene.rematerial(shown));
     }
 
     /// Writes the particles born or cleared since the last call and each system's state now; `skin` places the figure
@@ -1419,41 +1005,9 @@ impl Appearance {
         let Some(buffers) = &mut self.particles else { return };
         let instances = buffers.instances.2;
         let draws = &buffers.draws;
-        particles.written(|system, slot, instance| unsafe { (instances.add(draws[system].instances as usize) as *mut Instance).add(slot).write(*instance) });
-        let mut shown = Vec::new();
-        for at in 0..particles.len() {
-            let system = particles.system(at);
-            // A system that draws nothing, one without a material among them, needs no data on the GPU.
-            if !system.renderer.draw {
-                continue;
-            }
-            let material = particles.material(at);
-            let renderer = &system.renderer;
-            let data = SystemData {
-                emitter: particles.emitter(at).to_cols_array(),
-                tint: material.color.to_array(),
-                emission: material.emission.to_array(),
-                cutoff: if material.blend == Blend::Cutout { material.cutoff } else { 0.0 },
-                uv: material.uv,
-                pivot: renderer.pivot.to_array(),
-                length_scale: renderer.length,
-                speed_ranges: system.speed_ranges(),
-                velocity_scale: renderer.velocity_scale,
-                noise_frequency: system.noise_frequency(),
-                damping: system.damping(),
-                flags: system.flags() | if material.untinted { crate::vrm::particles::UNTINTED } else { 0 },
-                mode: match renderer.mode { Mode::Billboard => 0, Mode::Stretched => 1, Mode::Horizontal => 2, Mode::Vertical => 3, Mode::Mesh(_) => 4 },
-                align: renderer.align as u32,
-                blend: material.blend as u32,
-                max_size: renderer.max_size,
-            };
-            unsafe { (buffers.systems.2 as *mut SystemData).add(at).write(data) };
-            if particles.shown(at) {
-                shown.push((at, buffers.sets[material.image.map_or(0, |image| image + 1)], material.blend, particles.now(at)));
-            }
-        }
-        shown.sort_by_key(|&(_, _, blend, _)| !blend.solid());
-        buffers.shown = shown;
+        particles.written(|system, slot, instance| unsafe { (instances as *mut Instance).add(draws[system].instances + slot).write(*instance) });
+        let systems = buffers.systems.2 as *mut SystemData;
+        buffers.shown = particle_systems(particles, |at, data| unsafe { systems.add(at).write(data) });
         buffers.space = skin * particles.to_model();
     }
 }
@@ -1518,11 +1072,14 @@ fn null_texture() -> Texture {
     Texture { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() }
 }
 
-fn texture(gpu: &Gpu, width: u32, height: u32, rgba: &[u8], format: vk::Format) -> Result<Texture, String> {
-    layered(gpu, width, height, 1, rgba, format, vk::ImageViewType::TYPE_2D, true)
-}
-
-fn layered(gpu: &Gpu, width: u32, height: u32, layers: u32, texels: &[u8], format: vk::Format, view: vk::ImageViewType, mipped: bool) -> Result<Texture, String> {
+fn texture(gpu: &Gpu, &Picture { width, height, layers, kind, array, ref texels }: &Picture) -> Result<Texture, String> {
+    let format = match kind {
+        Texels::Srgb => FORMAT,
+        Texels::Linear => vk::Format::R8G8B8A8_UNORM,
+        Texels::Half => vk::Format::R16G16B16A16_SFLOAT,
+    };
+    let mipped = kind != Texels::Half;
+    let view = if array { vk::ImageViewType::TYPE_2D_ARRAY } else { vk::ImageViewType::TYPE_2D };
     let device = &gpu.device;
     let levels = if mipped { 32 - width.max(height).leading_zeros() } else { 1 };
     let (image, memory) = gpu.image(
@@ -1571,6 +1128,9 @@ fn layered(gpu: &Gpu, width: u32, height: u32, layers: u32, texels: &[u8], forma
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrm::look::{self, Features, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
+    use crate::vrm::Alpha;
+    use glam::{Quat, Vec4};
     use crate::vrm::look::{Brdf, BrdfForm, Coat, ColorBlend, CubeMap, Decal, Dissolve, Emission, Hue, LilRim, Lighting, Look, Map, Matcap, Multilayer, Rim, Shadow, Theme};
     use crate::vrm::material_records::MapImage;
     use crate::vrm::tests::{figure, Version};
@@ -1966,7 +1526,7 @@ mod tests {
             let skinned = model.skinned().unwrap();
             let mut renderer = Renderer::shaded(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT, view.shader.clone()).unwrap();
             let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-            appearance.seconds = view.seconds;
+            appearance.scene.seconds = view.seconds;
             let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT)) * Mat4::from_quat(view.turn);
             appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
             if let Some(heard) = view.heard {
@@ -2876,7 +2436,7 @@ mod tests {
         let metal = surface(brdf([1.0, 1.0, 1.0, 0.0], white));
         close(metal.drawn(), [unassigned, 0.0, 0.0], "a smooth red metal reflects the unassigned cube in red alone");
         let dark = Lights { unassigned_reflection: Vec3::ZERO, ..Lights::PAGE };
-        close(metal.seen(&View { shader: std::sync::Arc::new(dark.shader()), ..View::default() })[0], [0.0; 3], "and reflects the unassigned cube the lights hand it");
+        close(metal.seen(&View { shader: std::sync::Arc::new(dark.shader(BINDINGS)), ..View::default() })[0], [0.0; 3], "and reflects the unassigned cube the lights hand it");
         close(metal.mapped(Map::Brdf, [255, 255, 128, 255], false).drawn(), [unassigned * 128.0 / 255.0 + lit(0) * (1.0 - 128.0 / 255.0), 0.0, 0.0], "its map scales its reflection, which gives back the light it does not take");
         let reflected = 0.04 * unassigned;
         let kept = |mirror: f32| [lit(0) * 0.96 + mirror, mirror, mirror];
@@ -2948,18 +2508,15 @@ mod tests {
         close(laid([64; 3], whole(ColorBlend::Multiply)).drawn(), std::array::from_fn(|k| grey[k] * (1.0 + ([x, y, z][k] - 1.0) * w)), "or multiplied by it");
         close(laid([64; 3], whole(ColorBlend::Add)).drawn(), std::array::from_fn(|k| grey[k] + [x, y, z][k] * w), "or it added");
         let unlaid = Lights { unassigned_cube_map: Vec4::new(1.0, 1.0, 1.0, 0.0), ..Lights::PAGE };
-        close(laid([64; 3], whole(ColorBlend::Replace)).seen(&View { shader: std::sync::Arc::new(unlaid.shader()), ..View::default() })[0], grey, "at the alpha the lights hand it");
+        close(laid([64; 3], whole(ColorBlend::Replace)).seen(&View { shader: std::sync::Arc::new(unlaid.shader(BINDINGS)), ..View::default() })[0], grey, "at the alpha the lights hand it");
         close(laid([64; 3], CubeMap { amount: 1.0, cube: 0, ..layer }).mapped(Map::Masks, [0, 255, 255, 255], false).drawn(), grey, "where its mask covers none it is not laid");
     }
 
     #[test]
     fn every_figure_entry_compiles_with_every_feature_and_with_none() {
-        let every = Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true };
-        let lightings = [Lighting::Lit, Lighting::Flat, Lighting::Multilayer, Lighting::ToonStandard, Lighting::Ramp, Lighting::Lambert];
-        let shadings = lightings.into_iter().flat_map(|lighting| [Features { lighting, ..Features::default() }, Features { lighting, ..every }]).map(|features| Shading { features, outline_unlit: false }).chain([Shading { features: every.covering(), outline_unlit: true }]);
-        for shading in shadings {
+        for shading in Shading::every() {
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Fragment, "depth"), (naga::ShaderStage::Fragment, "fragment"), (naga::ShaderStage::Fragment, "cutout")] {
-                AVATAR_SHADER.spirv(stage, entry, &shading.constants()).unwrap();
+                spirv(&AVATAR_SHADER, stage, entry, &shading.constants()).unwrap();
             }
         }
     }
@@ -3060,8 +2617,8 @@ mod tests {
         let skinned = model.skinned().unwrap();
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-        appearance.hidden.clear();
-        let filled = |appearance: &Appearance, slot: (usize, usize)| appearance.draws(Vec3::ZERO).into_iter().filter(|(drawn, pipeline)| drawn.slot == Some(slot) && !drawn.outline && *pipeline == drawn.pipeline).map(|(drawn, _)| drawn.material as usize).collect::<Vec<_>>();
+        appearance.scene.hidden.clear();
+        let filled = |appearance: &Appearance, slot: (usize, usize)| appearance.scene.draws(Vec3::ZERO).into_iter().filter(|(drawn, pipeline)| drawn.slot == Some(slot) && !drawn.outline && *pipeline == drawn.pipeline).map(|(drawn, _)| drawn.material).collect::<Vec<_>>();
         let slot = skinned.draws.iter().find_map(|draw| draw.slot).expect("the fixture's clips swap a drawn slot");
         let rest = model.slots()[&slot];
         assert_eq!(filled(&appearance, slot), [rest]);
@@ -3183,13 +2740,6 @@ mod tests {
         };
         assert!(over([0.5, 0.0], [3000; 2]) && !over([0.0, 0.5], [3000; 2]), "the nearer lies over the farther");
         assert!(!over([0.5, 0.0], [3000, 3001]) && over([0.0, 0.5], [3001, 3000]), "a later queue lies over an earlier one");
-    }
-
-    #[test]
-    fn a_half_float_is_the_nearest_to_its_value() {
-        for (value, bits) in [(0.0, 0), (1.0, 0x3c00), (0.5, 0x3800), (128.0, 0x5800), (0.2140, 0x32d9), (1e-5, 168), (1e-9, 0), (1e6, 0x7c00)] {
-            assert_eq!(half(value), bits, "{value}");
-        }
     }
 
     #[test]

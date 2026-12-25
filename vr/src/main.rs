@@ -8,6 +8,7 @@ mod chosen;
 mod clearance;
 mod conversation;
 mod device;
+mod drawing;
 mod dress;
 mod echo;
 mod builtins;
@@ -25,11 +26,13 @@ mod voice;
 mod gesture;
 mod hub;
 mod motion;
+mod mover;
 mod object;
 mod program;
 mod openvr;
 mod panel;
 mod placement;
+mod poses;
 mod point;
 mod preview;
 mod vulkan;
@@ -39,6 +42,9 @@ mod relay;
 mod reveal;
 mod wake;
 mod wear;
+#[cfg(test)]
+#[allow(dead_code)]
+mod webgl;
 mod measure;
 
 use std::collections::{HashMap, HashSet};
@@ -50,6 +56,7 @@ use openvr::{Place, Runtime, Signal};
 use board::{Board, Press};
 use placement::{beside, facing, local_tip, marker, under_controller, window, Anchor, Glide, Hand, HandPose, Pose, Vec3, TIP};
 use gaze::Gaze;
+use mover::{Aimed, Mover, DELTA, FINGERTIP, SETTLE};
 use motion::{Animator, Clip, Random, IDLE};
 use gesture::{Recognizer, Templates};
 use relay::{Relay, Token};
@@ -58,18 +65,14 @@ use voice::Voice;
 use render::{eye_projection, Appearance, Renderer};
 use vrm::expressions::Kind;
 use vrm::hands;
-use vrm::{Fit, Humanoid, Model, Skinned};
+use vrm::{Model, Skinned};
 
 const QUAD: f32 = 0.4;
 const HEIGHT: f32 = 0.3;
-/// Frames a figure stands still, `DELTA` seconds each, for its animator's transitions and its springs to come to rest.
-const SETTLE: usize = 90;
-const DELTA: f32 = 0.011_111;
 const MARGIN: f32 = 0.03;
 const FLOOR: f32 = -QUAD / 2.0 + MARGIN;
 /// The fingertip at the right controller's pressing point, which touches the puppet's springs beside the controller's own drawn shape.
 const FINGER_RADIUS: f32 = 0.005;
-const FINGERTIP: &str = "right fingertip";
 const OUTLINE_RETRY: Duration = Duration::from_secs(1);
 /// The tallest and shortest a model may stand set down full size, against a model whose units are not metres.
 const FULL_HEIGHT: [f32; 2] = [0.5, 2.5];
@@ -149,32 +152,17 @@ impl Meter {
 }
 
 struct Puppet {
-    model: Model,
-    skinned: Skinned,
-    fit: Fit,
+    mover: Mover,
     /// Its own height over the hand-held `HEIGHT`: how much it grows set down on the floor.
     full: f32,
-    standing: Humanoid,
     animator: Animator,
-    gaze: Gaze,
-    /// What each hand reached at the last step, and its touches and near passes so far.
-    reach: Vec<hands::Reach>,
+    /// What the hands reached at each step: its touches and near passes so far.
     contacts: hands::Contacts,
-    particles: vrm::particles::Particles,
     drawn: Appearance,
-    /// The vertices the last step's morph moved.
-    changed: Vec<u32>,
-    core: evaluated::Evaluated,
 }
-
-/// The longest step the figure's animation takes, however long a frame was held up.
-const MAX_STEP: f32 = 0.05;
 
 /// How far into a point its hand makes VRChat's pointing gesture.
 const POINTED: f32 = 0.5;
-
-/// Colours across a radial's bar, enough that each authored step of a stepped one shows.
-pub const SWATCHES: usize = 48;
 
 /// An appearance as the server holds it now, with its played clips: everything a pick needs before the frame loop dresses it.
 struct Fetched {
@@ -283,88 +271,69 @@ fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::
 }
 
 /// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
-fn dressed(Fetched { mut model, mut clips, core, .. }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+fn dressed(Fetched { model, mut clips, core, .. }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
     // Built before the upload: the file it is built from is let go before the figure's textures are copied to the GPU.
-    let mut core = core.build()?;
-    let standing = model.standing();
-    clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, model.rest_hips())?);
+    let mut mover = Mover::new(model, core, HEIGHT)?;
+    clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, mover.model.rest_hips())?);
     let idles = clips.keys().filter(|name| motion::family(name) == IDLE).count();
-    let own = model.own_expressions();
-    tracing::info!("appearance {} with {idles} standing idle clips, other clips {:?}, own expressions {own:?}, {} PhysBone tips", id, clips.keys().filter(|name| motion::family(name) != IDLE).collect::<Vec<_>>(), core.tips.len());
-    let skinned = model.skinned()?;
-    let fit = Fit::new(&model, &skinned, HEIGHT);
-    let height = (HEIGHT / fit.scale).clamp(FULL_HEIGHT[0], FULL_HEIGHT[1]);
+    let own = mover.model.own_expressions();
+    tracing::info!("appearance {} with {idles} standing idle clips, other clips {:?}, own expressions {own:?}, {} PhysBone tips", id, clips.keys().filter(|name| motion::family(name) != IDLE).collect::<Vec<_>>(), mover.core.tips.len());
+    let height = (HEIGHT / mover.fit.scale).clamp(FULL_HEIGHT[0], FULL_HEIGHT[1]);
     tracing::info!("appearance {} stands {height:.2} m full size", id);
-    let drawn = renderer.appearance(&model, &skinned)?;
-    // Nothing past the upload reads a material image's pixels, which a large figure would otherwise hold beside its textures.
-    model.images = Vec::new();
-    model.looks = vrm::material_records::Looks { reflects_scene: model.looks.reflects_scene, ..Default::default() };
-    core.restore(remembered);
-    let particles = vrm::particles::Particles::new(&model.particles);
-    Ok(Puppet { model, skinned, fit, full: height / HEIGHT, standing, animator: Animator::new(clips, own, Random::seeded()), gaze: Gaze::default(), reach: Vec::new(), contacts: hands::Contacts::default(), particles, drawn, changed: Vec::new(), core })
+    let drawn = renderer.appearance(&mover.model, &mover.skinned)?;
+    mover.let_images_go();
+    mover.core.restore(remembered);
+    Ok(Puppet { mover, full: height / HEIGHT, animator: Animator::new(clips, own, Random::seeded()), contacts: hands::Contacts::default(), drawn })
 }
 
 impl Puppet {
-    /// Steps the figure `elapsed` seconds on, its animation by at most `MAX_STEP` of them.
+    /// Steps the figure `elapsed` seconds on, its animation by at most `mover::MAX_STEP` of them.
     fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, viseme: usize, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
-        let delta = elapsed.min(MAX_STEP);
+        let delta = elapsed.min(mover::MAX_STEP);
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
         }
-        let mut pose = self.model.pose(&self.animator.humanoid(&self.standing, self.model.rest_hips()));
-        let mut worlds = self.model.worlds(&pose);
-        let fitted = self.fit.placement(&self.model, &worlds, 0.0);
-        let feet = self.model.feet(&worlds).map(|feet| feet.map(|foot| fitted.transform_point3(foot).to_array()));
-        let stand = place(feet);
-        let body = stand.mat4() * glam::Mat4::from_scale(glam::Vec3::splat(size)) * fitted;
-        let to_model = body.inverse();
-        let mut pointing_hand = None;
-        if let Some((target, weight)) = pointing.step(now, delta, mouth, locate) {
-            if let Some(reach) = self.model.point_at(&mut pose, to_model.transform_point3(target.into()), weight, pointing.hand()) {
+        let blink = self.animator.blink();
+        let mut faces: Vec<(&str, f32)> = self.animator.faces().collect();
+        faces.extend([("blink", blink), ("aa", mouth)]);
+        let acting = mover::Acting { humanoid: self.animator.humanoid(&self.mover.standing, self.mover.model.rest_hips()), faces: &faces, mouth, viseme, blink };
+        let mut stand = None;
+        let place = |feet: Option<[glam::Vec3; 2]>| {
+            let at = place(feet.map(|feet| feet.map(|foot| foot.to_array())));
+            let placed = at.mat4() * glam::Mat4::from_scale(glam::Vec3::splat(size));
+            stand = Some(at);
+            placed
+        };
+        let aim = |model: &Model, pose: &mut vrm::Pose, to_model: glam::Mat4| {
+            let (target, weight) = pointing.step(now, delta, mouth, locate)?;
+            let reach = model.point_at(pose, to_model.transform_point3(target.into()), weight, pointing.hand());
+            if let Some(reach) = reach {
                 pointing.made(reach);
-                pointing_hand = (weight >= POINTED).then_some(reach.hand);
             }
-            worlds = self.model.worlds(&pose);
-        }
-        self.gaze.look(&self.model, &mut pose, &worlds, to_model.transform_point3(head.into()), delta);
-        // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and visemes.
-        let faces = self.model.has_faces();
-        let (core_mouth, core_blink) = if faces { (0.0, 0.0) } else { (mouth, self.animator.blink()) };
-        let inputs = evaluated::Inputs { mouth: core_mouth, viseme, blink: core_blink, gestures: builtins::hands(&self.model, &pose, pointing_hand), elapsed: Some(elapsed) };
-        self.reach = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, &mut self.drawn.hidden);
-        self.drawn.rematerial(&mut self.core.targets.shown);
-        if faces {
-            for (name, weight) in self.animator.faces() {
-                self.model.express(&mut pose, name, weight);
-            }
-            self.model.express(&mut pose, "blink", self.animator.blink());
-            self.model.express(&mut pose, "aa", mouth);
-        }
-        if !self.particles.is_empty() {
-            self.core.drive_particles(&mut self.particles);
-            self.particles.step(&self.model.worlds(&pose), body, delta);
-        }
-        for contact in self.contacts.observe(&self.reach) {
-            let bone = |node: Option<usize>| node.and_then(|node| self.model.name(node)).unwrap_or_default();
+            Some(Aimed { hand: reach.filter(|_| weight >= POINTED).map(|reach| reach.hand) })
+        };
+        let (worlds, body) = self.mover.step(elapsed, &acting, place, head.into(), hands, aim, &mut self.drawn.scene.hidden);
+        self.drawn.rematerial(&mut self.mover.core.targets.shown);
+        self.drawn.scene.seconds += elapsed as f64;
+        for contact in self.contacts.observe(&self.mover.reach) {
+            let bone = |node: Option<usize>| node.and_then(|node| self.mover.model.name(node)).unwrap_or_default();
             match contact {
                 hands::Contact::Touched { hand, gap, node } => tracing::info!("contact: {hand} touched {} {:.1} mm deep", bone(node), -gap * 1e3),
                 hands::Contact::Released { hand } => tracing::info!("contact: {hand} let go"),
                 hands::Contact::Passed { hand, closest, node } => tracing::info!("contact: {hand} passed {} {:.1} mm away without touching", bone(node), closest * 1e3),
             }
         }
-        self.changed = self.skinned.morph(&pose.weights);
-        let worlds = self.model.worlds(&pose);
-        (worlds, body, stand)
+        (worlds, body, stand.expect("the mover places the figure"))
     }
 
     /// Each PhysBone tip's node, name, rotation and place in model space at `posed`.
     fn spring_motion(&self, posed: &[glam::Mat4]) -> Vec<(usize, String, glam::Quat, glam::Vec3)> {
-        self.core.tips.iter().map(|tip| (tip.node, self.model.name(tip.node).unwrap_or_default().to_owned(), posed[tip.node].to_scale_rotation_translation().1, posed[tip.node].transform_point3(tip.at))).collect()
+        self.mover.core.tips.iter().map(|tip| (tip.node, self.mover.model.name(tip.node).unwrap_or_default().to_owned(), posed[tip.node].to_scale_rotation_translation().1, posed[tip.node].transform_point3(tip.at))).collect()
     }
 
     fn draw(&mut self, posed: &[glam::Mat4], to_window: glam::Mat4) {
-        self.drawn.update(&self.skinned, posed, to_window, &self.changed);
-        self.drawn.place_particles(&mut self.particles, to_window);
+        self.drawn.update(&self.mover.skinned, posed, to_window, &self.mover.changed);
+        self.drawn.place_particles(&mut self.mover.particles, to_window);
     }
 }
 
@@ -375,29 +344,29 @@ impl Puppet {
 
     /// Sets the menu as `remembered` left it, the rest at the file's values.
     fn restore(&mut self, remembered: &vrm::expressions::Configuration) {
-        self.core.restore(remembered);
+        self.mover.core.restore(remembered);
     }
 
     /// The menu's controls, and the core's evaluator, whose parameters they read and set.
     fn parameters(&mut self) -> Option<(&[vrm::expressions::Control], &mut dyn vrm::expressions::Parameters)> {
-        let controls = self.model.controls.as_ref()?;
-        Some((&controls.menu, &mut self.core))
+        let controls = self.mover.model.controls.as_ref()?;
+        Some((&controls.menu, &mut self.mover.core))
     }
 
     fn menu(&self) -> Option<board::Worn> {
-        let controls = self.model.controls.as_ref()?;
-        Some((controls.menu.clone(), controls.icons.clone(), self.core.strips.clone()))
+        let controls = self.mover.model.controls.as_ref()?;
+        Some((controls.menu.clone(), controls.icons.clone(), self.mover.core.strips.clone()))
     }
 
     /// What the menu's controls show: each one's parameters as they stand.
     fn settings(&self) -> HashMap<String, f32> {
-        self.model.controls.as_ref().map_or_else(HashMap::new, |controls| settings::shown(&controls.menu, &self.core))
+        self.mover.model.controls.as_ref().map_or_else(HashMap::new, |controls| settings::shown(&controls.menu, &self.mover.core))
     }
 
     /// What the saved settings keep: each parameter the avatar marks saved, set by a control or by its animator, those the
     /// menu holds only while touched or open (`momentary`) as letting go leaves them.
     fn configuration(&self, momentary: &[String]) -> Option<vrm::expressions::Configuration> {
-        self.model.controls.as_ref().map(|_| self.core.kept(momentary))
+        self.mover.model.controls.as_ref().map(|_| self.mover.core.kept(momentary))
     }
 }
 
@@ -581,7 +550,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut outlines: HashMap<Hand, (u32, (glam::Vec3, glam::Vec3, f32))> = HashMap::new();
     let mut outline_tried: HashMap<Hand, (Instant, String)> = HashMap::new();
     let mut voice = Voice::new(token.clone(), cache.clone(), state.join("voiceprint.json"));
-    let mut listener = listen(&puppet.model, &voice);
+    let mut listener = listen(&puppet.mover.model, &voice);
     let wake_file = state.join("wake.json");
     let wake_head = match std::fs::read(&wake_file).map_err(|error| format!("{}: {error}", wake_file.display())).and_then(|bytes| wake::Head::parse(&bytes, wake::phrase())) {
         Ok(head) => Some(std::sync::Arc::new(head)),
@@ -621,7 +590,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                     match arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())).and_then(|fetched| dressed(fetched, id, &mut renderer, &settings.of(id))) {
                         Ok(loaded) => {
                             puppet = loaded;
-                            listener = listen(&puppet.model, &voice);
+                            listener = listen(&puppet.mover.model, &voice);
                             if let Anchor::Grounded(floor) = &mut anchor {
                                 *floor = placement::Floor::new(floor.pose);
                             }
@@ -689,7 +658,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             voice.summon();
             awaiting_spawn = true;
             tracing::info!("summon: head {:.4?}, left {:.4?}, right {:.4?}, overlay handles and sort orders {:?}", runtime.head(&now), hand_now(Hand::Left), hand_now(Hand::Right), overlay.sort_orders());
-            puppet.gaze = Gaze::default();
+            puppet.mover.gaze = Gaze::default();
             board.reset();
             board.muted = false;
             card = None;
@@ -719,8 +688,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             work_menu(&mut board, &touch, puppet.parameters().map(|(_, controller)| controller), &mut opened);
             keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
             reveal.reset();
-            puppet.particles.reset();
-            puppet.core.lose_track();
+            puppet.mover.particles.reset();
+            puppet.mover.core.lose_track();
             std::thread::sleep(DORMANT_POLL);
             continue;
         };
@@ -895,7 +864,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             board_overlay.texture(&mut board_image.upload(&image)?)?;
             board_overlay.show();
         }
-        let delta = interval.as_secs_f32().min(MAX_STEP);
+        let delta = interval.as_secs_f32().min(mover::MAX_STEP);
         puppet.animator.walk(matches!(&anchor, Anchor::Grounded(floor) if floor.going()) && size == puppet.full);
         let full = puppet.full;
         let (posed, body, stand) = puppet.step(interval.as_secs_f32(), |feet| {
@@ -912,8 +881,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         let eye_points = eye_offsets.map(|eye: Pose| head.then(&eye).t);
         let (quad, half) = match anchor {
             _ if size <= 1.0 => (figure, QUAD / 2.0),
-            Anchor::Stuck(_) | Anchor::Grounded(_) => window.fit(&posed_corners(&puppet.skinned, &puppet.drawn.hidden, &posed, body, &head), &head, &eye_points, view),
-            _ => grown_window(&puppet.skinned, &puppet.drawn.hidden, &posed, body, &head, &eye_points, view),
+            Anchor::Stuck(_) | Anchor::Grounded(_) => window.fit(&posed_corners(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head), &head, &eye_points, view),
+            _ => grown_window(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eye_points, view),
         };
         let bounded = Instant::now();
         let local = quad.inverse();
@@ -1105,6 +1074,9 @@ fn run() -> Result<(), String> {
     if args.get(1).is_some_and(|mode| mode == "walk") {
         return dress::walk(&args[2..]);
     }
+    if args.get(1).is_some_and(|mode| mode == "poses") {
+        return poses::run(&args[2..]);
+    }
     if args.get(1).is_some_and(|mode| mode == "reference") {
         return dress::reference(&args[2..]);
     }
@@ -1161,6 +1133,7 @@ mod tests {
     use super::*;
     use crate::relay::Avatar;
     use crate::placement::sub;
+    use crate::vrm::Fit;
     use crate::vulkan::Gpu;
 
     /// The Frame's half field of view per eye, as its tangent.

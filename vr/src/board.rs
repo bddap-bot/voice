@@ -9,18 +9,18 @@ use crate::conversation::Entry;
 use crate::placement::{Anchor, Vec3};
 use crate::voice::VoiceId;
 use crate::vrm::expressions::{Control, Kind};
+use crate::vrm::menu_records::ROW_PIXELS;
 use crate::vrm::Image;
 
 pub const WIDTH: f32 = 0.2;
 /// How long the appearance library stays after a reveal.
 pub const LIBRARY_SHOWN: Duration = Duration::from_secs(60);
 const PIXELS_PER_METRE: f32 = 2000.0;
-const ROW: f32 = 0.022;
+const ROW: f32 = ROW_PIXELS as f32 / PIXELS_PER_METRE;
 const GAP: f32 = 0.004;
 const ROWS: usize = 5;
 const PAD_ROWS: usize = 4;
 const MENU_GLYPH_SCALE: u32 = 1;
-pub const ROW_PIXELS: u32 = (ROW * PIXELS_PER_METRE) as u32;
 const COLUMNS: usize = 6;
 const CELL: f32 = (WIDTH - (COLUMNS + 1) as f32 * GAP) / COLUMNS as f32;
 /// The highlight showing around a preview.

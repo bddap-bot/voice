@@ -1,10 +1,16 @@
 import { build } from 'esbuild';
+import { execFileSync } from 'node:child_process';
+import { copyFile, rm } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { rm } from 'node:fs/promises';
 
 const shared = { bundle: true, minify: true, legalComments: 'none', format: 'esm', logLevel: 'warning' };
 
-await build({ ...shared, entryPoints: ['src/puppet.js'], outfile: 'docs/puppet.js' });
+await build({ ...shared, entryPoints: ['src/puppet.js', 'src/figure-worker.js'], outdir: 'docs' });
+
+const figure = execFileSync('nix-build', ['vr/default.nix', '-A', 'page', '--no-out-link'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
+// Written over, not into: the store's file is read-only, and so is a copy of it.
+await rm('docs/figure.wasm', { force: true });
+await copyFile(`${figure}/figure.wasm`, 'docs/figure.wasm');
 
 await rm('docs/lib', { recursive: true, force: true });
 const css = await build({

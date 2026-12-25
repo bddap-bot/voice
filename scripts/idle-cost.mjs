@@ -19,8 +19,8 @@ import { RATE, listenForWake, startWakeSpotter } from './wake.js';
 const options = new URLSearchParams(location.search);
 if (options.has('puppet')) {
   const runtime = new PuppetRuntime(document.querySelector('#puppet'));
-  const render = runtime.renderer.render.bind(runtime.renderer);
-  runtime.renderer.render = (...args) => { __idle.frames++; return render(...args); };
+  const draw = runtime.picture.draw.bind(runtime.picture);
+  runtime.picture.draw = (...args) => { __idle.frames++; return draw(...args); };
   const [figure, motion] = await Promise.all([fetch('/golden/figure.vrm').then((r) => r.arrayBuffer()), fetch('/golden/idle.json').then((r) => r.json())]);
   if (!await runtime.load(figure)) throw new Error('figure did not load');
   runtime.asleep(true);

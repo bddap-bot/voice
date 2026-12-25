@@ -218,12 +218,14 @@ async function pageRender(vrm, motion) {
       resolveDir: new URL('.', import.meta.url).pathname,
       contents: `
         import * as THREE from 'three';
-        import { PuppetRuntime } from '../src/puppet.js';
-        globalThis.renderGolden = async (vrm, motion, { eye: [x, y, z], size, time, quad, floor, height, pageHeight }) => {
+        import { Figure } from '../src/figure.js';
+        import { PuppetRuntime, viewOf } from '../src/puppet.js';
+        const bytes = (text) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0)).buffer;
+        Figure.load = Figure.read;
+        globalThis.renderGolden = async (wasm, vrm, motion, { eye: [x, y, z], size, time, quad, floor, height, pageHeight }) => {
           const units = pageHeight / height;
           const canvas = document.createElement('canvas');
           document.body.append(canvas);
-          const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: false, preserveDrawingBuffer: true });
           const camera = new THREE.PerspectiveCamera();
           const near = 0.05;
           const scene = ([px, py, pz]) => [px * units, (py - floor) * units, pz * units];
@@ -232,27 +234,21 @@ async function pageRender(vrm, motion) {
           const [right, top] = scene([quad / 2, quad / 2, 0]);
           const scale = near / ez;
           camera.position.set(ex, ey, ez);
-          camera.updateMatrixWorld();
           camera.projectionMatrix.makePerspective((left - ex) * scale, (right - ex) * scale, (top - ey) * scale, (bottom - ey) * scale, near, 200);
-          camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
-          const runtime = new PuppetRuntime(canvas, renderer);
+          const module = await WebAssembly.compile(bytes(wasm));
+          const runtime = new PuppetRuntime(canvas, undefined, async () => module);
           runtime.pause();
           runtime.resize.disconnect();
-          renderer.setPixelRatio(1);
-          renderer.setSize(size, size, false);
-          renderer.setClearColor(0x000000, 0);
-          runtime.camera = camera;
-          const bytes = Uint8Array.from(atob(vrm), (char) => char.charCodeAt(0)).buffer;
-          if (!await runtime.load(bytes)) throw new Error('figure did not load');
-          runtime.vrm.lookAt = null;
-          runtime.sleeping = true;
-          await runtime.loadClips([{ action: 'idle', format: 'motion', data: motion }]);
+          canvas.width = canvas.height = size;
+          runtime.view = viewOf(camera);
+          if (!await runtime.load(bytes(vrm))) throw new Error('figure did not load');
+          await runtime.loadClips([{ action: 'idle', data: motion }]);
           runtime.pose('stand');
           runtime.playIdle();
           runtime.clipAction.time = time;
           runtime.clock = { getDelta: () => 0 };
           runtime.animate(0);
-          const gl = renderer.getContext();
+          const { gl } = runtime.picture;
           const pixels = new Uint8Array(size * size * 4);
           gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
           let text = '';
@@ -260,13 +256,13 @@ async function pageRender(vrm, motion) {
           return btoa(text);
         };`,
     },
-    bundle: true, format: 'iife', write: false, logLevel: 'warning',
+    bundle: true, format: 'iife', write: false, logLevel: 'error',
   });
   const chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox', ...SWIFTSHADER] });
   try {
     const { evaluate } = await openPage(chrome.devtools.call);
     await evaluate(bundle.outputFiles[0].text);
-    return Buffer.from(await evaluate(`renderGolden(${JSON.stringify(vrm.toString('base64'))}, ${JSON.stringify(motion)}, ${JSON.stringify(GOLDEN)})`), 'base64');
+    return Buffer.from(await evaluate(`renderGolden(${JSON.stringify(readFileSync(new URL('../docs/figure.wasm', import.meta.url), 'base64'))}, ${JSON.stringify(vrm.toString('base64'))}, ${JSON.stringify(motion)}, ${JSON.stringify(GOLDEN)})`), 'base64');
   } finally { await chrome.close(); }
 }
 

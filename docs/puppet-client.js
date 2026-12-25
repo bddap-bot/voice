@@ -14,6 +14,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+const TRANSFER = /^(puppet|exporter|motion)-(start|chunk|end|error)$/;
+
 export class PuppetChannel {
   constructor(send, cache = caches, cacheScope = () => '', transferTimeout = 30000) {
     this.send = send;
@@ -27,8 +29,8 @@ export class PuppetChannel {
     this.transferTail = Promise.resolve();
     this.epoch = 0;
   }
-  cacheRequest(id) {
-    return new Request(new URL(`.private-puppets/${encodeURIComponent(this.cacheScope())}/${encodeURIComponent(id)}.vrm`, location.href));
+  cacheRequest(kind, name, format) {
+    return new Request(new URL(`.private-${kind === 'motion' ? 'motion' : 'puppets'}/${encodeURIComponent(this.cacheScope())}/${encodeURIComponent(name)}.${format}`, location.href));
   }
   async catalog() {
     if (this.catalogWaiter) return this.catalogWaiter.promise;
@@ -62,14 +64,12 @@ export class PuppetChannel {
       if (this.clipCatalogWaiter === waiter) this.clipCatalogWaiter = null;
     }
   }
-  clipBytes(entry) {
-    return this.transferBytes('clip', entry.name, entry.contentHash, entry.format);
-  }
   motionBytes(entry) {
     return this.transferBytes('motion', entry.name, entry.contentHash, 'motion', { clipHash: entry.contentHash });
   }
-  async bytes(id, contentHash = '') {
-    return this.transferBytes('puppet', id, contentHash, 'vrm');
+  // The file the overlay wears `avatar` from: its exporter file, sent as stored, where the catalog serves one.
+  avatarBytes({ id, contentHash = '', exporter }) {
+    return exporter ? this.transferBytes('exporter', id, exporter.contentHash, 'glb') : this.transferBytes('puppet', id, contentHash, 'vrm');
   }
   transferBytes(kind, id, contentHash, format, fields = {}) {
     const epoch = this.epoch;
@@ -79,12 +79,15 @@ export class PuppetChannel {
   }
   async runTransfer(kind, id, contentHash, format, fields, epoch) {
     const cache = await this.cacheStorage.open('voice-puppets-v2');
-    const request = kind === 'puppet' ? this.cacheRequest(contentHash || id) : new Request(new URL(`.private-motion/${encodeURIComponent(this.cacheScope())}/${encodeURIComponent(contentHash || id)}.${format}`, location.href));
+    const request = this.cacheRequest(kind, contentHash || id, format);
     const saved = await cache.match(request);
     if (epoch !== this.epoch) throw new Error('connection replaced');
     if (saved) return saved.arrayBuffer();
     const waiting = deferred();
-    const transfer = { kind, id, contentHash, size: null, originalSize: null, encoding: null, total: 0, chunks: [], waiting, cache, request, timer: null };
+    const encodings = kind === 'exporter' ? ['identity'] : ['br', 'gzip'].filter((encoding) => {
+      try { new DecompressionStream(encoding); return true; } catch { return false; }
+    });
+    const transfer = { kind, id, encodings, contentHash, size: null, originalSize: null, encoding: null, total: 0, chunks: [], waiting, cache, request, timer: null };
     transfer.progress = () => {
       clearTimeout(transfer.timer);
       transfer.timer = setTimeout(() => waiting.reject(new Error('puppet transfer timed out')), this.transferTimeout);
@@ -92,9 +95,6 @@ export class PuppetChannel {
     this.transfer = transfer;
     transfer.progress();
     try {
-      const encodings = ['br', 'gzip'].filter((encoding) => {
-        try { new DecompressionStream(encoding); return true; } catch { return false; }
-      });
       await this.send(`${kind}\n${JSON.stringify({ id, encodings, ...fields })}`);
       return await waiting.promise;
     } finally {
@@ -108,14 +108,14 @@ export class PuppetChannel {
     transfer.waiting.reject(new Error(message));
     return true;
   }
-  current(verb, step, id) {
-    const transfer = this.transfer;
-    return transfer && verb === `${transfer.kind}-${step}` && id === transfer.id ? transfer : null;
+  current(kind, id) {
+    return this.transfer?.kind === kind && this.transfer.id === id ? this.transfer : null;
   }
   async receive(raw) {
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     const [verb, offset] = line(bytes);
-    if (!verb.startsWith('puppet') && !verb.startsWith('clip') && !verb.startsWith('motion')) return false;
+    const [, kind, step] = TRANSFER.exec(verb) ?? [];
+    if (!kind && !verb.startsWith('puppet') && !verb.startsWith('clips')) return false;
     if (verb === 'clips') {
       const waiter = this.clipCatalogWaiter;
       this.clipCatalogWaiter = null;
@@ -147,20 +147,20 @@ export class PuppetChannel {
       else this.selectionWaiter?.reject(new Error(value.message));
       return true;
     }
-    if (verb === 'puppet-start' || verb === 'clip-start' || verb === 'motion-start') {
+    if (step === 'start') {
       const value = JSON.parse(decoder.decode(bytes.subarray(offset)));
-      const transfer = this.current(verb, 'start', value.id);
+      const transfer = this.current(kind, value.id);
       if (!transfer) return true;
-      if (transfer.size !== null || !Number.isSafeInteger(value.size) || value.size <= 0 || !Number.isSafeInteger(value.originalSize) || value.originalSize <= 0 || !['br', 'gzip'].includes(value.encoding) || value.contentHash !== transfer.contentHash) return this.abandon(transfer, 'invalid transfer');
+      if (transfer.size !== null || !Number.isSafeInteger(value.size) || value.size <= 0 || !Number.isSafeInteger(value.originalSize) || value.originalSize <= 0 || !transfer.encodings.includes(value.encoding) || value.contentHash !== transfer.contentHash) return this.abandon(transfer, 'invalid transfer');
       transfer.size = value.size;
       transfer.originalSize = value.originalSize;
       transfer.encoding = value.encoding;
       transfer.progress();
       return true;
     }
-    if (verb === 'puppet-chunk' || verb === 'clip-chunk' || verb === 'motion-chunk') {
+    if (step === 'chunk') {
       const [id, body] = line(bytes, offset);
-      const transfer = this.current(verb, 'chunk', id);
+      const transfer = this.current(kind, id);
       if (!transfer) return true;
       if (transfer.size === null) return this.abandon(transfer, 'transfer chunk before start');
       const chunk = bytes.slice(body);
@@ -170,8 +170,8 @@ export class PuppetChannel {
       transfer.progress();
       return true;
     }
-    if (verb === 'puppet-end' || verb === 'clip-end' || verb === 'motion-end') {
-      const transfer = this.current(verb, 'end', decoder.decode(bytes.subarray(offset)));
+    if (step === 'end') {
+      const transfer = this.current(kind, decoder.decode(bytes.subarray(offset)));
       if (!transfer) return true;
       if (transfer.total !== transfer.size) return this.abandon(transfer, 'incomplete puppet transfer');
       this.transfer = null;
@@ -182,17 +182,20 @@ export class PuppetChannel {
         complete.set(chunk, at);
         at += chunk.length;
       }
-      const response = new Response(complete).body.pipeThrough(new DecompressionStream(transfer.encoding));
-      const decoded = await new Response(response).arrayBuffer();
+      const decoded = transfer.encoding === 'identity' ? complete.buffer : await new Response(new Response(complete).body.pipeThrough(new DecompressionStream(transfer.encoding))).arrayBuffer();
       if (decoded.byteLength !== transfer.originalSize) return this.abandon(transfer, 'invalid decompressed puppet size');
+      if (kind === 'exporter') {
+        const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', decoded)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+        if (hash !== transfer.contentHash) return this.abandon(transfer, 'the avatar file is not the one its catalog names');
+      }
       transfer.waiting.resolve(decoded);
       transfer.cache.put(transfer.request, new Response(decoded, { headers: { 'content-type': 'model/gltf-binary' } })).catch(() => {});
       return true;
     }
-    if (verb === 'puppet-error' || verb === 'clip-error' || verb === 'motion-error') {
+    if (step === 'error') {
       const value = JSON.parse(decoder.decode(bytes.subarray(offset)));
       const transfer = this.transfer;
-      if (transfer && value.code !== 'busy' && verb === `${transfer.kind}-error` && (!value.id || value.id === transfer.id)) this.abandon(transfer, value.message);
+      if (transfer && value.code !== 'busy' && transfer.kind === kind && (!value.id || value.id === transfer.id)) this.abandon(transfer, value.message);
       return true;
     }
     return true;

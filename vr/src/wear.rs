@@ -106,7 +106,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             puppet.draw(&posed, local.mat4() * body);
             let eyes = [-EYES, EYES].map(|x| eye_projection(local.apply([HEAD[0] + x, HEAD[1], HEAD[2]]).into(), QUAD / 2.0, QUAD / 2.0));
             renderer.render(&puppet.drawn, eyes, glam::Mat4::IDENTITY, renderer.made())?;
-            let touched = puppet.reach.iter().any(|reach| reach.gap < 0.0);
+            let touched = puppet.mover.reach.iter().any(|reach| reach.gap < 0.0);
             work.push(started.elapsed());
             let kept = (work.len() % CLIP_EVERY == 1).then(|| clip.join(format!("{clipped:05}.png")));
             if kept.is_some() {
@@ -190,11 +190,11 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 let posed = frame(&mut puppet, &mut pointing, HELD, (!matches!(phase, Phase::Settle(_))).then(|| held(at)), (0.0, 0), picture.take().map(|name: String| pictures.join(name)).as_deref())?;
                 clock += 1;
                 let seconds = clock as f32 * FRAME.as_secs_f32();
-                let tip = puppet.reach.iter().find(|reach| reach.hand == FINGERTIP).copied();
+                let tip = puppet.mover.reach.iter().find(|reach| reach.hand == FINGERTIP).copied();
                 let gap = tip.map_or(f32::INFINITY, |tip| tip.gap);
-                let bone = |node: Option<usize>| node.and_then(|node| puppet.model.name(node)).unwrap_or_default();
+                let bone = |node: Option<usize>| node.and_then(|node| puppet.mover.model.name(node)).unwrap_or_default();
                 let turn = tip.and_then(|tip| tip.node).and_then(|node| Some((*rest.get(&node)?, node))).and_then(|(rest, node)| puppet.spring_motion(&posed).into_iter().find(|&(at, ..)| at == node).map(|(_, _, rotation, _)| rest.angle_between(rotation).to_degrees()));
-                for event in contacts.observe(&puppet.reach) {
+                for event in contacts.observe(&puppet.mover.reach) {
                     let line = match event {
                         Contact::Touched { hand, gap, node } => format!("{seconds:.3} s probe {probe}: {hand} touched {} {:.2} mm deep", bone(node), -gap * 1e3),
                         Contact::Released { hand } => format!("{seconds:.3} s probe {probe}: {hand} let go"),
@@ -264,7 +264,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
-        let glided = glide(&puppet, &puppet.core, &crate::figure(&mut relay, avatar)?.0)?;
+        let glided = glide(&puppet, &puppet.mover.core, &crate::figure(&mut relay, avatar)?.0)?;
         // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
         puppet.animator = still();
         let mut grounded = Vec::new();
@@ -282,9 +282,9 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let report = format!(
             "{}: {} vertices, {} joints, {}; gestures {played:?}; pointed with the {pointed}; {} frames past the first 45: work mean {:.2} p95 {:.2} max {:.2} ms; GPU {gpu} per frame; {}{glided}{}",
             avatar.id,
-            puppet.skinned.vertices.len(),
-            puppet.skinned.joints(),
-            format!("{} PhysBone tips moved by the core's evaluator", puppet.core.tips.len()),
+            puppet.mover.skinned.vertices.len(),
+            puppet.mover.skinned.joints(),
+            format!("{} PhysBone tips moved by the core's evaluator", puppet.mover.core.tips.len()),
             measured.len(),
             measured.iter().sum::<f64>() / measured.len() as f64,
             sorted[sorted.len() * 95 / 100],
@@ -314,8 +314,8 @@ fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8
     if carried.tips.is_empty() {
         return Ok("gliding: no PhysBone tips; ".into());
     }
-    let size = puppet.fit.scale;
-    let standing = puppet.model.pose(&puppet.standing);
+    let size = puppet.mover.fit.scale;
+    let standing = puppet.mover.model.pose(&puppet.mover.standing);
     let mut hidden = std::collections::HashSet::new();
     let (settle, frames) = ((SETTLE.as_secs_f32() / FRAME.as_secs_f32()) as usize, (GLIDING.as_secs_f32() / FRAME.as_secs_f32()) as usize);
     let mut start = None;
@@ -323,7 +323,7 @@ fn glide(puppet: &crate::Puppet, core: &crate::evaluated::Evaluated, bytes: &[u8
     for at in 0..settle + frames {
         let travelled = at.saturating_sub(settle) as f32 * FRAME.as_secs_f32() * GLIDE;
         let body = glam::Mat4::from_translation(glam::Vec3::X * travelled) * glam::Mat4::from_scale(glam::Vec3::splat(size));
-        carried.step(&puppet.model, &mut standing.clone(), body, &[], crate::evaluated::Inputs::default(), FRAME.as_secs_f32(), &mut hidden);
+        carried.step(&puppet.mover.model, &mut standing.clone(), body, &[], crate::evaluated::Inputs::default(), FRAME.as_secs_f32(), &mut hidden);
         reference.follow(&carried.given, glam::Vec3::X * travelled / size, glam::Quat::IDENTITY, FRAME.as_secs_f32());
         let (now, then) = (carried.tip_places(), reference.tip_places());
         if at + 1 < settle {
@@ -381,7 +381,7 @@ fn stand(puppet: &mut crate::Puppet, renderer: &mut Renderer, distance: f32, spa
         let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], 0.0, 0, &mut Pointing::default(), started, |_| None);
         let figure = facing(stand.apply([0.0, -FLOOR * size, 0.0]), head.t);
         let (quad, half) = match stance {
-            Stance::Grounded => grown_window(&puppet.skinned, &puppet.drawn.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),
+            Stance::Grounded => grown_window(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),
             Stance::Held => (figure, QUAD / 2.0),
         };
         let local = quad.inverse();

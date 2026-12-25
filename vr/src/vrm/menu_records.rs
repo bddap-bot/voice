@@ -5,6 +5,9 @@ use avatar_core::model::{ControlKind, Menu};
 use super::expressions::{Control, Kind};
 use super::Image;
 
+/// A row of the board, in its pixels.
+pub const ROW_PIXELS: u32 = 44;
+
 /// The menu's controls and the icons they name by index.
 pub struct Controls {
     pub menu: Vec<Control>,
@@ -12,15 +15,15 @@ pub struct Controls {
 }
 
 /// `menu`'s controls, each icon decoded by `icon` from its texture once however many controls show it, scaled to fit
-/// `side` pixels and its colour premultiplied by its alpha as the board draws it; a control whose icon does not decode
+/// a row and its colour premultiplied by its alpha as the board draws it; a control whose icon does not decode
 /// shows its name alone.
-pub fn read(menu: &Menu, side: u32, icon: &dyn Fn(u32) -> Option<Image>) -> Controls {
+pub fn read(menu: &Menu, icon: &dyn Fn(u32) -> Option<Image>) -> Controls {
     let mut icons = Vec::new();
     let mut decoded = std::collections::HashMap::new();
     let menu = convert(menu, &mut |texture| {
         *decoded.entry(texture).or_insert_with(|| {
             icon(texture).map(|image| {
-                icons.push(fitted(image, side));
+                icons.push(fitted(image, ROW_PIXELS));
                 icons.len() - 1
             })
         })
@@ -86,13 +89,13 @@ mod tests {
             ],
         };
         let reads = std::cell::Cell::new(0);
-        let controls = read(&menu, 4, &|texture| {
+        let controls = read(&menu, &|texture| {
             reads.set(reads.get() + 1);
-            (texture == 7).then(|| Image { width: 8, height: 4, rgba: [255, 255, 255, 128].repeat(32) })
+            (texture == 7).then(|| Image { width: 2 * ROW_PIXELS, height: ROW_PIXELS, rgba: [255, 255, 255, 128].repeat(2 * (ROW_PIXELS * ROW_PIXELS) as usize) })
         });
         assert_eq!(reads.get(), 2, "texture 7 is decoded once for both controls showing it");
         assert_eq!(controls.icons.len(), 1);
-        assert_eq!((controls.icons[0].width, controls.icons[0].height), (4, 2), "fitted to the side, keeping its aspect");
+        assert_eq!((controls.icons[0].width, controls.icons[0].height), (ROW_PIXELS, ROW_PIXELS / 2), "fitted to a row, keeping its aspect");
         assert_eq!(&controls.icons[0].rgba[..4], &[128, 128, 128, 128], "premultiplied");
         let shape: Vec<_> = controls.menu.iter().map(|control| (control.name.as_str(), control.kind, control.parameter.as_str(), control.value, control.axes.clone(), control.icon)).collect();
         assert_eq!(

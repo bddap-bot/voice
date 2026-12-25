@@ -1,15 +1,12 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm';
-import { VRMAnimationLoaderPlugin, createVRMAnimationClip } from '@pixiv/three-vrm-animation';
-
-import { standingPose } from './standing.js';
+import { Figure } from './figure.js';
+import { Picture } from './picture.js';
 import acting from '../docs/moods.json' with { type: 'json' };
 
 const VISEMES = ['aa', 'ih', 'ou', 'ee', 'oh'];
 const MOOD_EXPRESSIONS = ['happy', 'angry', 'sad', 'relaxed', 'surprised'];
-const PRESET_NAMES = new Set([...VISEMES, ...MOOD_EXPRESSIONS, 'neutral', 'blink', 'blinkleft', 'blinkright', 'lookup', 'lookdown', 'lookleft', 'lookright']);
-const ownExpressions = (manager) => Object.entries(manager?.customExpressionMap ?? {}).filter(([name]) => !PRESET_NAMES.has(name.toLowerCase()));
+// Each viseme's number among VRChat's, by which a figure without faces of its own is given its mouth.
+const VRCHAT_VISEMES = { aa: 10, ih: 12, ou: 14, ee: 11, oh: 13 };
 
 const CLIP_GESTURES = new Set(['nod', 'shrug', 'think', 'wave', 'no', 'laugh', 'clap', 'bow', 'thumbs-up', 'stretch', 'look-around']);
 const ACTIVE_FPS = 60;
@@ -20,6 +17,8 @@ const IDLES = { stand: 'idle', sit: 'sit-idle' };
 
 const clipFamily = (action) => action.replace(/-\d+$/, '');
 const pick = (names) => names[Math.floor(Math.random() * names.length)];
+
+const STILL = new THREE.Quaternion();
 
 const GAZE_POINTS = {
   camera: [0, 1.25, 6.4],
@@ -46,38 +45,24 @@ function handoverFor(from, to) {
   return { offset: best.offset, duration: THREE.MathUtils.clamp(1.5 + best.distance * 4, 1.5, 2.5) };
 }
 
-export async function animationClip(data, format, vrm) {
-  if (format === 'vrma') {
-    const loader = new GLTFLoader();
-    loader.register((parser) => new VRMAnimationLoaderPlugin(parser));
-    const url = URL.createObjectURL(new Blob([data], { type: 'model/gltf-binary' }));
-    try {
-      const gltf = await loader.loadAsync(url);
-      const animation = gltf.userData.vrmAnimations?.[0];
-      if (!animation) throw new Error('VRMA has no animation');
-      return createVRMAnimationClip(animation, vrm);
-    } finally { URL.revokeObjectURL(url); }
-  }
-  if (format === 'motion') {
-    if (!data || typeof data.name !== 'string' || !Number.isFinite(data.duration) || !Array.isArray(data.tracks)) throw new Error('invalid motion');
-    const mirrored = vrm.meta?.metaVersion === '0';
-    const tracks = data.tracks.flatMap((track) => {
-      if (typeof track?.name !== 'string' || !Array.isArray(track.times) || !Array.isArray(track.values)) throw new Error('invalid motion track');
-      const [bone, property] = track.name.split('.');
-      if (property !== 'quaternion' && track.name !== 'hips.position') throw new Error('invalid motion track');
-      const node = vrm.humanoid?.getNormalizedBoneNode(bone);
-      if (!node) return [];
-      if (property === 'quaternion') return [new THREE.QuaternionKeyframeTrack(`${node.name}.quaternion`, track.times, mirrored ? track.values.map((v, index) => index % 2 ? v : -v) : track.values)];
-      if (!(data.hipsHeight > 0)) throw new Error('motion has no source hips height');
-      const scale = Math.abs(vrm.humanoid.normalizedRestPose.hips.position[1]) / data.hipsHeight;
-      return [new THREE.VectorKeyframeTrack(`${node.name}.position`, track.times, track.values.map((v, index) => v * scale * (mirrored && index % 3 !== 1 ? -1 : 1)))];
-    });
-    if (!tracks.some((track) => track.name.endsWith('.quaternion'))) throw new Error('animation has no rotation tracks');
-    const clip = new THREE.AnimationClip(data.name, data.duration, tracks);
-    clip.userData.poseTracks = tracks.map((track) => ({ name: track.name, valueSize: track.getValueSize(), interpolant: track.createInterpolant() }));
-    return clip;
-  }
-  throw new Error(`unsupported animation format ${format}`);
+// A motion as a clip of `rig`'s bones.
+export function animationClip(data, rig) {
+  if (!data || typeof data.name !== 'string' || !Number.isFinite(data.duration) || !Array.isArray(data.tracks)) throw new Error('invalid motion');
+  const tracks = data.tracks.flatMap((track) => {
+    if (typeof track?.name !== 'string' || !Array.isArray(track.times) || !Array.isArray(track.values)) throw new Error('invalid motion track');
+    const [bone, property] = track.name.split('.');
+    if (property !== 'quaternion' && track.name !== 'hips.position') throw new Error('invalid motion track');
+    const node = rig.getObjectByName(bone);
+    if (!node) return [];
+    if (property === 'quaternion') return [new THREE.QuaternionKeyframeTrack(track.name, track.times, track.values)];
+    if (!(data.hipsHeight > 0)) throw new Error('motion has no source hips height');
+    const scale = Math.abs(node.userData.rest.y) / data.hipsHeight;
+    return [new THREE.VectorKeyframeTrack(track.name, track.times, track.values.map((value) => value * scale))];
+  });
+  if (!tracks.some((track) => track.name.endsWith('.quaternion'))) throw new Error('animation has no rotation tracks');
+  const clip = new THREE.AnimationClip(data.name, data.duration, tracks);
+  clip.userData.poseTracks = tracks.map((track) => ({ name: track.name, valueSize: track.getValueSize(), interpolant: track.createInterpolant() }));
+  return clip;
 }
 
 export const MOOD_TABLE = acting.moods;
@@ -102,71 +87,39 @@ export function audioEnergy(waveform) {
   return Math.sqrt(square / waveform.length);
 }
 
-function feetOf(vrm) {
-  return ['leftFoot', 'rightFoot'].map((name) => vrm.humanoid.getRawBoneNode(name).getWorldPosition(new THREE.Vector3()));
-}
-
-function hideHiddenNodes(scene) {
-  scene.traverse((object) => {
-    if (object.userData.gltfExtensions?.KHR_node_visibility?.visible === false) object.visible = false;
+// The bones the clips move, standing; the figure's own follow them.
+export function rigOf({ bones, standing, hips }) {
+  const rig = new THREE.Group();
+  bones.forEach((name, at) => {
+    const bone = new THREE.Object3D();
+    bone.name = name;
+    if (standing[at]) bone.quaternion.fromArray(standing[at]);
+    if (name === 'hips' && hips) bone.position.fromArray(hips);
+    bone.userData = { rest: bone.position.clone(), stands: standing[at] !== null };
+    rig.add(bone);
   });
+  return rig;
 }
 
-function visibleBox(root) {
-  root.updateWorldMatrix(true, true);
-  const box = new THREE.Box3();
-  const part = new THREE.Box3();
-  root.traverseVisible((object) => {
-    if (!object.isMesh) return;
-    if (object.isSkinnedMesh) {
-      object.computeBoundingBox();
-      part.copy(object.boundingBox);
-    } else {
-      if (!object.geometry.boundingBox) object.geometry.computeBoundingBox();
-      part.copy(object.geometry.boundingBox);
-    }
-    box.union(part.applyMatrix4(object.matrixWorld));
-  });
-  return box;
+// What the camera sees as the figure is drawn by it: clip space's Y runs down and its depth from 0 to 1.
+export function viewOf(camera) {
+  camera.updateMatrixWorld();
+  const clip = new THREE.Matrix4().set(1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0.5, 0.5, 0, 0, 0, 1);
+  return clip.multiply(camera.projectionMatrix).multiply(camera.matrixWorldInverse).elements;
 }
 
-function fitScene(vrm) {
-  VRMUtils.removeUnnecessaryVertices(vrm.scene);
-  VRMUtils.combineSkeletons(vrm.scene);
-  hideHiddenNodes(vrm.scene);
-  const size = visibleBox(vrm.scene).getSize(new THREE.Vector3());
-  const scale = size.y ? 2.7 / size.y : 1;
-  vrm.scene.scale.setScalar(scale);
-  const ground = visibleBox(vrm.scene).min.y;
-  const ankleHeight = Math.min(...feetOf(vrm).map((foot) => foot.y)) - ground;
-  vrm.scene.traverse((object) => { object.frustumCulled = false; });
-  vrm.humanoid.setNormalizedPose(standingPose(vrm));
-  vrm.update(0);
-  return ankleHeight;
-}
+let compiled;
+const figureModule = () => compiled ??= WebAssembly.compileStreaming(fetch(new URL('./figure.wasm', import.meta.url))).catch((error) => { compiled = undefined; throw error; });
 
 export class PuppetRuntime {
-  constructor(canvas, renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true })) {
+  constructor(canvas, picture = new Picture(canvas), module = figureModule) {
     this.canvas = canvas;
-    this.renderer = renderer;
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.scene = new THREE.Scene();
+    this.picture = picture;
+    this.module = module;
     this.camera = new THREE.PerspectiveCamera(28, 1, 0.05, 30);
     this.camera.position.set(0, 1.25, 6.4);
     this.camera.lookAt(0, 1.25, 0);
-    this.stage = new THREE.Group();
-    this.idleRoot = new THREE.Group();
-    this.stage.add(this.idleRoot);
-    this.scene.add(this.stage);
-    this.scene.add(new THREE.HemisphereLight(0xd9e6ff, 0x15111d, 2.7));
-    const key = new THREE.DirectionalLight(0xffd9bf, 3.1);
-    key.position.set(2.5, 4, 3);
-    this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0x7d8cff, 2.4);
-    rim.position.set(-3, 2, -2);
-    this.scene.add(rim);
-    this.mixer = new THREE.AnimationMixer(this.idleRoot);
+    this.mixer = new THREE.AnimationMixer(new THREE.Group());
     this.animationActions = new Set();
     this.clips = new Map();
     this.handovers = new Map();
@@ -178,17 +131,13 @@ export class PuppetRuntime {
     this.nextIdleAt = Infinity;
     this.clock = new THREE.Clock();
     this.poseName = 'sit';
-    this.head = null;
+    this.faces = {};
     this.saccade = new THREE.Vector3();
-    this.gazeTarget = new THREE.Object3D();
-    this.gazeTarget.position.fromArray(GAZE_POINTS.camera);
-    this.scene.add(this.gazeTarget);
-    this.gazePoint = this.gazeTarget.position.clone();
+    this.gazePoint = new THREE.Vector3(...GAZE_POINTS.camera);
     this.gazeDestination = this.gazePoint.clone();
     this.gazeMode = 'camera';
     this.gazeUntil = 0;
     this.nextSaccade = 0;
-    this.gazeRotation = new THREE.Quaternion();
     this.nextBlink = performance.now() + 1200;
     this.blinkStart = 0;
     this.audio = null;
@@ -215,55 +164,29 @@ export class PuppetRuntime {
     this.frame = 0;
   }
   async load(bytes, valid = () => true, beforeCommit = async () => {}, stage = (name, work) => work()) {
-    const loader = new GLTFLoader();
-    loader.register((parser) => new VRMLoaderPlugin(parser));
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'model/gltf-binary' }));
-    let gltf;
-    try { gltf = await stage('parse', () => loader.loadAsync(url)); }
-    finally { URL.revokeObjectURL(url); }
-    const vrm = gltf.userData.vrm;
-    if (!vrm) throw new Error('file is not a VRM puppet');
-    VRMUtils.rotateVRM0(vrm);
-    if (!valid()) {
-      VRMUtils.deepDispose(vrm.scene);
-      return false;
-    }
-    try { await stage('select', beforeCommit); }
-    catch (error) {
-      VRMUtils.deepDispose(vrm.scene);
-      throw error;
-    }
-    const ankleHeight = await stage('fit', () => fitScene(vrm));
-    this.clear();
-    this.vrm = vrm;
-    this.ankleHeight = ankleHeight;
-    if (vrm.lookAt) vrm.lookAt.target = this.gazeTarget;
-    const head = vrm.humanoid?.getNormalizedBoneNode('head');
-    this.head = head ? { node: head, base: head.quaternion.clone() } : null;
-    const own = new Set(ownExpressions(vrm.expressionManager).map(([, expression]) => expression));
-    for (const expression of vrm.expressionManager?.expressions ?? []) {
-      if (!MOOD_EXPRESSIONS.includes(expression.expressionName.toLowerCase()) && !own.has(expression)) continue;
-      expression.overrideMouth = 'none';
-      expression.overrideBlink = 'none';
-      expression.overrideLookAt = 'none';
-    }
+    const module = await this.module();
+    const figure = await stage('parse', () => Figure.load(module, bytes));
+    if (!valid()) return false;
+    await stage('select', beforeCommit);
+    await stage('fit', () => this.picture.dress(figure));
+    this.unrig();
+    this.figure = figure;
+    this.rig = rigOf(figure);
+    this.faces = Object.fromEntries(figure.faces.map((name) => [name, 0]));
     this.clips.clear();
     this.clipAction = null;
     this.clipFallback = null;
     this.idleClip = null;
     this.pose(this.poseName);
-    this.idleRoot.add(vrm.scene);
     await stage('render', () => {
-      this.renderer.render(this.scene, this.camera);
-      this.renderer.getContext().finish();
+      this.show(0);
+      this.picture.finish();
     });
     return true;
   }
   async loadClips(entries) {
-    const vrm = this.vrm;
     for (const entry of entries) {
-      const clip = await animationClip(entry.data, entry.format, vrm);
-      if (this.vrm !== vrm) return;
+      const clip = animationClip(entry.data, this.rig);
       clip.userData.action = entry.action;
       this.clips.set(entry.action, clip);
     }
@@ -285,14 +208,19 @@ export class PuppetRuntime {
   variants(family) {
     return [...this.clips.keys()].filter((action) => clipFamily(action) === family);
   }
+  get lost() {
+    return this.picture.lost;
+  }
   clear() {
-    if (!this.vrm) return;
-    for (const clip of this.clips.values()) this.mixer.existingAction(clip, this.vrm.scene)?.stop();
-    this.mixer.uncacheRoot(this.vrm.scene);
-    this.idleRoot.remove(this.vrm.scene);
-    VRMUtils.deepDispose(this.vrm.scene);
-    this.vrm = null;
-    this.head = null;
+    this.unrig();
+    this.picture.undress();
+  }
+  unrig() {
+    if (!this.rig) return;
+    for (const clip of this.clips.values()) this.mixer.existingAction(clip, this.rig)?.stop();
+    this.mixer.uncacheRoot(this.rig);
+    this.figure = null;
+    this.rig = null;
   }
   async attachAudio(stream, owner = stream) {
     const epoch = ++this.audioEpoch;
@@ -341,18 +269,17 @@ export class PuppetRuntime {
     this.speech = [];
     this.speechUntil = 0;
     audio?.source.disconnect();
-    for (const name of VISEMES) {
-      this.mouthValues[name] = 0;
-      this.vrm?.expressionManager?.setValue(name, 0);
-    }
+    for (const name of VISEMES) this.mouthValues[name] = 0;
     await audio?.context.close().catch(() => {});
   }
   fit() {
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
-    this.renderer.setSize(width, height, false);
+    const scale = Math.min(devicePixelRatio, 2);
+    [this.canvas.width, this.canvas.height] = [Math.floor(width * scale), Math.floor(height * scale)];
     this.camera.aspect = width / height;
     this.camera.updateProjectionMatrix();
+    this.view = viewOf(this.camera);
   }
   pose(name) {
     if (!['sit', 'stand', 'listen'].includes(name)) throw new Error(`unknown pose ${name}`);
@@ -395,8 +322,8 @@ export class PuppetRuntime {
     if (Math.random() < acting.own.chance) this.showOwnExpression(now);
   }
   showOwnExpression(now = performance.now()) {
-    const own = ownExpressions(this.vrm?.expressionManager);
-    if (own.length) this.ownExpression = { name: pick(own)[0], until: now + acting.own.seconds * 1000 };
+    const own = this.figure?.own ?? [];
+    if (own.length) this.ownExpression = { name: pick(own), until: now + acting.own.seconds * 1000 };
   }
   playClip(name, fallback) {
     const clip = this.clips.get(name);
@@ -404,9 +331,9 @@ export class PuppetRuntime {
     const previous = this.clipAction;
     const handover = previous && this.handovers?.get(`${previous.getClip().userData.action}:${name}`);
     const duration = handover?.duration ?? (clipFamily(name) === IDLES.stand ? 0.6 : 0.18);
-    const scheduled = [...this.clips.values()].map((loaded) => this.mixer.existingAction(loaded, this.vrm.scene)).filter((existing) => existing?.isScheduled());
+    const scheduled = [...this.clips.values()].map((loaded) => this.mixer.existingAction(loaded, this.rig)).filter((existing) => existing?.isScheduled());
     for (const outgoing of scheduled) outgoing.setEffectiveWeight(outgoing.getEffectiveWeight()).fadeOut(duration);
-    const action = this.mixer.clipAction(clip, this.vrm.scene).reset().setEffectiveWeight(1);
+    const action = this.mixer.clipAction(clip, this.rig).reset().setEffectiveWeight(1);
     if (handover) action.time = handover.offset;
     if (scheduled.some((outgoing) => outgoing !== action && outgoing.getEffectiveWeight() > 0)) action.fadeIn(duration);
     action.play();
@@ -463,37 +390,27 @@ export class PuppetRuntime {
       this.playIdle(now);
     }
   }
-  updateBasePose(delta) {
-    this.head?.node.quaternion.copy(this.head.base);
-    this.mixer.update(delta);
-    this.head?.base.copy(this.head.node.quaternion);
-  }
-  updateMood(manager, now = performance.now(), delta = 1 / ACTIVE_FPS) {
+  updateMood(now = performance.now(), delta = 1 / ACTIVE_FPS) {
     const mood = MOOD_TABLE[this.moodName];
     const own = this.ownExpression && now < this.ownExpression.until ? this.ownExpression.name : null;
-    for (const expression of manager.expressions) {
-      const name = expression.expressionName.toLowerCase();
-      if (MOOD_EXPRESSIONS.includes(name)) expression.weight = THREE.MathUtils.lerp(expression.weight, own ? 0 : mood?.[name] ?? 0, ease(0.12, delta));
+    for (const name of this.figure.faces) {
+      const wanted = this.figure.own.includes(name) ? Number(name === own) : MOOD_EXPRESSIONS.includes(name.toLowerCase()) ? own ? 0 : mood?.[name.toLowerCase()] ?? 0 : null;
+      if (wanted !== null) this.faces[name] = THREE.MathUtils.lerp(this.faces[name], wanted, ease(0.12, delta));
     }
-    for (const [name, expression] of ownExpressions(manager)) expression.weight = THREE.MathUtils.lerp(expression.weight, name === own ? 1 : 0, ease(0.12, delta));
   }
   updateFace(now, delta = 1 / ACTIVE_FPS) {
-    const manager = this.vrm?.expressionManager;
-    if (manager) {
-      if (!this.sleeping && now >= this.nextBlink && !this.blinkStart) this.blinkStart = now;
-      const phase = this.blinkStart ? (now - this.blinkStart) / 180 : 0;
-      manager.setValue('blink', this.sleeping ? 1 : Math.sin(Math.min(1, phase) * Math.PI));
-      if (phase >= 1) {
-        this.blinkStart = 0;
-        this.nextBlink = now + 2200 + Math.random() * 4200;
-      }
-      this.updateMood(manager, now, delta);
-      this.updateMouth(manager, now, delta);
+    if (!this.sleeping && now >= this.nextBlink && !this.blinkStart) this.blinkStart = now;
+    const phase = this.blinkStart ? (now - this.blinkStart) / 180 : 0;
+    this.faces.blink = this.sleeping ? 1 : Math.sin(Math.min(1, phase) * Math.PI);
+    if (phase >= 1) {
+      this.blinkStart = 0;
+      this.nextBlink = now + 2200 + Math.random() * 4200;
     }
+    this.updateMood(now, delta);
+    this.updateMouth(now, delta);
     this.updateGaze(now, delta);
   }
   updateGaze(now, delta = 1 / ACTIVE_FPS) {
-    if (!this.vrm?.lookAt) return;
     if (this.gazeMode !== 'camera' && now >= this.gazeUntil) {
       this.gazeMode = 'camera';
       this.nextSaccade = now;
@@ -506,15 +423,8 @@ export class PuppetRuntime {
       this.gazeDestination.fromArray(GAZE_POINTS.camera).add(this.saccade);
     } else if (this.gazeMode !== 'camera') this.gazeDestination.fromArray(GAZE_POINTS[this.gazeMode]);
     this.gazePoint.lerp(this.gazeDestination, ease(0.08, delta));
-    this.gazeTarget.position.copy(this.gazePoint);
-    const head = this.head?.node;
-    if (!head) return;
-    const yaw = THREE.MathUtils.clamp(Math.atan2(this.gazePoint.x, this.gazePoint.z) * 0.18, -0.14, 0.14);
-    const pitch = THREE.MathUtils.clamp(-Math.atan2(this.gazePoint.y - 1.25, Math.hypot(this.gazePoint.x, this.gazePoint.z)) * 0.14, -0.08, 0.08);
-    this.gazeRotation.setFromEuler(new THREE.Euler(pitch, yaw, 0));
-    head.quaternion.multiply(this.gazeRotation);
   }
-  updateMouth(manager, now = performance.now(), delta = 1 / ACTIVE_FPS) {
+  updateMouth(now = performance.now(), delta = 1 / ACTIVE_FPS) {
     let targets;
     if (this.audio) {
       this.audio.analyser.getByteTimeDomainData(this.audio.waveform);
@@ -525,22 +435,31 @@ export class PuppetRuntime {
     }
     for (const name of VISEMES) {
       this.mouthValues[name] = THREE.MathUtils.lerp(this.mouthValues[name], targets?.[name] ?? 0, ease(0.65, delta));
-      manager.setValue(name, this.mouthValues[name]);
+      this.faces[name] = this.mouthValues[name];
     }
   }
-  plantFeet() {
-    const { humanoid, scene } = this.vrm;
-    humanoid.update();
-    const [left, right] = feetOf(this.vrm);
-    scene.position.x -= (left.x + right.x) / 2;
-    scene.position.y += this.ankleHeight - Math.min(left.y, right.y);
-    scene.position.z -= (left.z + right.z) / 2;
+  // Steps the figure as its clips, faces and gaze stand, and draws it.
+  show(elapsed) {
+    const rotations = {};
+    for (const { name, quaternion, userData } of this.rig.children) if (userData.stands || !quaternion.equals(STILL)) rotations[name] = quaternion.toArray();
+    const loudest = VISEMES.reduce((most, name) => this.mouthValues[name] > this.mouthValues[most] ? name : most);
+    this.figure.step(this.figure.row({
+      elapsed,
+      mouth: this.mouthValues[loudest],
+      viseme: VRCHAT_VISEMES[loudest],
+      blink: this.faces.blink,
+      look: this.gazePoint.toArray(),
+      hips: this.figure.hips && this.rig.getObjectByName('hips').position.toArray(),
+      rotations,
+      faces: this.faces,
+    }));
+    this.picture.draw(this.view);
   }
   recordAnimation() {
     if (!this.onAnimation) return;
     const clips = [];
     for (const action of this.animationActions ?? []) {
-      if (action.getRoot() !== this.idleRoot && action.getRoot() !== this.vrm?.scene) {
+      if (action.getRoot() !== this.rig) {
         this.animationActions.delete(action);
         continue;
       }
@@ -550,9 +469,8 @@ export class PuppetRuntime {
     const state = JSON.stringify(clips);
     if (state === this.animationState) return;
     this.animationState = state;
-    const hips = this.vrm?.humanoid?.getRawBoneNode('hips');
-    const hipHeight = hips ? Number(hips.getWorldPosition(new THREE.Vector3()).y.toFixed(4)) : null;
-    this.onAnimation({ clips, hip_height: hipHeight });
+    const height = this.figure?.hipsHeight();
+    this.onAnimation({ clips, hip_height: height === undefined ? null : Number(height.toFixed(4)) });
   }
   resting() {
     return this.sleeping && (!this.clipAction || this.clipAction.getClip() === this.clips.get(this.idleClip));
@@ -567,18 +485,18 @@ export class PuppetRuntime {
   animate(now = performance.now()) {
     const delta = Math.min(this.clock.getDelta(), 0.1);
     this.updatePose(now);
-    this.updateBasePose(delta);
-    this.updateFace(now, delta);
-    if (this.vrm) this.plantFeet();
-    this.vrm?.update(delta);
+    this.mixer.update(delta);
+    if (this.figure) {
+      this.updateFace(now, delta);
+      this.show(delta);
+    }
     this.recordAnimation();
-    if (this.vrm) this.renderer.render(this.scene, this.camera);
   }
   dispose() {
     this.pause();
     this.resize.disconnect();
     this.detachAudio();
     this.clear();
-    this.renderer.dispose();
+    this.picture.dispose();
   }
 }

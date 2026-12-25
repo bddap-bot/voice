@@ -185,7 +185,7 @@ const fakePuppet = `
 export class PuppetRuntime {
   constructor(canvas) { this.canvas = canvas; this.calls = []; this.humanoidBone = 0; globalThis.testPuppet = this; }
   async load(bytes, valid, beforeCommit, stage) { await stage('select', beforeCommit); globalThis.firstVisible = { playable: 'Standing', order: [...transferOrder] }; const context = this.canvas.getContext('2d'); context.fillStyle = '#50c878'; context.fillRect(0, 0, this.canvas.width, this.canvas.height); return true; }
-  async loadClips(entries) { const before = this.humanoidBone; this.humanoidBone += entries.length; globalThis.clipMovement = { before, after: this.humanoidBone, loaded: entries.map((entry) => [entry.action, entry.format, entry.data]) }; }
+  async loadClips(entries) { const before = this.humanoidBone; this.humanoidBone += entries.length; globalThis.clipMovement = { before, after: this.humanoidBone, loaded: entries.map((entry) => [entry.action, entry.data]) }; }
   pose(...args) { this.calls.push(['pose', ...args]); }
   gesture(...args) { this.calls.push(['gesture', ...args]); }
   mood(...args) { this.calls.push(['mood', ...args]); }
@@ -469,11 +469,11 @@ async function driveLifecycle(testSetup, drive) {
 }
 
 async function runPuppetPage(html, { scale = 1, size = '390,844', mobile = false } = {}) {
-  const puppet = await readFile(new URL('../docs/puppet.js', import.meta.url));
-  const server = createServer((request, response) => {
-    const body = request.url === '/puppet.js' ? puppet : html;
-    response.writeHead(200, { 'content-type': request.url === '/puppet.js' ? 'text/javascript' : 'text/html' });
-    response.end(body);
+  const served = { '/puppet.js': 'text/javascript', '/figure-worker.js': 'text/javascript', '/figure.wasm': 'application/wasm' };
+  const server = createServer(async (request, response) => {
+    if (request.url === '/figure.vrm') return response.end(await readFile(new URL('../vr/golden/figure.vrm', import.meta.url)));
+    const type = served[request.url];
+    response.writeHead(200, { 'content-type': type ?? 'text/html' }).end(type ? await readFile(new URL(`../docs${request.url}`, import.meta.url)) : html);
   });
   try {
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -489,26 +489,6 @@ async function runPuppetPage(html, { scale = 1, size = '390,844', mobile = false
   }
 }
 
-function runVisibilityPage() {
-  return runPuppetPage(`<!doctype html><canvas id="puppet" style="width:390px;height:844px"></canvas><script type="module">
-import { PuppetRuntime } from '/puppet.js';
-const runtime = new PuppetRuntime(document.querySelector('#puppet'));
-runtime.pause();
-let renders = 0;
-runtime.renderer.render = () => { renders++; };
-runtime.animate(0);
-const beforeAvatar = renders;
-runtime.vrm = { update() {} };
-runtime.plantFeet = () => {};
-runtime.animate(0);
-const beforePlayable = renders;
-runtime.clipAction = { isRunning: () => true, getClip: () => null };
-runtime.animate(16);
-document.body.dataset.result = JSON.stringify({ beforeAvatar, beforePlayable, afterPlayable: renders });
-runtime.dispose();
-</script>`);
-}
-
 test('a new puppet runtime rests seated and asleep', async () => {
   const { result, stderr } = await runPuppetPage(`<!doctype html><canvas id="puppet"></canvas><script type="module">
 import { PuppetRuntime } from '/puppet.js';
@@ -519,9 +499,97 @@ runtime.dispose();
   assert.deepEqual(result, { pose: 'sit', asleep: true }, stderr);
 });
 
-test('headless Chromium renders an avatar before its animation clips arrive', async () => {
-  const { result, stderr } = await runVisibilityPage();
-  assert.deepEqual(result, { beforeAvatar: 0, beforePlayable: 1, afterPlayable: 2 }, stderr);
+test('headless Chromium draws a figure read in a worker before its clips arrive, and again once a lost context is restored', async () => {
+  const { result, stderr } = await runPuppetPage(`<!doctype html><canvas id="puppet" style="width:390px;height:844px"></canvas><script type="module">
+import { PuppetRuntime } from '/puppet.js';
+const canvas = document.querySelector('#puppet');
+const runtime = new PuppetRuntime(canvas);
+runtime.pause();
+const { gl } = runtime.picture;
+const covered = () => {
+  const pixels = new Uint8Array(4 * canvas.width * canvas.height);
+  gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  let opaque = 0;
+  for (let at = 3; at < pixels.length; at += 4) opaque += pixels[at] === 255;
+  return opaque / (canvas.width * canvas.height);
+};
+const load = async () => {
+  const drawn = await runtime.load(await (await fetch('/figure.vrm')).arrayBuffer()) && covered();
+  return { drawn, error: gl.getError() };
+};
+const event = (name) => new Promise((resolve) => canvas.addEventListener(name, resolve, { once: true }));
+try {
+  runtime.animate(0);
+  const empty = covered();
+  const first = await load();
+  const context = gl.getExtension('WEBGL_lose_context');
+  const lost = event('webglcontextlost');
+  context.loseContext();
+  await lost;
+  // A context may be restored only once its loss has been dispatched.
+  await new Promise((resolve) => setTimeout(resolve));
+  runtime.animate(0);
+  const restored = event('webglcontextrestored');
+  context.restoreContext();
+  await restored;
+  const second = await load();
+  document.body.dataset.result = JSON.stringify({ empty, first, second });
+} catch (error) { document.body.dataset.result = JSON.stringify({ error: String(error.stack) }); }
+</script>`);
+  assert.equal(result?.empty, 0, JSON.stringify(result) + stderr);
+  assert.ok(result.first.drawn > 0.05 && result.first.drawn < 0.5, JSON.stringify(result));
+  assert.equal(result.first.error, 0);
+  assert.deepEqual(result.second, result.first);
+});
+
+test('a figure replaced, refused halfway or cleared leaves nothing of itself on the GPU, and a file that holds none says why', async () => {
+  const { result, stderr } = await runPuppetPage(`<!doctype html><canvas id="puppet" style="width:39px;height:84px"></canvas><script type="module">
+import { PuppetRuntime } from '/puppet.js';
+const { prototype } = WebGL2RenderingContext;
+const live = new Set();
+for (const kind of ['Texture', 'Buffer', 'VertexArray', 'Program', 'Shader', 'Sampler']) {
+  const [create, remove] = [prototype['create' + kind], prototype['delete' + kind]];
+  prototype['create' + kind] = function (...given) { const made = create.apply(this, given); live.add(made); return made; };
+  prototype['delete' + kind] = function (made) { live.delete(made); return remove.call(this, made); };
+}
+const canvas = document.querySelector('#puppet');
+const runtime = new PuppetRuntime(canvas);
+runtime.pause();
+const load = async (path) => runtime.load(await (await fetch(path)).arrayBuffer()).then(() => null, (error) => error.message);
+const opaque = () => {
+  const { gl } = runtime.picture;
+  const pixels = new Uint8Array(4 * canvas.width * canvas.height);
+  gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+  return pixels.some((value) => value);
+};
+try {
+  const counts = [live.size];
+  const faults = [await load('/figure.vrm')];
+  const drawn = opaque();
+  counts.push(live.size);
+  faults.push(await load('/figure.vrm'));
+  counts.push(live.size);
+  const { linkProgram } = prototype;
+  let links = 0;
+  prototype.linkProgram = function (program) { if (++links === 2) throw new Error('no room'); return linkProgram.call(this, program); };
+  faults.push(await load('/figure.vrm'));
+  prototype.linkProgram = linkProgram;
+  counts.push(live.size);
+  faults.push(await load('/'));
+  counts.push(live.size);
+  runtime.clear();
+  counts.push(live.size);
+  document.body.dataset.result = JSON.stringify({ counts, faults, drawn, cleared: !opaque() });
+} catch (error) { document.body.dataset.result = JSON.stringify({ error: String(error.stack) }); }
+</script>`);
+  assert.ok(result?.counts, JSON.stringify(result) + stderr);
+  const [bare, worn] = result.counts;
+  assert.ok(worn > bare);
+  assert.deepEqual(result.counts, [bare, worn, worn, worn, worn, bare]);
+  assert.deepEqual(result.faults.slice(0, 3), [null, null, 'no room']);
+  assert.match(result.faults[3], /\S{3,} \S+/);
+  assert.doesNotMatch(result.faults[3], /unreachable/);
+  assert.deepEqual([result.drawn, result.cleared], [true, true]);
 });
 
 async function runLayoutPage() {
@@ -1207,7 +1275,7 @@ window.addEventListener('test-ready', async () => {
   document.body.dataset.result = JSON.stringify({ requests: puppetRequests, cacheKeys: [...puppetCache.keys()].map((url) => new URL(url).pathname.split('/').at(-1)), clipMovement, firstVisible: { ...firstVisible, order: firstVisible.order.slice(0, 1) } });
 });
 `);
-  assert.deepEqual(result, { requests: ['42'], cacheKeys: ['hash-42.vrm', 'sit-hash.motion', 'idle-hash.motion'], clipMovement: { before: 0, after: 2, loaded: [['sit', 'motion', { clip: 'sit.fbx' }], ['idle', 'motion', { clip: 'idle.fbx' }]] }, firstVisible: { playable: 'Standing', order: ['42'] } }, stderr);
+  assert.deepEqual(result, { requests: ['42'], cacheKeys: ['hash-42.vrm', 'sit-hash.motion', 'idle-hash.motion'], clipMovement: { before: 0, after: 2, loaded: [['sit', { clip: 'sit.fbx' }], ['idle', { clip: 'idle.fbx' }]] }, firstVisible: { playable: 'Standing', order: ['42'] } }, stderr);
 });
 
 test('a first switch to an unseen puppet sits right after its first render, with no relay traffic between, and the selector stays live', async () => {
@@ -1235,6 +1303,42 @@ window.addEventListener('test-ready', async () => {
   assert.deepEqual(result.sentBetween, [], stderr);
   assert.equal(result.disabled, false);
   assert.equal(result.selected, '43');
+});
+
+test('a drawing context lost and restored shows the avatar worn, or the one that was loading, even if it failed before the loss was announced', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  await until(() => globalThis.clipMovement);
+  const choice = document.querySelector('#puppet-choice');
+  const context = (event) => document.querySelector('#puppet').dispatchEvent(new Event('webglcontext' + event));
+  const loads = () => spans().filter((span) => span.name === 'avatar-load').length;
+  context('lost');
+  context('restored');
+  await until(() => loads() === 2);
+  const worn = choice.value;
+  globalThis.holdPuppet = '43';
+  choice.value = '43';
+  choice.dispatchEvent(new Event('change'));
+  await until(() => globalThis.releasePuppet);
+  context('lost');
+  context('restored');
+  releasePuppet();
+  await until(() => loads() === 4);
+  const second = choice.value;
+  const { load } = testPuppet;
+  Object.assign(testPuppet, { lost: true, load: async () => { throw new Error('no context'); } });
+  choice.value = '44';
+  choice.dispatchEvent(new Event('change'));
+  await until(() => loads() === 5);
+  await nextTask();
+  context('lost');
+  Object.assign(testPuppet, { lost: false, load });
+  context('restored');
+  await until(() => loads() === 6);
+  document.body.dataset.result = JSON.stringify({ worn, then: second, last: choice.value, status: document.querySelector('#status').textContent });
+});
+`);
+  assert.deepEqual(result, { worn: '42', then: '43', last: '44', status: '' }, stderr);
 });
 
 test('choosing again mid-load supersedes the pending puppet without an error', async () => {

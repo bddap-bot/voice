@@ -17,7 +17,7 @@ use crate::vrm::{Material, Model, Pose};
 /// The host's name for the wearer, whose controllers and fingertip touch the figure as another player's hands do.
 const WEARER: u64 = 1;
 /// The wearer's hands the figure feels, each named across frames by its place here, with its contact tags.
-const HANDS: [(&str, &[&str]); 3] = [("left controller", crate::vrm::hands::HAND[0]), ("right controller", crate::vrm::hands::HAND[1]), (crate::FINGERTIP, crate::vrm::hands::FINGER)];
+const HANDS: [(&str, &[&str]); 3] = [("left controller", crate::vrm::hands::HAND[0]), ("right controller", crate::vrm::hands::HAND[1]), (crate::mover::FINGERTIP, crate::vrm::hands::FINGER)];
 
 /// Where a PhysBone chain ends, as the core's replay places its tips, with the chain's length to it from its root at
 /// rest.
@@ -169,6 +169,9 @@ impl Default for Inputs {
     }
 }
 
+/// Colours across a radial's bar, enough that each authored step of a stepped one shows.
+const SWATCHES: usize = 48;
+
 /// An exporter file read for wearing, everything but its evaluator, which holds what one thread alone may use: the
 /// figure is read aside and its evaluator built where it is drawn.
 pub struct Unbuilt {
@@ -181,7 +184,7 @@ pub struct Unbuilt {
 impl Unbuilt {
     /// `styles` are the figure's materials, in record order; `humanoid` the nodes the overlay poses. Its menu's swatches are read here, from an evaluator of their own.
     pub fn new(avatar: avatar_core::Avatar, styles: Vec<Style>, humanoid: Vec<usize>) -> Result<Unbuilt, String> {
-        let strips = swatches(&avatar, crate::SWATCHES)?;
+        let strips = swatches(&avatar, SWATCHES)?;
         Ok(Unbuilt { avatar, styles, humanoid, strips })
     }
 
@@ -565,7 +568,7 @@ mod tests {
         let rest = touched.tip_places();
         let (tip, at) = touched.tips.iter().zip(&rest).max_by(|a, b| a.0.length.total_cmp(&b.0.length)).unwrap();
         let reach = tip.length * size * 0.3;
-        let finger = [Hand::sphere(crate::FINGERTIP, body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), reach)];
+        let finger = [Hand::sphere(crate::mover::FINGERTIP, body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), reach)];
         let mut nearest = f32::INFINITY;
         for _ in 0..30 {
             let reach = touched.step(&model, &mut model.rest(), body, &finger, Inputs::default(), DELTA, &mut hidden);

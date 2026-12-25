@@ -4,31 +4,45 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# The page's figure, built for WebAssembly from the modules it shares with the overlay.
+[lib]
+name = "figure"
+path = "src/page.rs"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
 [dependencies]
-openvr_sys = "2"
-ash = "0.38"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 glam = "0.29"
 image-webp = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+base64 = "0.22"
+sha2 = "0.10"
+tracing = "0.1"
+fastrand = "2"
+naga = { version = "26", features = ["wgsl-in", "spv-out", "glsl-out"] }
+# The core's own glam, in which its evaluator takes and gives poses.
+core-glam = { package = "glam", version = "0.34", features = ["libm"] }
+avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "72060f5818b6c6fb12be512c3382d79b763cda3e" }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+openvr_sys = "2"
+ash = "0.38"
 iroh = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 flate2 = "1"
-base64 = "0.22"
 font8x8 = { version = "0.3", default-features = false }
 str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
 opus = "0.4"
 pulseaudio = "0.3"
 futures = "0.3"
-fastrand = "2"
 tract-onnx = "0.21"
-sha2 = "0.10"
 sonora = "0.3"
 regex = "1"
 unicode-normalization = "0.1"
 wasmi = { version = "2", default-features = false, features = ["std", "validate", "auto-dispatch"] }
-tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "ansi"] }
 opentelemetry = { version = "0.33", default-features = false, features = ["trace", "logs"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs"] }
@@ -36,10 +50,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 opentelemetry-appender-tracing = "0.33"
 tracing-opentelemetry = "0.34"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-naga = { version = "26", features = ["wgsl-in", "spv-out"] }
-# The core's own glam, in which its evaluator takes and gives poses.
-core-glam = { package = "glam", version = "0.34", features = ["libm"] }
-avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "72060f5818b6c6fb12be512c3382d79b763cda3e" }
 
 [dev-dependencies]
 wat = "1"

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { MOOD_TABLE, PuppetRuntime, animationClip, audioEnergy, loudnessViseme, transcriptVisemes } from '../src/puppet.js';
+import { Figure } from '../src/figure.js';
+import { MOOD_TABLE, PuppetRuntime, animationClip, audioEnergy, loudnessViseme, rigOf, transcriptVisemes } from '../src/puppet.js';
 
 function waveform(amplitude) {
   return Uint8Array.from({ length: 256 }, (_, index) => 128 + Math.round(Math.sin(index / 3) * amplitude));
 }
+
+const settled = (runtime, now) => { for (let i = 0; i < 120; i++) runtime.updateMood(now); };
 
 test('silence closes every transcript-selected viseme', () => {
   const values = loudnessViseme('aa', waveform(0));
@@ -37,12 +39,11 @@ test('live amplitude opens the mouth between transcript vowels', () => {
     audio: { analyser: { getByteTimeDomainData: (data) => data.set(waveform(32)) }, waveform: new Uint8Array(256) },
     speech: [{ name: null, at: 100 }], speechUntil: 200,
     mouthValues: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 },
-    waitingForHub: true,
+    waitingForHub: true, faces: {},
   });
-  const values = {};
-  runtime.updateMouth({ setValue: (name, value) => { values[name] = value; } }, 150);
-  assert.ok(values.aa > 0.4);
-  assert.deepEqual(Object.keys(values).filter((name) => name !== 'aa' && values[name]), []);
+  runtime.updateMouth(150);
+  assert.ok(runtime.faces.aa > 0.4);
+  assert.deepEqual(Object.keys(runtime.faces).filter((name) => name !== 'aa' && runtime.faces[name]), []);
 });
 
 test('moods are bounded expression weights, with an empty neutral target', () => {
@@ -96,31 +97,20 @@ test('a gesture plays one of its numbered variants, and a mood with a body clip 
   } finally { Math.random = random; }
 });
 
-test("an idle switch sometimes shows one of the avatar's own expressions in place of the mood", async () => {
-  const { VRMExpression, VRMExpressionManager, VRMExpressionMorphTargetBind } = await import('@pixiv/three-vrm');
-  const manager = new VRMExpressionManager();
-  const mesh = new THREE.Mesh();
-  mesh.morphTargetInfluences = [0, 0];
-  for (const [index, name] of ['happy', 'smug'].entries()) {
-    const expression = new VRMExpression(name);
-    expression.addBind(new VRMExpressionMorphTargetBind({ primitives: [mesh], index, weight: 1 }));
-    manager.registerExpression(expression);
-  }
-  assert.deepEqual(Object.keys(manager.customExpressionMap), ['smug']);
+test("an idle switch sometimes shows one of the avatar's own expressions in place of the mood", () => {
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    moodName: 'pleased', vrm: { expressionManager: manager }, clips: new Map([['idle', {}], ['idle-2', {}]]), poseName: 'stand',
+    moodName: 'pleased', figure: { faces: ['happy', 'smug'], own: ['smug'] }, faces: { happy: 0, smug: 0 }, clips: new Map([['idle', {}], ['idle-2', {}]]), poseName: 'stand',
     playClip: () => {},
   });
-  const settle = (now) => { for (let i = 0; i < 120; i++) { runtime.updateMood(manager, now); manager.update(); } };
   const random = Math.random;
   try {
     Math.random = () => 0;
     runtime.playIdle(1000);
   } finally { Math.random = random; }
-  settle(1000);
-  assert.ok(mesh.morphTargetInfluences[1] > 0.95 && mesh.morphTargetInfluences[0] < 0.05, mesh.morphTargetInfluences.join());
-  settle(1000 + 60000);
-  assert.ok(mesh.morphTargetInfluences[1] < 0.05 && mesh.morphTargetInfluences[0] > 0.7, mesh.morphTargetInfluences.join());
+  settled(runtime, 1000);
+  assert.ok(runtime.faces.smug > 0.95 && runtime.faces.happy < 0.05, JSON.stringify(runtime.faces));
+  settled(runtime, 1000 + 60000);
+  assert.ok(runtime.faces.smug < 0.05 && runtime.faces.happy > 0.7, JSON.stringify(runtime.faces));
 });
 
 test('a standing gesture requested while seated stands first and then plays', () => {
@@ -141,35 +131,6 @@ test('a standing gesture requested while seated stands first and then plays', ()
   runtime.updatePose(1000);
   assert.deepEqual(played, ['stand', 'clap']);
   assert.equal(runtime.clipGesture, 'clap');
-});
-
-test('the gaze rotation stays bounded without a clip and across a clip handover', () => {
-  const run = (handover) => {
-    const head = new THREE.Bone();
-    const rest = head.quaternion.clone();
-    const first = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.08, -0.12, 0.04));
-    const second = new THREE.Quaternion().setFromEuler(new THREE.Euler(-0.14, 0.18, -0.06));
-    let frame = 0;
-    const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-      head: { node: head, base: rest.clone() },
-      mixer: { update() { if (handover && frame <= 90) head.quaternion.copy(frame < 90 ? first : second); } },
-    });
-    const gaze = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.03, 0, 0.04));
-    const samples = [];
-    for (; frame <= 180; frame++) {
-      runtime.updateBasePose(1 / 60);
-      head.quaternion.multiply(gaze);
-      if (frame % 30 === 0) samples.push(head.quaternion.clone());
-    }
-    return { rest, first, second, samples };
-  };
-  const idle = run(false);
-  assert.ok(Math.max(...idle.samples.map((rotation) => rotation.angleTo(idle.rest))) < 0.06);
-  assert.ok(idle.samples.at(-1).angleTo(idle.samples.at(-2)) < 1e-7);
-  const clipped = run(true);
-  assert.ok(clipped.samples[2].angleTo(clipped.first) < 0.06);
-  assert.ok(clipped.samples.at(-1).angleTo(clipped.second) < 0.06);
-  assert.ok(clipped.samples.at(-1).angleTo(clipped.samples.at(-2)) < 1e-7);
 });
 
 test('idle variants use random dwell and never repeat consecutively', () => {
@@ -193,40 +154,13 @@ test('idle variants use random dwell and never repeat consecutively', () => {
   assert.equal(runtime.nextIdleAt, 15000);
 });
 
-test('gaze is inert when a puppet has no look-at rig', () => {
-  const target = new THREE.Object3D();
-  const head = new THREE.Object3D();
-  const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm: {},
-    gazeTarget: target,
-    gazePoint: new THREE.Vector3(0, 1.25, 6.4),
-    gazeDestination: new THREE.Vector3(2.8, 1.35, 2.4),
-    gazeMode: 'away',
-    gazeUntil: 2200,
-    nextSaccade: 0,
-    gazeRotation: new THREE.Quaternion(),
-    head: { node: head },
-  });
-  runtime.updateGaze(1000);
-  assert.deepEqual(target.position.toArray(), [0, 0, 0]);
-  assert.deepEqual(head.quaternion.toArray(), [0, 0, 0, 1]);
-});
-
-test('sit and stand transitions keep model-root and head velocity bounded', () => {
-  const stage = new THREE.Group();
+test("sit and stand transitions keep the head's velocity bounded", () => {
   const model = new THREE.Group();
   const hips = new THREE.Bone();
   const head = new THREE.Bone();
   head.position.y = 1;
   hips.add(head);
-  const feet = [0.1, -0.1].map((x) => {
-    const foot = new THREE.Bone();
-    foot.position.set(x, -1, 0);
-    hips.add(foot);
-    return foot;
-  });
   model.add(hips);
-  stage.add(model);
   const clip = (name, times, angles) => new THREE.AnimationClip(name, times.at(-1), [
     new THREE.QuaternionKeyframeTrack(`${hips.uuid}.quaternion`, times, angles.flatMap((angle) => new THREE.Quaternion().setFromEuler(new THREE.Euler(angle, 0, 0)).toArray())),
     new THREE.VectorKeyframeTrack(`${hips.uuid}.position`, times, times.flatMap(() => [0, 1, 0])),
@@ -242,9 +176,7 @@ test('sit and stand transitions keep model-root and head velocity bounded', () =
     clip.userData.poseTracks = clip.tracks.map((track) => ({ name: track.name, valueSize: track.getValueSize(), interpolant: track.createInterpolant() }));
   }
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    stage,
-    vrm: { scene: model, humanoid: { update() {}, getRawBoneNode: (name) => ({ leftFoot: feet[0], rightFoot: feet[1] })[name] } },
-    ankleHeight: 0.1,
+    rig: model,
     mixer: new THREE.AnimationMixer(model),
     clips,
     clipAction: null,
@@ -256,67 +188,43 @@ test('sit and stand transitions keep model-root and head velocity bounded', () =
     handovers: new Map(),
   });
   runtime.prepareHandovers();
-  const modelPosition = new THREE.Vector3();
   const headPosition = new THREE.Vector3();
-  const previousModel = new THREE.Vector3();
   const previousHead = new THREE.Vector3();
-  const velocities = [];
   const handoverVelocities = [];
-  const sample = () => {
-    stage.updateMatrixWorld(true);
-    model.getWorldPosition(modelPosition);
-    head.getWorldPosition(headPosition);
-    velocities.push({ model: modelPosition.distanceTo(previousModel) * 60, head: headPosition.distanceTo(previousHead) * 60 });
-    previousModel.copy(modelPosition);
-    previousHead.copy(headPosition);
-  };
   runtime.playClip('idle', 'idle');
   for (let frame = 0; frame < 15; frame++) runtime.mixer.update(1 / 60);
-  runtime.plantFeet();
-  stage.updateMatrixWorld(true);
-  model.getWorldPosition(previousModel);
   head.getWorldPosition(previousHead);
   for (const pose of ['sit', 'stand']) {
     runtime.pose(pose);
     for (let frame = 0; frame < 60; frame++) {
       runtime.mixer.update(1 / 60);
       runtime.updatePose(frame * 1000 / 60);
-      runtime.plantFeet();
-      sample();
-      if (frame >= 30) handoverVelocities.push(velocities.at(-1));
+      head.getWorldPosition(headPosition);
+      if (frame >= 30) handoverVelocities.push(headPosition.distanceTo(previousHead) * 60);
+      previousHead.copy(headPosition);
     }
   }
-  assert.equal(stage.position.y, 0);
-  for (const part of ['model', 'head']) {
-    const peak = Math.max(...handoverVelocities.map((velocity) => velocity[part]));
-    assert.ok(peak < 0.3, `peak ${part} velocity ${peak}`);
-  }
+  assert.ok(Math.max(...handoverVelocities) < 0.3, `peak head velocity ${Math.max(...handoverVelocities)}`);
   assert.ok(runtime.handovers.get('sit:sit-idle').offset > 0.3, JSON.stringify(runtime.handovers.get('sit:sit-idle')));
   assert.ok(runtime.handovers.get('stand:idle').offset > 0.3, JSON.stringify(runtime.handovers.get('stand:idle')));
   assert.ok(runtime.handovers.get('sit:sit-idle').duration > 1.5);
   assert.ok(runtime.handovers.get('stand:idle').duration > runtime.handovers.get('sit:sit-idle').duration);
 });
 
-test('motions bind to each puppet by bone, mirroring VRM 0 and scaling hips to its height', async () => {
+test('a motion binds to the bones a figure stands on, its hips scaled to their height', () => {
   const motion = { name: 'Idle', duration: 1, hipsHeight: 100, tracks: [
     { name: 'hips.quaternion', times: [0, 1], values: [0.1, 0.2, 0.3, 0.9, 0, 0, 0, 1] },
     { name: 'hips.position', times: [0], values: [10, 100, 20] },
     { name: 'leftToes.quaternion', times: [0], values: [0, 0, 0, 1] },
   ] };
-  const hips = new THREE.Bone();
-  hips.name = 'Normalized_Hips';
-  const puppet = (metaVersion, height) => ({ meta: { metaVersion }, humanoid: { getNormalizedBoneNode: (name) => name === 'hips' ? hips : null, normalizedRestPose: { hips: { position: [0.5, height, 0.25] } } } });
-  const modern = await animationClip(motion, 'motion', puppet('1', 0.9));
-  assert.deepEqual(modern.tracks.map((track) => track.name), ['Normalized_Hips.quaternion', 'Normalized_Hips.position']);
-  assert.deepEqual(Array.from(modern.tracks[0].values), [0.1, 0.2, 0.3, 0.9, 0, 0, 0, 1].map(Math.fround));
-  assert.deepEqual(Array.from(modern.tracks[1].values), [10 * 0.009, 0.9, 20 * 0.009].map(Math.fround));
-  assert.equal(modern.userData.poseTracks[0].valueSize, 4);
-  const legacy = await animationClip(motion, 'motion', puppet('0', 1.2));
-  assert.deepEqual(Array.from(legacy.tracks[0].values), [-0.1, 0.2, -0.3, 0.9, -0, 0, -0, 1].map(Math.fround));
-  assert.deepEqual(Array.from(legacy.tracks[1].values), [-10 * 0.012, 1.2, -20 * 0.012].map(Math.fround));
-  const stray = { ...motion, tracks: [...motion.tracks, { name: 'rightHand.position', times: [0], values: [1, 2, 3] }] };
-  await assert.rejects(animationClip(stray, 'motion', puppet('1', 0.9)), /invalid motion track/);
-  await assert.rejects(animationClip({ ...motion, hipsHeight: 0 }, 'motion', puppet('1', 0.9)), /no source hips height/);
+  const rig = rigOf({ bones: ['hips'], standing: [[0, 0, 0, 1]], hips: [0.5, 0.9, 0.25] });
+  const clip = animationClip(motion, rig);
+  assert.deepEqual(clip.tracks.map((track) => track.name), ['hips.quaternion', 'hips.position']);
+  assert.deepEqual(Array.from(clip.tracks[0].values), [0.1, 0.2, 0.3, 0.9, 0, 0, 0, 1].map(Math.fround));
+  assert.deepEqual(Array.from(clip.tracks[1].values), [10 * 0.009, 0.9, 20 * 0.009].map(Math.fround));
+  assert.equal(clip.userData.poseTracks[0].valueSize, 4);
+  assert.throws(() => animationClip({ ...motion, tracks: [...motion.tracks, { name: 'rightHand.position', times: [0], values: [1, 2, 3] }] }, rig), /invalid motion track/);
+  assert.throws(() => animationClip({ ...motion, hipsHeight: 0 }, rig), /no source hips height/);
 });
 
 test('every loaded puppet shows its first clip at full weight on its first frame, and telemetry records only changed weights and hip height', () => {
@@ -336,7 +244,7 @@ test('every loaded puppet shows its first clip at full weight on its first frame
       value.userData.action = name;
       return [name, value];
     };
-    Object.assign(runtime, { vrm: { scene, humanoid: { getRawBoneNode: () => hips } }, clips: new Map([clip('idle', 1), clip('sit', 0)]) });
+    Object.assign(runtime, { rig: scene, figure: { hipsHeight: () => hips.getWorldPosition(new THREE.Vector3()).y }, clips: new Map([clip('idle', 1), clip('sit', 0)]) });
     runtime.playClip('idle', 'idle');
     runtime.mixer.update(1 / 60);
     runtime.recordAnimation();
@@ -365,7 +273,7 @@ test('expired idle dwell cannot interrupt a clip gesture or retain its gesture m
   const scene = new THREE.Group();
   const clip = (name) => new THREE.AnimationClip(name, 1, [new THREE.NumberKeyframeTrack('.position[y]', [0], [1])]);
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm: { scene }, mixer: new THREE.AnimationMixer(scene),
+    rig: scene, mixer: new THREE.AnimationMixer(scene),
     clips: new Map(['idle', 'idle-2', 'nod'].map((name) => [name, clip(name)])),
     poseName: 'stand', idleClip: 'idle', nextIdleAt: 0,
   });
@@ -394,7 +302,7 @@ test('interrupting a long seated fade removes every seated contribution by the n
     return value;
   };
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm: { scene }, mixer: new THREE.AnimationMixer(scene),
+    rig: scene, mixer: new THREE.AnimationMixer(scene),
     clips: new Map([['sit', clip('sit', 0.5)], ['sit-idle', clip('sit-idle', 0.5)], ['stand', clip('stand', 1)]]),
     handovers: new Map([['sit:sit-idle', { duration: 2, offset: 0 }]]), poseName: 'sit',
   });
@@ -431,7 +339,7 @@ test('a posture already held never replays or restarts a clip, so the hips hold 
     return [name, value];
   };
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm: { scene: model }, mixer: new THREE.AnimationMixer(model), handovers: new Map(), poseName: 'sit',
+    rig: model, mixer: new THREE.AnimationMixer(model), handovers: new Map(), poseName: 'sit',
     clips: new Map([clip('idle', [0, 1], [1.4, 1.4]), clip('sit-idle', [0, 1], [0.75, 0.75]), clip('sit', [0, 0.5, 0.8], [1.4, 0.75, 0.75]), clip('stand', [0, 0.5, 0.8], [0.75, 1.4, 1.4])]),
   });
   const hipHeights = (seconds) => Array.from({ length: seconds * 60 }, (_, frame) => {
@@ -455,150 +363,53 @@ test('a posture already held never replays or restarts a clip, so the hips hold 
   assert.ok(hipHeights(2).every((height) => Math.abs(height - 0.75) < 0.01), 'sit while seated must hold the seated idle');
 });
 
-test('asleep holds the eyes shut and waking reopens them, with no droop on the head', () => {
-  const head = new THREE.Object3D();
-  const values = {};
+test('asleep holds the eyes shut and waking reopens them', () => {
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
     moodName: null, sleeping: false, nextBlink: Infinity, blinkStart: 0,
     mouthValues: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 }, audio: null,
-    head: { node: head },
-    vrm: { expressionManager: { expressions: [], customExpressionMap: {}, setValue: (name, value) => { values[name] = value; } } },
+    figure: { faces: [], own: [] }, faces: {},
+    gazeMode: 'camera', nextSaccade: Infinity, gazePoint: new THREE.Vector3(), gazeDestination: new THREE.Vector3(), saccade: new THREE.Vector3(),
     clips: new Map(), poseName: 'sit',
   });
   runtime.asleep(true);
   for (const now of [1000, 9000]) {
     runtime.nextBlink = now - 1;
     runtime.updateFace(now);
-    assert.equal(values.blink, 1);
+    assert.equal(runtime.faces.blink, 1);
   }
   assert.equal(runtime.moodName, 'sleepy');
-  assert.deepEqual(head.quaternion.toArray(), [0, 0, 0, 1]);
   runtime.asleep(false);
   runtime.nextBlink = Infinity;
   runtime.updateFace(1000);
-  assert.equal(values.blink, 0);
+  assert.equal(runtime.faces.blink, 0);
   assert.equal(runtime.moodName, null);
 });
 
-for (const name of ['surprised', 'Surprised', 'SURPRISED']) test(`mood actions reach ${name} and neutral clears weights`, async () => {
-  const { VRMExpression, VRMExpressionManager, VRMExpressionMorphTargetBind } = await import('@pixiv/three-vrm');
-  const manager = new VRMExpressionManager();
-  const mesh = new THREE.Mesh();
-  mesh.morphTargetInfluences = [0, 0];
-  for (const [index, expressionName] of [name, 'angry'].entries()) {
-    const expression = new VRMExpression(expressionName);
-    expression.addBind(new VRMExpressionMorphTargetBind({ primitives: [mesh], index, weight: 1 }));
-    manager.registerExpression(expression);
-  }
-  const runtime = Object.assign(Object.create(PuppetRuntime.prototype), { moodName: null, clips: new Map() });
-  const settle = () => {
-    for (let i = 0; i < 120; i++) {
-      runtime.updateMood(manager);
-      manager.update();
-    }
-  };
+for (const name of ['surprised', 'Surprised', 'SURPRISED']) test(`mood actions reach ${name} and neutral clears weights`, () => {
+  const runtime = Object.assign(Object.create(PuppetRuntime.prototype), { moodName: null, clips: new Map(), figure: { faces: [name, 'angry'], own: [] }, faces: { [name]: 0, angry: 0 } });
   runtime.mood('surprised');
-  settle();
-  assert.ok(mesh.morphTargetInfluences[0] > 0.89, `${name} must move the face`);
+  settled(runtime);
+  assert.ok(runtime.faces[name] > 0.89, `${name} must move the face`);
   runtime.mood('angry');
-  settle();
-  assert.ok(mesh.morphTargetInfluences[1] > 0.77);
+  settled(runtime);
+  assert.ok(runtime.faces.angry > 0.77);
   runtime.mood('neutral');
-  settle();
-  assert.ok(mesh.morphTargetInfluences.every(value => value < 1e-6));
+  settled(runtime);
+  assert.ok(Object.values(runtime.faces).every((value) => value < 1e-6));
   assert.throws(() => runtime.mood('unknown'), /unknown mood/);
 });
 
-test('the feet anchor the puppet through sitting, gestures and standing while the hips move', async () => {
-  const scene = new THREE.Group();
-  scene.scale.setScalar(1.7);
-  new THREE.Group().add(scene);
-  const bone = (name, parent, x, y) => {
-    const node = new THREE.Bone();
-    node.name = name;
-    node.position.set(x, y, 0);
-    parent.add(node);
-    return node;
-  };
-  const hips = bone('Hips', scene, 0.3, 1);
-  const legs = ['Left', 'Right'].map((side, index) => {
-    const upper = bone(`${side}UpperLeg`, hips, index ? -0.1 : 0.1, 0);
-    const lower = bone(`${side}LowerLeg`, upper, 0, -0.45);
-    return { upper, lower, foot: bone(`${side}Foot`, lower, 0, -0.45) };
-  });
-  const nodes = { hips, leftFoot: legs[0].foot, rightFoot: legs[1].foot, leftUpperLeg: legs[0].upper, rightUpperLeg: legs[1].upper, leftLowerLeg: legs[0].lower, rightLowerLeg: legs[1].lower };
-  const node = (name) => nodes[name] ?? null;
-  const vrm = { scene, meta: { metaVersion: '1' }, humanoid: { update() {}, getRawBoneNode: node, getNormalizedBoneNode: node, normalizedRestPose: { hips: { position: hips.position.toArray() } } } };
-  const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm, ankleHeight: 0.1, mixer: new THREE.AnimationMixer(scene), clips: new Map(), handovers: new Map(),
-    poseName: 'stand', idleClip: 'idle', nextIdleAt: Infinity,
-  });
-  const bend = (angle, sign) => new THREE.Quaternion().setFromEuler(new THREE.Euler(sign * angle, 0, 0)).toArray();
-  const payload = (name, heights, offset, angles) => ({
-    name, duration: 1, hipsHeight: 1, tracks: [
-      { name: 'hips.position', times: [0, 0.5, 1], values: heights.flatMap((height, i) => [offset + i * 0.2, height, offset - i * 0.3]) },
-      ...['left', 'right'].flatMap((side) => [
-        { name: `${side}UpperLeg.quaternion`, times: [0, 1], values: angles.flatMap((angle) => bend(angle, -1)) },
-        { name: `${side}LowerLeg.quaternion`, times: [0, 1], values: angles.flatMap((angle) => bend(angle, 1)) },
-      ]),
-    ],
-  });
-  const entries = [
-    ['idle', [1, 1.02, 1], 0.1, [0, 0.05]], ['sit', [1, 0.7, 0.5], 0.4, [0, 1.5]],
-    ['sit-idle', [0.5, 0.52, 0.5], -0.2, [1.5, 1.45]], ['stand', [0.5, 0.8, 1], -0.5, [1.5, 0]],
-  ].map(([action, heights, offset, angles]) => ({ action, format: 'motion', data: payload(action, heights, offset, angles) }));
-  await runtime.loadClips(entries);
-  const left = new THREE.Vector3();
-  const right = new THREE.Vector3();
-  const hip = new THREE.Vector3();
-  const hipsSeen = [];
-  let time = 0;
-  const advance = (seconds) => {
-    for (let frame = 0; frame < seconds * 60; frame++) {
-      time += 1 / 60;
-      runtime.updateBasePose(1 / 60);
-      runtime.updatePose(time * 1000);
-      runtime.plantFeet();
-      legs[0].foot.getWorldPosition(left);
-      legs[1].foot.getWorldPosition(right);
-      assert.ok(Math.abs(left.x + right.x) < 1e-6, `feet X drift at ${time}`);
-      assert.ok(Math.abs(left.z + right.z) < 1e-6, `feet Z drift at ${time}`);
-      assert.ok(Math.abs(Math.min(left.y, right.y) - 0.1) < 1e-6, `feet height drift at ${time}`);
-      hipsSeen.push(hips.getWorldPosition(hip).clone());
-    }
-  };
-  runtime.playClip('idle', 'idle');
-  advance(1);
-  runtime.pose('sit');
-  advance(7);
-  await runtime.loadClips([{ action: 'clap', format: 'motion', data: payload('clap', [0.5, 0.55, 0.5], 0.8, [1.5, 1.5]) }]);
-  assert.equal(runtime.clipStance('clap'), 'sit');
-  runtime.gesture('clap');
-  assert.equal(runtime.poseName, 'sit');
-  advance(4);
-  runtime.pose('stand');
-  advance(5);
-  const spread = (axis) => Math.max(...hipsSeen.map((point) => point[axis])) - Math.min(...hipsSeen.map((point) => point[axis]));
-  assert.ok(Math.abs(spread('y') - 1.7 * 0.45 * (1 - Math.cos(1.5))) < 1e-6, `hips height spread ${spread('y')}`);
-  assert.ok(Math.abs(spread('z') - 1.7 * 0.45 * Math.sin(1.5)) < 1e-6, `hips depth spread ${spread('z')}`);
-});
-
 function gestureRuntime() {
-  const scene = new THREE.Group();
-  scene.add(new THREE.Mesh(new THREE.BoxGeometry(1, 2, 1)));
-  const vrm = {
-    scene, meta: { metaVersion: '1' }, update() {},
-    humanoid: { setNormalizedPose() {}, getNormalizedBoneNode: () => null, getRawBoneNode: () => scene },
-  };
   const clips = new Map(['idle', 'idle-2', 'sit-idle', 'sit', 'stand', 'wave', 'nod'].map((name) => {
     const clip = new THREE.AnimationClip(name, 1, [new THREE.VectorKeyframeTrack('.position', [0, 1], [0, 0, 0, 0, 0, 0])]);
     clip.userData.action = name;
     return [name, clip];
   }));
   return Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm, clips, mixer: new THREE.AnimationMixer(new THREE.Group()), idleRoot: new THREE.Group(),
+    rig: new THREE.Group(), clips, mixer: new THREE.AnimationMixer(new THREE.Group()),
+    module: async () => null, picture: { dress() {}, draw() {}, finish() {} },
     handovers: new Map(), poseName: 'stand', idleClip: null,
-    renderer: { render() {}, getContext: () => ({ finish() {} }) },
+    mouthValues: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 }, gazePoint: new THREE.Vector3(),
     nextIdleAt: Infinity, clipGesture: null, pendingGesture: null,
   });
 }
@@ -647,7 +458,7 @@ test('the paintOff pose cancels a queued standing gesture before the stand compl
 test('model reload drops clip and queued gestures and resumes idle rotation', async (t) => {
   const runtime = gestureRuntime();
   const replacement = gestureRuntime();
-  t.mock.method(GLTFLoader.prototype, 'loadAsync', async () => ({ userData: { vrm: replacement.vrm } }));
+  t.mock.method(Figure, 'load', async () => ({ bones: [], standing: [], hips: null, faces: [], own: [], row: () => [], step() {} }));
   for (const queued of [false, true]) {
     runtime.poseName = queued ? 'sit' : 'stand';
     runtime.playIdle(0);
@@ -672,17 +483,15 @@ test('model reload drops clip and queued gestures and resumes idle rotation', as
 });
 
 test('a replaced puppet leaves no actions or bindings in the shared mixer', () => {
-  const idleRoot = new THREE.Group();
+  const root = new THREE.Group();
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    idleRoot, mixer: new THREE.AnimationMixer(idleRoot), clips: new Map(), handovers: new Map(),
+    mixer: new THREE.AnimationMixer(root), clips: new Map(), handovers: new Map(),
   });
   const track = (name) => new THREE.AnimationClip(name, 1, [new THREE.VectorKeyframeTrack('.position', [0, 1], [0, 0, 0, 0, 1, 0])]);
   runtime.mixer.clipAction(track('base')).play();
   for (let puppet = 0; puppet < 4; puppet++) {
-    runtime.clear();
-    const scene = new THREE.Group();
-    idleRoot.add(scene);
-    runtime.vrm = { scene };
+    runtime.unrig();
+    runtime.rig = new THREE.Group();
     runtime.clips = new Map(['idle', 'wave'].map((name) => {
       const clip = track(name);
       clip.userData.action = name;
@@ -710,13 +519,12 @@ test('each animation event reports the weights its frame rendered across a gestu
   };
   const events = [];
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    vrm: { scene, humanoid: { getRawBoneNode: () => hips }, update() {} },
+    rig: scene, figure: { hipsHeight: () => hips.position.y },
     mixer: new THREE.AnimationMixer(scene),
     clips: new Map([clip('idle', 1), clip('nod', 0)]),
     poseName: 'stand', idleClip: 'idle', nextIdleAt: Infinity,
     clock: { getDelta: () => 1 / 60 },
-    renderer: { render() {} },
-    plantFeet() {}, updateFace() {},
+    show() {}, updateFace() {},
     onAnimation: (state) => events.push(state),
   });
   runtime.playClip('idle', 'idle');

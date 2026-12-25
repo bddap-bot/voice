@@ -8,8 +8,6 @@ struct Draw {
     focal: f32,
 }
 
-var<push_constant> draw: Draw;
-
 struct System {
     emitter: mat4x4<f32>,
     tint: vec4<f32>,
@@ -29,8 +27,6 @@ struct System {
     max_size: f32,
 }
 
-@group(0) @binding(0) var<storage, read> systems: array<System>;
-@group(0) @binding(1) var<storage, read> curves: array<vec4<f32>>;
 @group(0) @binding(2) var image: texture_2d<f32>;
 @group(0) @binding(3) var image_sampler: sampler;
 
@@ -79,8 +75,8 @@ fn life_curve(row: u32, u: f32, k: f32) -> vec4<f32> {
     let j = min(i + 1u, SAMPLES - 1u);
     let f = x - f32(i);
     let base = draw.system * ROWS * SAMPLES + row * SAMPLES;
-    let low = mix(curves[base + i], curves[base + j], f);
-    let high = mix(curves[base + SAMPLES + i], curves[base + SAMPLES + j], f);
+    let low = mix(curve(base + i), curve(base + j), f);
+    let high = mix(curve(base + SAMPLES + i), curve(base + SAMPLES + j), f);
     return mix(low, high, k);
 }
 
@@ -110,7 +106,7 @@ fn has(flags: u32, bit: u32) -> bool {
 
 @vertex
 fn vertex(corner: Corner, particle: Instance) -> Varying {
-    let system = systems[draw.system];
+    let system = drawn_system();
     var out: Varying;
     out.uv = corner.uv;
     out.color = particle.color;
@@ -225,11 +221,12 @@ fn vertex(corner: Corner, particle: Instance) -> Varying {
 // Blends as particles::Blend orders them, into the premultiplied image the compositor takes.
 @fragment
 fn fragment(input: Varying) -> @location(0) vec4<f32> {
-    let system = systems[draw.system];
+    let system = drawn_system();
     let unity = vec2<f32>(input.uv.x, 1.0 - input.uv.y) * system.uv.xy + system.uv.zw;
     let texel = textureSample(image, image_sampler, vec2<f32>(unity.x, 1.0 - unity.y));
     let particle = select(input.color, vec4<f32>(1.0), has(system.flags, UNTINTED));
-    let c = particle * system.tint * texel + vec4<f32>(system.emission, 0.0);
+    let lit = particle * system.tint * texel;
+    let c = vec4<f32>(displayed(lit.rgb + system.emission), lit.a);
     switch system.blend {
         case 0u: { return vec4<f32>(c.rgb, 1.0); }
         case 1u: {

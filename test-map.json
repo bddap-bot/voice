@@ -26,12 +26,15 @@
       ],
       "tests": [
         "nix-build vr/default.nix --no-out-link",
+        "npm run build",
+        "npm test",
+        "node scripts/pose-parity.mjs",
         "bash vr/check-catalog.sh",
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link",
         "nix-build vr/default.nix -A harness --no-out-link"
       ],
-      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it"
+      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it; the page's figure is built from the same modules, so the page's tests run it, and its pose is held beside the overlay's on the golden figure and avatar-core's fixture"
     },
     {
       "paths": [
@@ -39,9 +42,21 @@
       ],
       "tests": [
         "node --check scripts/vr-golden.mjs",
+        "npm run build",
+        "PATH=\"$(nix-build '<nixpkgs>' -A libwebp --no-out-link)/bin:$PATH\" node scripts/vr-golden.mjs && git diff --exit-code vr/golden",
         "nix-build vr/default.nix --no-out-link"
       ],
       "why": "the script writes the page's golden render that the overlay host's build compares its own render against"
+    },
+    {
+      "paths": [
+        "scripts/pose-parity.mjs"
+      ],
+      "tests": [
+        "npm run build",
+        "node scripts/pose-parity.mjs"
+      ],
+      "why": "the script steps the page's figure and the overlay's over the same frames and fails where their poses part"
     },
     {
       "paths": [

@@ -84,7 +84,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 let kept = again.settings();
                 let mut parameters: Vec<_> = values.iter().filter(|&(name, before)| kept.get(name) != Some(before)).map(|(name, before)| serde_json::json!({"name": name, "before": before, "after": kept.get(name)})).collect();
                 parameters.sort_by_key(|parameter| parameter["name"].to_string());
-                let line = serde_json::json!({"avatar": avatar.id, "rewear": path, "differs": differs, "parametersChanged": parameters, "hiddenBefore": puppet.drawn.hidden, "hiddenAfter": again.drawn.hidden});
+                let line = serde_json::json!({"avatar": avatar.id, "rewear": path, "differs": differs, "parametersChanged": parameters, "hiddenBefore": puppet.drawn.scene.hidden, "hiddenAfter": again.drawn.scene.hidden});
                 println!("{line}");
                 lines.push(line.to_string());
                 pair(&after, &worn, &pictures.join(format!("rewear-{number:03}.png")))?;
@@ -256,7 +256,7 @@ pub fn walk(args: &[String]) -> Result<(), String> {
             continue;
         }
         let springs = puppet.spring_motion(&worlds).into_iter().map(|(_, name, _, at)| (name, at));
-        for (name, at) in puppet.model.humanoid_points(&worlds, &WALKERS).into_iter().map(|(name, at)| (name.to_owned(), at)).chain(springs) {
+        for (name, at) in puppet.mover.model.humanoid_points(&worlds, &WALKERS).into_iter().map(|(name, at)| (name.to_owned(), at)).chain(springs) {
             writeln!(points, "{}\t{name}\t{}\t{}\t{}", number / 3, at.x, at.y, at.z).map_err(|error| format!("points.tsv: {error}"))?;
         }
         puppet.draw(&worlds, local.mat4() * body);
@@ -415,7 +415,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     drop(bytes);
     // Poiyomi reflects the scene's cube where it holds two texels or more and the material is not forced to its own.
-    if let Some(material) = puppet.model.looks.reflects_scene.filter(|_| scene_cube[0] * scene_cube[1] >= 2) {
+    if let Some(material) = puppet.mover.model.looks.reflects_scene.filter(|_| scene_cube[0] * scene_cube[1] >= 2) {
         return Err(format!("the scene's reflection cube is {}x{} texels, which Poiyomi reflects on material {material} in place of its own, and the overlay draws only its own", scene_cube[0], scene_cube[1]));
     }
     let mut tips = Vec::new();
@@ -431,7 +431,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         }
     }
     let mut listing = String::new();
-    if let Some(controls) = puppet.model.controls.as_ref().map(|controls| &controls.menu) {
+    if let Some(controls) = puppet.mover.model.controls.as_ref().map(|controls| &controls.menu) {
         list(controls, "", &mut listing);
     }
     let path = out.join("menu.tsv");
@@ -439,18 +439,18 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     meta["notes"].as_array_mut().unwrap().push("driven by avatar-core's evaluator".into());
 
     let mut written = String::new();
-    let mut drew = vec![false; puppet.particles.len()];
+    let mut drew = vec![false; puppet.mover.particles.len()];
     loop {
-        let Some((frame, pose)) = core.step(&puppet.model, &mut puppet.core.targets, &mut puppet.drawn.hidden)? else { break };
-        puppet.drawn.rematerial(&mut puppet.core.targets.shown);
-        if !puppet.particles.is_empty() {
-            crate::evaluated::drive_particles(&core.evaluator, &mut puppet.particles);
-            puppet.particles.step(&puppet.model.worlds(&pose), glam::Mat4::IDENTITY, RECORDED_DELTA);
+        let Some((frame, pose)) = core.step(&puppet.mover.model, &mut puppet.mover.core.targets, &mut puppet.drawn.scene.hidden)? else { break };
+        puppet.drawn.rematerial(&mut puppet.mover.core.targets.shown);
+        if !puppet.mover.particles.is_empty() {
+            crate::evaluated::drive_particles(&core.evaluator, &mut puppet.mover.particles);
+            puppet.mover.particles.step(&puppet.mover.model.worlds(&pose), glam::Mat4::IDENTITY, RECORDED_DELTA);
         }
         for (at, drew) in drew.iter_mut().enumerate() {
-            *drew |= puppet.particles.shown(at);
+            *drew |= puppet.mover.particles.shown(at);
         }
-        let worlds = puppet.model.worlds(&pose);
+        let worlds = puppet.mover.model.worlds(&pose);
         if (window.0..window.1).contains(&frame) {
             for (id, (node, offset)) in &tips {
                 let at = worlds[*node].transform_point3(*offset);
@@ -458,7 +458,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             }
         }
         let Some(names) = renders.get(&frame) else { continue };
-        puppet.changed = puppet.skinned.morph(&pose.weights);
+        puppet.mover.changed = puppet.mover.skinned.morph(&pose.weights);
         puppet.draw(&worlds, glam::Mat4::IDENTITY);
         renderer.render(&puppet.drawn, [Some(view), None], glam::Mat4::IDENTITY, side)?;
         let picture = left(&renderer)?;
@@ -473,7 +473,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             image.save(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         }
     }
-    let drawn: Vec<&str> = drew.iter().enumerate().filter(|&(_, &drew)| drew).map(|(at, _)| puppet.model.name(puppet.particles.system(at).node).unwrap_or_default()).collect();
+    let drawn: Vec<&str> = drew.iter().enumerate().filter(|&(_, &drew)| drew).map(|(at, _)| puppet.mover.model.name(puppet.mover.particles.system(at).node).unwrap_or_default()).collect();
     meta["particles"] = serde_json::json!({"systems": drew.len(), "drawn": drawn});
     let path = out.join("tips.tsv");
     std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))

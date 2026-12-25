@@ -43,6 +43,56 @@ let
       done
     done
   '';
+  cargoLock = {
+    lockFile = ./Cargo.lock;
+    outputHashes."avatar-core-0.1.0" = "sha256-UYmOKkDa43SuovGqB6yxHA0pXVJLp1PMNDdpZstPqjo=";
+  };
+  # The crate with nothing of its own in it, whose compile every edit reuses.
+  empty = pkgs.runCommand "source" { } ''
+    mkdir -p $out/vr/src
+    cp ${./Cargo.toml} $out/vr/Cargo.toml
+    cp ${./Cargo.lock} $out/vr/Cargo.lock
+    echo 'fn main() {}' > $out/vr/src/main.rs
+    touch $out/vr/src/page.rs
+  '';
+  withDeps = deps: ''
+    # Cargo reads a dependency newer than its dependent as rebuilt; the store's one mtime keeps copy order out of that test.
+    cp -r --preserve=timestamps ${deps} target
+    chmod -R u+w target
+    find "$NIX_BUILD_TOP/cargo-vendor-dir" -exec touch -h -d @1 {} +
+  '';
+  # The page's figure: the overlay's own modules as WebAssembly.
+  page = let
+    common = {
+      version = "0.1.0";
+      cargoRoot = "vr";
+      inherit cargoLock;
+      nativeBuildInputs = [ pkgs.lld ];
+      auditable = false;
+      doCheck = false;
+      buildPhase = ''
+        runHook preBuild
+        (cd vr && CARGO_TARGET_DIR=$PWD/../target cargo build -j $NIX_BUILD_CORES --offline --release --lib --target wasm32-unknown-unknown)
+        runHook postBuild
+      '';
+    };
+    deps = pkgs.rustPlatform.buildRustPackage (common // {
+      pname = "voice-page-deps";
+      src = empty;
+      installPhase = ''
+        find target -name '*figure*' -prune -exec rm -rf {} +
+        cp -r target $out
+      '';
+    });
+  in pkgs.rustPlatform.buildRustPackage (common // {
+    pname = "voice-page";
+    src = pkgs.lib.fileset.toSource {
+      root = ./..;
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ../docs/poses/standing.json ../docs/moods.json ];
+    };
+    preBuild = withDeps deps;
+    installPhase = "install -Dm644 target/wasm32-unknown-unknown/release/figure.wasm $out/figure.wasm";
+  });
   # The newest glibc the standalone headset's SteamOS ships; the bundle runs on the system's own loader and libraries.
   deviceGlibc = "2.39";
   host = target: let
@@ -53,10 +103,7 @@ let
       version = "0.1.0";
       cargoRoot = "vr";
       buildAndTestSubdir = "vr";
-      cargoLock = {
-        lockFile = ./Cargo.lock;
-        outputHashes."avatar-core-0.1.0" = "sha256-UYmOKkDa43SuovGqB6yxHA0pXVJLp1PMNDdpZstPqjo=";
-      };
+      inherit cargoLock;
       nativeBuildInputs = [ target.buildPackages.cmake target.rustPlatform.bindgenHook ] ++ pkgs.lib.optionals cross [ pkgs.cargo-zigbuild ];
       dontUseCmakeConfigure = true;
     } // pkgs.lib.optionalAttrs cross {
@@ -73,15 +120,10 @@ let
     # Keyed on the manifest alone, so every worktree and edit reuses one compile of the crate graph per target.
     deps = target.rustPlatform.buildRustPackage (common // {
       pname = "voice-vr-deps";
-      src = pkgs.runCommand "source" { } ''
-        mkdir -p $out/vr/src
-        cp ${./Cargo.toml} $out/vr/Cargo.toml
-        cp ${./Cargo.lock} $out/vr/Cargo.lock
-        echo 'fn main() {}' > $out/vr/src/main.rs
-      '';
+      src = empty;
       dontCargoInstall = true;
       installPhase = ''
-        find target \( -name 'voice-vr*' -o -name 'voice_vr*' \) -prune -exec rm -rf {} +
+        find target \( -name 'voice-vr*' -o -name 'voice_vr*' -o -name '*figure*' \) -prune -exec rm -rf {} +
         cp -r target $out
       '';
     });
@@ -91,12 +133,7 @@ let
       root = ./..;
       fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/live.js ../docs/speaker.js ../docs/turn.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ];
     };
-    preBuild = ''
-      # Cargo reads a dependency newer than its dependent as rebuilt; the store's one mtime keeps copy order out of that test.
-      cp -r --preserve=timestamps ${deps} target
-      chmod -R u+w target
-      find "$NIX_BUILD_TOP/cargo-vendor-dir" -exec touch -h -d @1 {} +
-    '';
+    preBuild = withDeps deps;
     preCheck = ''
       export LD_LIBRARY_PATH=${pkgs.vulkan-loader}/lib
       export VK_ICD_FILENAMES=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json
@@ -140,7 +177,7 @@ let
     substitute ${./voice-vr.vrmanifest} $out/voice-vr.vrmanifest --replace-fail '"binary_path_linux": "@out@/bin/voice-vr"' '"binary_path_linux_arm": "bin/voice-vr"'
   '';
 in
-pkgs.runCommand "voice-vr-${native.version}" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = rec { inherit bundle; unchecked = native.overrideAttrs { doCheck = false; }; simulatedController = import ./simulated { inherit pkgs; }; harness = import ./harness { inherit pkgs simulatedController; }; }; } ''
+pkgs.runCommand "voice-vr-${native.version}" { nativeBuildInputs = [ pkgs.makeWrapper ]; passthru = rec { inherit bundle page; crates = native.cargoDeps; unchecked = native.overrideAttrs { doCheck = false; }; simulatedController = import ./simulated { inherit pkgs; }; harness = import ./harness { inherit pkgs simulatedController; }; }; } ''
   makeWrapper ${native}/bin/voice-vr $out/bin/voice-vr \
     --prefix LD_LIBRARY_PATH : ${runtimeLibraries} \
     --set-default VOICE_VR_SPEAKER_MODEL ${speakerModel} \

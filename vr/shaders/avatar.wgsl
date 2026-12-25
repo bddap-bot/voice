@@ -18,27 +18,13 @@ struct Frame {
     seconds: f32,
 }
 
-var<push_constant> draw: Draw;
-@group(1) @binding(0) var<uniform> frame: Frame;
-
-struct AudioLinkTexture {
-    texels: array<f32, AUDIO_LINK_TEXELS>,
-    sent: u32,
-}
-
 @group(0) @binding(0) var base_texture: texture_2d<f32>;
 @group(0) @binding(1) var shade_texture: texture_2d<f32>;
 @group(0) @binding(2) var texture_sampler: sampler;
 @group(0) @binding(3) var outline_width_texture: texture_2d<f32>;
-@group(0) @binding(4) var<storage, read> palette: array<mat4x4<f32>>;
-@group(0) @binding(5) var<storage, read> materials: array<MaterialData>;
-// One for each of `materials`.
-@group(0) @binding(6) var<storage, read> looks: array<Look>;
-@group(0) @binding(7) var<storage, read> audio_link: AudioLinkTexture;
 @group(0) @binding(8) var matcap_textures: texture_2d_array<f32>;
 @group(0) @binding(9) var cubes: texture_2d_array<f32>;
 @group(0) @binding(10) var edge_sampler: sampler;
-@group(0) @binding(11) var maps: binding_array<texture_2d<f32>, MAPS>;
 
 struct Vertex {
     @location(0) position: vec3<f32>,
@@ -60,9 +46,10 @@ struct Varying {
 }
 
 // Compiled with it, a shader's code of every feature its material does not draw folds away, and with it the registers it
-// would hold, which bound how many pixels the GPU shades at once. An outline hull whose colour takes nothing from the
-// surface's shading is one.
-override outline_unlit: bool;
+// would hold, which bound how many pixels the GPU shades at once.
+override outline_kind: u32;
+override base_textured: bool;
+override shade_textured: bool;
 
 fn tangent_of(packed: u32) -> vec4<f32> {
     if (packed & 1u) == 0u { return vec4<f32>(0.0); }
@@ -78,35 +65,35 @@ const NOWHERE = 0x7fc00000u;
 
 @vertex
 fn vertex(input: Vertex) -> Varying {
-    let skin = palette[input.joints.x] * input.weights.x + palette[input.joints.y] * input.weights.y + palette[input.joints.z] * input.weights.z + palette[input.joints.w] * input.weights.w;
+    let skin = joint(input.joints.x) * input.weights.x + joint(input.joints.y) * input.weights.y + joint(input.joints.z) * input.weights.z + joint(input.joints.w) * input.weights.w;
     var position = (skin * vec4<f32>(input.position, 1.0)).xyz;
     let normal = normalize((skin * vec4<f32>(input.normal, 0.0)).xyz);
-    let material = materials[draw.material];
+    let material = &materials[drawn()];
     var out: Varying;
     if draw.outline != 0u {
         let sampled = textureSampleLevel(outline_width_texture, texture_sampler, input.uv, 0.0);
-        var width = material.outline_width * select(sampled.g, sampled.a, material.outline_layered > 0.5);
-        if material.outline_screen > 0.5 {
-            width *= (frame.eyes[draw.eye].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[draw.eye].focal);
+        var width = (*material).outline_width * select(sampled.g, sampled.a, (*material).outline_layered > 0.5);
+        if (*material).outline_screen > 0.5 {
+            width *= (frame.eyes[drawn_eye()].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[drawn_eye()].focal);
         } else {
-            let hull = looks[draw.material].hull;
-            let far = distance(frame.eyes[draw.eye].camera, position) / frame.outline_scale;
+            let hull = looks[drawn()].hull;
+            let far = distance(frame.eyes[drawn_eye()].camera, position) / frame.outline_scale;
             width *= frame.outline_scale * mix(1.0, min(far, hull.reach), hull.fixed);
         }
         position += normal * width;
     }
-    out.clip = frame.eyes[draw.eye].view_projection * vec4<f32>(position, 1.0);
+    out.clip = frame.eyes[drawn_eye()].view_projection * vec4<f32>(position, 1.0);
     if draw.outline != 0u {
-        // The hull sits a hair behind the surface it outlines, as three-vrm draws it.
+        // The hull sits a hair behind the surface it outlines.
         out.clip.z += 1e-6 * out.clip.w;
         // A layer's zero-width vertex drops its triangles, as lilToon deletes them, so no back face shows there.
-        if material.outline_layered > 0.5 && (material.outline_width == 0.0 || textureSampleLevel(outline_width_texture, texture_sampler, input.uv, 0.0).a == 0.0) {
+        if (*material).outline_layered > 0.5 && ((*material).outline_width == 0.0 || textureSampleLevel(outline_width_texture, texture_sampler, input.uv, 0.0).a == 0.0) {
             out.clip = vec4<f32>(bitcast<f32>(NOWHERE));
         }
     }
     // The vertex's UV tile plus one, zero for none.
     let tile = input.frame >> 26u;
-    if tile != 0u && ((looks[draw.material].dropped >> (tile - 1u)) & 1u) != 0u {
+    if tile != 0u && ((looks[drawn()].dropped >> (tile - 1u)) & 1u) != 0u {
         out.clip = vec4<f32>(bitcast<f32>(NOWHERE));
     }
     out.normal = normal;
@@ -130,9 +117,10 @@ fn clock() -> f32 {
     return frame.seconds / 20.0;
 }
 
-fn toon(material: MaterialData, normal: vec3<f32>, direction: vec3<f32>) -> f32 {
-    let toony = material.shading_toony;
-    return clamp((dot(normal, direction) + material.shading_shift - (-1.0 + toony)) / max(2.0 - 2.0 * toony, 1e-4), 0.0, 1.0);
+// How far `normal` turns from shade to light towards `direction`.
+fn toon(normal: vec3<f32>, direction: vec3<f32>) -> f32 {
+    let material = &materials[drawn()];
+    return saturate((dot(normal, direction) + (*material).toon_from) * (*material).toon_by);
 }
 
 // lilToon's toon step of `v` across `border`, `blur` wide and widened by `width` (v's screen derivative) so it never
@@ -205,7 +193,7 @@ fn unpacked(texel: vec4<f32>, scale: f32) -> vec3<f32> {
 // The colour adjustments in Poiyomi's order, each under its channel of the mask: hue (red), gamma (alpha), saturation
 // (blue) and brightness (green); lilToon scales the saturation with the hue.
 fn adjusted(color: vec3<f32>, mask: vec4<f32>) -> vec3<f32> {
-    let l = &looks[draw.material];
+    let l = &looks[drawn()];
     var result = color;
     if (*l).hued == 1u { result = mix(color, hue(color, (*l).hue), mask.r); }
     if (*l).hued == 2u {
@@ -220,14 +208,15 @@ fn adjusted(color: vec3<f32>, mask: vec4<f32>) -> vec3<f32> {
     return clamp(mix(result, result * ((*l).brightness + 1.0), mask.g), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// `maps` is indexed by constants alone: a dynamic index needs a device feature the overlay does not ask for.
+// A slot its material never draws reads nothing, so its texture takes none of the few units a browser gives a shader.
 fn decal_texel(slot: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     switch slot {
-        case 0u: { return textureSampleGrad(maps[DECAL0], texture_sampler, uv, dx, dy); }
-        case 1u: { return textureSampleGrad(maps[DECAL1], texture_sampler, uv, dx, dy); }
-        case 2u: { return textureSampleGrad(maps[DECAL2], texture_sampler, uv, dx, dy); }
-        default: { return textureSampleGrad(maps[DECAL3], texture_sampler, uv, dx, dy); }
+        case 0u: { if (decal_slots & 1u) != 0u { return textureSampleGrad(decal0_map, texture_sampler, uv, dx, dy); } }
+        case 1u: { if (decal_slots & 2u) != 0u { return textureSampleGrad(decal1_map, texture_sampler, uv, dx, dy); } }
+        case 2u: { if (decal_slots & 4u) != 0u { return textureSampleGrad(decal2_map, texture_sampler, uv, dx, dy); } }
+        default: { if (decal_slots & 8u) != 0u { return textureSampleGrad(decal3_map, texture_sampler, uv, dx, dy); } }
     }
+    return vec4<f32>(0.0);
 }
 
 // `laid` over `base` by a look::ColorBlend.
@@ -266,7 +255,7 @@ struct Dressed {
 }
 
 fn lay_decal(slot: u32, dressed: ptr<function, Dressed>, uv: vec2<f32>, mask: f32, front: bool) {
-    let d = &looks[draw.material].decals[slot];
+    let d = &looks[drawn()].decals[slot];
     let cuts = (cutting_slots & (1u << slot)) != 0u && (*d).cuts != 0u;
     if (*d).on == 0u || (!cuts && (*d).alpha <= 0.0 && (*d).emission <= 0.0) { return; }
     var at = vec2<f32>(uv.x, 1.0 - uv.y);
@@ -304,11 +293,11 @@ fn bayer(at: vec2<u32>) -> f32 {
 
 // Poiyomi's basic dissolve: past its noise, `amount` turns the surface to its dissolved colour, through an edge.
 fn dissolve(dressed: ptr<function, Dressed>, uv: vec2<f32>, mask: f32) {
-    let d = &looks[draw.material].dissolve;
+    let d = &looks[drawn()].dissolve;
     let dissolved = themed((*d).color, (*d).color_theme);
     let rim = themed((*d).edge, (*d).edge_theme).rgb;
-    let noise_texel = textureSample(maps[DISSOLVE_NOISE], texture_sampler, placed(uv, (*d).noise_st + vec4<f32>(0.0, 0.0, (*d).noise_pan * clock()))).r;
-    let detail_texel = textureSample(maps[DISSOLVE_DETAIL], texture_sampler, placed(uv, (*d).detail_st + vec4<f32>(0.0, 0.0, (*d).detail_pan * clock()))).r;
+    let noise_texel = dissolve_noise_map_at(placed(uv, (*d).noise_st + vec4<f32>(0.0, 0.0, (*d).noise_pan * clock()))).r;
+    let detail_texel = dissolve_detail_map_at(placed(uv, (*d).detail_st + vec4<f32>(0.0, 0.0, (*d).detail_pan * clock()))).r;
     let coarse = select(noise_texel, 1.0 - noise_texel, (*d).noise_inverted != 0u);
     let fine = select(detail_texel, 1.0 - detail_texel, (*d).detail_inverted != 0u);
     var amount = saturate((*d).amount);
@@ -326,21 +315,22 @@ fn dissolve(dressed: ptr<function, Dressed>, uv: vec2<f32>, mask: f32) {
 }
 
 fn dress(input: Varying, front: bool, mask: vec4<f32>) -> Dressed {
-    let material = materials[draw.material];
-    let l = &looks[draw.material];
-    let main = textureSample(base_texture, texture_sampler, placed(input.uv, (*l).st)) * material.base;
+    let material = &materials[drawn()];
+    let l = &looks[drawn()];
+    var main = (*material).base;
+    if base_textured { main *= textureSample(base_texture, texture_sampler, placed(input.uv, (*l).st)); }
     var dressed = Dressed(main.rgb, main.a, vec3<f32>(0.0));
     if adjusts { dressed.color = adjusted(main.rgb, mask); }
     if alpha_reached && (*l).alpha_mask != 0u {
-        let texel = textureSample(maps[MASKS], texture_sampler, input.uv).b;
+        let texel = masks_map_at(input.uv).b;
         var by = saturate(texel * (*l).alpha_mask_strength + select((*l).alpha_mask_value, -(*l).alpha_mask_value, (*l).alpha_mask_inverted != 0u));
         by = select(by, 1.0 - by, (*l).alpha_mask_inverted != 0u);
         dressed.alpha = cut(dressed.alpha, by, (*l).alpha_mask);
     }
-    dressed.alpha = coverage(dressed.alpha, material.alpha_add);
-    if dissolves { dissolve(&dressed, input.uv, textureSample(maps[RIM_MASKS], texture_sampler, input.uv).b); }
+    dressed.alpha = coverage(dressed.alpha, (*material).alpha_add);
+    if dissolves { dissolve(&dressed, input.uv, rim_masks_map_at(input.uv).b); }
     if decal_slots != 0u {
-        let masks = textureSample(maps[DECAL_MASKS], texture_sampler, input.uv);
+        let masks = decal_masks_map_at(input.uv);
         for (var slot = 0u; slot < 4u; slot++) {
             if (decal_slots & (1u << slot)) == 0u { continue; }
             lay_decal(slot, &dressed, input.uv, masks[slot], front);
@@ -356,25 +346,25 @@ fn dress(input: Varying, front: bool, mask: vec4<f32>) -> Dressed {
 
 fn adjust_mask(uv: vec2<f32>) -> vec4<f32> {
     if !adjusts { return vec4<f32>(1.0); }
-    return textureSample(maps[ADJUST], texture_sampler, placed(uv, looks[draw.material].adjust_st));
+    return adjust_map_at(placed(uv, looks[drawn()].adjust_st));
 }
 
 // Poiyomi's matcaps over `dressed`, each sampled by the normal as seen from `view`; returns what they add to the light.
 fn matcaps(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32, levels: Levels) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if matcap_slots == 0u { return glow; }
-    let masks = textureSample(maps[MATCAP_MASKS], texture_sampler, uv);
+    let masks = matcap_masks_map_at(uv);
     let up = normalize(vec3<f32>(0.0, 1.0, 0.0) - view * dot(view, vec3<f32>(0.0, 1.0, 0.0)));
     let right = normalize(cross(up, view));
     for (var slot = 0u; slot < 4u; slot++) {
         if (matcap_slots & (1u << slot)) == 0u { continue; }
-        let matcap = looks[draw.material].matcaps[slot];
+        let matcap = looks[drawn()].matcaps[slot];
         if matcap.on == 0u { continue; }
         var emission = matcap.emission;
         var intensity = matcap.intensity;
         var alpha = Term(vec2<f32>(0.0), 0u, 0u);
         if audio_link_reached {
-            let heard = &looks[draw.material].heard;
+            let heard = &looks[drawn()].heard;
             if (*heard).matcap_emission[slot].present != 0u { emission += term((*heard).matcap_emission[slot], levels); }
             if (*heard).matcap_intensity[slot].present != 0u { intensity = max(0.0, intensity + term((*heard).matcap_intensity[slot], levels)); }
             alpha = (*heard).matcap_alpha[slot];
@@ -417,18 +407,19 @@ fn blend(color: vec3<f32>, light: vec3<f32>, strengths: vec4<f32>, mixed: f32) -
 }
 
 fn rim_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
-    if slot == 0u { return textureSample(maps[RIM0], texture_sampler, uv); }
-    return textureSample(maps[RIM1], texture_sampler, uv);
+    if (rim_slots & 1u) != 0u && slot == 0u { return rim0_map_at(uv); }
+    if (rim_slots & 2u) != 0u && slot == 1u { return rim1_map_at(uv); }
+    return vec4<f32>(0.0);
 }
 
 // Poiyomi's and Toon Standard's rims over `color`; returns what they add to the light.
 fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, occlusion: f32) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if rim_slots == 0u { return glow; }
-    let masks = textureSample(maps[RIM_MASKS], texture_sampler, uv);
+    let masks = rim_masks_map_at(uv);
     for (var slot = 0u; slot < 2u; slot++) {
         if (rim_slots & (1u << slot)) == 0u { continue; }
-        let rim = looks[draw.material].rims[slot];
+        let rim = looks[drawn()].rims[slot];
         if rim.on == 0u { continue; }
         var texel = rim_texel(slot, placed(uv, rim.st)) * rim.color;
         if rim.hued != 0u { texel = vec4<f32>(hue(texel.rgb, rim.hue), texel.a); }
@@ -451,7 +442,7 @@ fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, 
 
 // A Poiyomi global theme colour moved by its offsets as Poiyomi's ModifyViaHSV moves it, and its exposure put back.
 fn theme(slot: u32) -> vec3<f32> {
-    let t = looks[draw.material].themes[slot];
+    let t = looks[drawn()].themes[slot];
     let h = fract(t.hsv.x + fract(t.hue + t.speed * clock()));
     let s = saturate(t.hsv.y + t.saturation);
     let v = saturate(t.hsv.z + t.value);
@@ -474,11 +465,11 @@ struct Levels {
 fn levels() -> Levels {
     var levels = Levels(array<f32, 5>(0.0, 0.0, 0.0, 0.0, 0.0), false);
     if !audio_link_reached { return levels; }
-    let heard = &looks[draw.material].heard;
+    let heard = &looks[drawn()].heard;
     if (*heard).toggle == 0.0 { return levels; }
-    if audio_link.sent != 0u {
+    if audio_link_sent() {
         let bands = (*heard).bands;
-        levels.at = array<f32, 5>(audio_link.texels[bands.x], audio_link.texels[bands.y], audio_link.texels[bands.z], audio_link.texels[bands.w], audio_link.texels[(*heard).volume]);
+        levels.at = array<f32, 5>(audio_link_texel(bands.x), audio_link_texel(bands.y), audio_link_texel(bands.z), audio_link_texel(bands.w), audio_link_texel((*heard).volume));
         levels.on = true;
     } else if (*heard).overridden != 0u {
         let overrides = (*heard).overrides;
@@ -498,7 +489,7 @@ fn term(t: Term, levels: Levels) -> f32 {
 fn centre_out(c: CentreOut, n_dot_v: f32) -> f32 {
     let d = c.duration;
     let time = clamp(select(n_dot_v * n_dot_v * -d / (1.0 - d), (1.0 - n_dot_v) * d, d >= 0.0), 0.0, 1.0);
-    let history = audio_link.texels[c.band * AUDIO_LINK_WIDTH + min(u32(time * f32(AUDIO_LINK_WIDTH)), AUDIO_LINK_WIDTH - 1u)];
+    let history = audio_link_texel(c.band * AUDIO_LINK_WIDTH + min(u32(time * f32(AUDIO_LINK_WIDTH)), AUDIO_LINK_WIDTH - 1u));
     let threshold = min(c.size, 0.9999);
     return c.range.x + (c.range.y - c.range.x) * clamp((history - threshold) / (1.0 - threshold), 0.0, 1.0);
 }
@@ -506,7 +497,7 @@ fn centre_out(c: CentreOut, n_dot_v: f32) -> f32 {
 // avatar_core's Terms::emission_strength over `strength`.
 fn heard_strength(strength: f32, n_dot_v: f32, levels: Levels) -> f32 {
     if !levels.on { return strength; }
-    let heard = &looks[draw.material].heard;
+    let heard = &looks[drawn()].heard;
     var heard_strength = strength;
     if (*heard).add.present != 0u { heard_strength += term((*heard).add, levels); }
     if (*heard).multiply.present != 0u { heard_strength *= term((*heard).multiply, levels); }
@@ -516,11 +507,12 @@ fn heard_strength(strength: f32, n_dot_v: f32, levels: Levels) -> f32 {
 
 fn emission_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     switch slot {
-        case 0u: { return textureSample(maps[EMISSION0], texture_sampler, uv); }
-        case 1u: { return textureSample(maps[EMISSION1], texture_sampler, uv); }
-        case 2u: { return textureSample(maps[EMISSION2], texture_sampler, uv); }
-        default: { return textureSample(maps[EMISSION3], texture_sampler, uv); }
+        case 0u: { if (emission_slots & 1u) != 0u { return emission0_map_at(uv); } }
+        case 1u: { if (emission_slots & 2u) != 0u { return emission1_map_at(uv); } }
+        case 2u: { if (emission_slots & 4u) != 0u { return emission2_map_at(uv); } }
+        default: { if (emission_slots & 8u) != 0u { return emission3_map_at(uv); } }
     }
+    return vec4<f32>(0.0);
 }
 
 // What the emissions add over the drawn colour `base`, those that take the lit colour's place also gathered in
@@ -528,10 +520,10 @@ fn emission_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 fn emissions(uv: vec2<f32>, base: vec3<f32>, hue_mask: f32, n_dot_v: f32, levels: Levels, replaced: ptr<function, vec3<f32>>) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if emission_slots == 0u { return glow; }
-    let masks = textureSample(maps[EMISSION_MASKS], texture_sampler, uv);
+    let masks = emission_masks_map_at(uv);
     for (var slot = 0u; slot < 4u; slot++) {
         if (emission_slots & (1u << slot)) == 0u { continue; }
-        let e = looks[draw.material].emissions[slot];
+        let e = looks[drawn()].emissions[slot];
         if e.on == 0u { continue; }
         let ringed = (0.5 + n_dot_v * 0.5) * e.st.xy + clock() * e.centre_out_speed;
         let texel = emission_texel(slot, select(placed(uv, e.st + vec4<f32>(0.0, 0.0, e.pan * clock())), vec2<f32>(ringed.x, 1.0 - ringed.y), e.centre_out != 0u));
@@ -621,8 +613,8 @@ const DIELECTRIC_KEPT = 0.96;
 // reflection, added to the light, and the share of the albedo's light a reflecting surface keeps. `white` is the light
 // a white albedo takes, which a lit cube is lit by.
 fn brdf(front: bool, uv: vec2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, albedo: vec3<f32>, white: vec3<f32>, occlusion: f32) -> vec4<f32> {
-    let layer = looks[draw.material].brdf;
-    var levels = layer.levels * textureSample(maps[BRDF], texture_sampler, uv);
+    let layer = looks[drawn()].brdf;
+    var levels = layer.levels * brdf_map_at(uv);
     levels = mix(levels, 1.0 - levels, layer.inverts);
     let specular = mix(vec3<f32>(DIELECTRIC_LINEAR), albedo, levels.x);
     let perceptual = 1.0 - levels.y;
@@ -645,7 +637,7 @@ fn brdf(front: bool, uv: vec2<f32>, normal: vec3<f32>, curvature: f32, view: vec
 
 // Poiyomi's cube map: the colour it lays over the albedo and its share there, which `lit` dims by its light mask.
 fn cube_map(masked: f32, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec4<f32> {
-    let layer = looks[draw.material].cube_map;
+    let layer = looks[drawn()].cube_map;
     let direction = select(select(mix(mesh_normal, normal, layer.normal), reflect(-view, normal), layer.direction == 1u), -view, layer.direction == 0u);
     var sampled = UNASSIGNED_CUBE_MAP;
     if layer.cube >= 0 {
@@ -656,8 +648,8 @@ fn cube_map(masked: f32, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f
 
 // Poiyomi's clear coat in a scene without a reflection probe, which the overlay's always is.
 fn coat(uv: vec2<f32>, normal: vec3<f32>, curvature: f32, view: vec3<f32>, white: vec3<f32>, occlusion: f32) -> vec3<f32> {
-    let layer = looks[draw.material].coat;
-    var levels = layer.levels * textureSample(maps[COAT], texture_sampler, placed(uv, layer.st));
+    let layer = looks[drawn()].coat;
+    var levels = layer.levels * coat_map_at(placed(uv, layer.st));
     levels = mix(levels, 1.0 - levels, layer.inverts);
     let perceptual = 1.0 - levels.y;
     let widened = widened(perceptual, layer.gsaa, curvature);
@@ -687,14 +679,14 @@ fn fragment(input: Varying, @builtin(front_facing) front: bool) -> @location(0) 
 // An opaque surface lays its depth with no fragment shader.
 @fragment
 fn depth(input: Varying, @builtin(front_facing) front: bool) {
-    if dress(input, front, vec4<f32>(1.0)).alpha < materials[draw.material].cutoff { discard; }
+    if dress(input, front, vec4<f32>(1.0)).alpha < materials[drawn()].cutoff { discard; }
 }
 
 @fragment
 fn cutout(input: Varying, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let mask = adjust_mask(input.uv);
     let dressed = dress(input, front, mask);
-    if dressed.alpha < materials[draw.material].cutoff { discard; }
+    if dressed.alpha < materials[drawn()].cutoff { discard; }
     return shaded(input, front, mask, dressed);
 }
 
@@ -708,7 +700,7 @@ const LUMINANCE = vec3<f32>(0.299, 0.587, 0.114);
 // The light a flat material takes whichever way it faces, as Unity's base pass hands it: the one main light's colour
 // and the ambient light, between its floor and cap.
 fn flat_light() -> vec3<f32> {
-    let l = &looks[draw.material];
+    let l = &looks[drawn()];
     var light = KEY_COLOR + AMBIENT;
     if (*l).weighed != 0u {
         // Poiyomi's own light colour weighs the ambient light and the whole by their luminance.
@@ -722,7 +714,7 @@ fn flat_light() -> vec3<f32> {
 
 // `light` as the material's light multiplier and addition leave it.
 fn driven(light: vec3<f32>) -> vec3<f32> {
-    let p = &looks[draw.material].post;
+    let p = &looks[drawn()].post;
     return max(max(light * (*p).light_scale, vec3<f32>(0.0)) + (*p).light_add, vec3<f32>(0.0));
 }
 
@@ -732,7 +724,7 @@ fn linearized(color: vec3<f32>) -> vec3<f32> {
 
 // `color` under the material's post-processing.
 fn post_processed_color(color: vec3<f32>) -> vec3<f32> {
-    let p = looks[draw.material].post;
+    let p = looks[drawn()].post;
     var out = color;
     if p.hue.shift != 0.0 || p.hue.select != 1.0 { out = hue(out, p.hue); }
     out *= p.tint.rgb;
@@ -751,9 +743,9 @@ fn layer_edge(v: f32, width: f32, border: f32, blur: f32, reach: f32, nonlinear:
 }
 
 fn multilayer(half_lambert: f32, half_width: f32, albedo: vec3<f32>) -> vec3<f32> {
-    let m = looks[draw.material].multilayer;
+    let m = looks[drawn()].multilayer;
     let direct = flat_light();
-    let ambient = driven(min(AMBIENT, vec3<f32>(looks[draw.material].light_cap)));
+    let ambient = driven(min(AMBIENT, vec3<f32>(looks[drawn()].light_cap)));
     var toward = half_lambert;
     var width = half_width;
     if m.eased != 0u {
@@ -774,8 +766,8 @@ fn multilayer(half_lambert: f32, half_width: f32, albedo: vec3<f32>) -> vec3<f32
 
 // Poiyomi 6 and 7's ramp lighting, read across by the light map: the light's angle alone, in a flat ambient light.
 fn ramped(half_lambert: f32, occlusion: f32, strength: f32, albedo: vec3<f32>) -> vec3<f32> {
-    let r = looks[draw.material].ramp;
-    let grey = looks[draw.material].monochrome;
+    let r = looks[drawn()].ramp;
+    let grey = looks[drawn()].monochrome;
     let lit = saturate(AMBIENT * occlusion + saturate(KEY_COLOR));
     var direct = saturate(mix(AMBIENT, lit, 1.0 - r.indirect));
     var indirect = saturate(AMBIENT);
@@ -783,7 +775,7 @@ fn ramped(half_lambert: f32, occlusion: f32, strength: f32, albedo: vec3<f32>) -
     indirect = mix(indirect, vec3<f32>(dot(indirect, LUMINANCE)), grey);
     if max(indirect.r, max(indirect.g, indirect.b)) <= r.dark.x { indirect = direct * r.dark.y; }
     let map = smoothstep(0.0, 1.0, half_lambert);
-    let level = mix(vec3<f32>(1.0), textureSampleLevel(maps[RAMP], edge_sampler, vec2<f32>(map + r.offset, 0.5), 0.0).rgb, r.strength * strength);
+    let level = mix(vec3<f32>(1.0), textureSampleLevel(ramp_map, edge_sampler, vec2<f32>(map + r.offset, 0.5), 0.0).rgb, r.strength * strength);
     var light = mix(level * direct * occlusion, direct, level);
     if r.kind == 0u { light = mix(indirect * occlusion, direct, level); }
     if r.kind == 3u {
@@ -799,18 +791,18 @@ fn lighting(normal: vec3<f32>, toward: f32, toward_width: f32, occlusion: f32, s
         case LIGHTING_TOON_STANDARD: {
             // Its main light through its ramp, the shade lent the albedo by its tint, and the ambient, capped where it
             // limits brightness.
-            let r = looks[draw.material].ramp;
-            let bright = min(textureSampleLevel(maps[RAMP], edge_sampler, vec2<f32>(toward, 0.5), 0.0).rgb * occlusion + r.boost, vec3<f32>(1.0));
+            let r = looks[drawn()].ramp;
+            let bright = min(textureSampleLevel(ramp_map, edge_sampler, vec2<f32>(toward, 0.5), 0.0).rgb * occlusion + r.boost, vec3<f32>(1.0));
             let light = mix(albedo * r.tint, vec3<f32>(1.0), bright) * KEY_COLOR + AMBIENT * occlusion;
-            return clamp(light, vec3<f32>(0.0), vec3<f32>(looks[draw.material].light_cap)) * albedo;
+            return clamp(light, vec3<f32>(0.0), vec3<f32>(looks[drawn()].light_cap)) * albedo;
         }
         case LIGHTING_RAMP: { return ramped(toward, occlusion, strength, albedo); }
         case LIGHTING_LAMBERT: { return (driven(KEY_COLOR) * saturate(dot(normal, KEY_DIRECTION)) + driven(AMBIENT * occlusion)) * albedo; }
         default: {
-            let material = materials[draw.material];
-            let direct = mix(shade, albedo, toon(material, normal, KEY_DIRECTION)) * KEY_COLOR + mix(shade, albedo, toon(material, normal, RIM_DIRECTION)) * RIM_COLOR;
+            let material = &materials[drawn()];
+            let direct = mix(shade, albedo, toon(normal, KEY_DIRECTION)) * KEY_COLOR + mix(shade, albedo, toon(normal, RIM_DIRECTION)) * RIM_COLOR;
             let hemisphere = mix(GROUND, SKY, 0.5 * normal.y + 0.5);
-            return direct + mix(hemisphere, AMBIENT, material.equalization) * albedo;
+            return direct + mix(hemisphere, AMBIENT, (*material).equalization) * albedo;
         }
     }
 }
@@ -823,18 +815,18 @@ fn lil_shade(albedo: vec3<f32>, texel: vec4<f32>, color: vec3<f32>, main: f32) -
 }
 
 fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<f32> {
-    let material = materials[draw.material];
-    if outline_unlit { return outlined(input, material, vec3<f32>(1.0), dress); }
-    let l = &looks[draw.material];
+    let material = &materials[drawn()];
+    if outline_kind == OUTLINE_UNLIT || outline_kind == OUTLINE_LAYERED { return outlined(input, vec3<f32>(1.0), dress); }
+    let l = &looks[drawn()];
     let side = select(-1.0, 1.0, front);
     let flat_normal = normalize(input.normal);
     let mesh_normal = flat_normal * side;
     var normal = mesh_normal;
     if normal_mapped {
-        var bump = unpacked(textureSample(maps[NORMAL], texture_sampler, placed(input.uv, (*l).normal_st)), (*l).normal_scale);
+        var bump = unpacked(normal_map_at(placed(input.uv, (*l).normal_st)), (*l).normal_scale);
         if detail_normal_mapped {
-            let cover = textureSample(maps[DECAL_MASKS], texture_sampler, input.uv).r;
-            let fine = unpacked(textureSample(maps[DETAIL_NORMAL], texture_sampler, placed(input.uv, (*l).detail_normal_st)), (*l).detail_normal_scale * cover);
+            let cover = decal_masks_map_at(input.uv).r;
+            let fine = unpacked(detail_normal_map_at(placed(input.uv, (*l).detail_normal_st)), (*l).detail_normal_scale * cover);
             bump = vec3<f32>(bump.xy + fine.xy, bump.z * fine.z);
         }
         if dot(input.tangent.xyz, input.tangent.xyz) > 1e-6 {
@@ -842,8 +834,8 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
             normal = normalize(tangent * bump.x + cross(flat_normal, tangent) * input.tangent.w * bump.y + flat_normal * bump.z) * side;
         }
     }
-    let view = normalize(frame.eyes[draw.eye].camera - input.world);
-    let lit = toon(material, normal, KEY_DIRECTION);
+    let view = normalize(frame.eyes[drawn_eye()].camera - input.world);
+    let lit = toon(normal, KEY_DIRECTION);
     let du = dpdx(normal);
     let dv = dpdy(normal);
     let curvature = dot(du, du) + dot(dv, dv);
@@ -852,7 +844,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     // The cube map's mask, the ambient occlusion, the alpha mask and the shadow's strength.
     var masks = vec4<f32>(1.0);
     if shadowed || cube_map_reached || coat_reached || brdf_reached || lighting_kind == LIGHTING_TOON_STANDARD || lighting_kind == LIGHTING_RAMP || lighting_kind == LIGHTING_LAMBERT {
-        masks = textureSample(maps[MASKS], texture_sampler, input.uv);
+        masks = masks_map_at(input.uv);
     }
     var dressed = dress;
     var glow = dressed.glow;
@@ -870,9 +862,9 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         let albedo = dressed.color;
         let turn = saturate(dot(KEY_DIRECTION, normalize(mix(mesh_normal, normal, (*s).normal))) * 0.5 + 0.5);
         let width = fwidth(turn);
-        var dark = lil_shade(albedo, textureSample(maps[SHADE], texture_sampler, placed(input.uv, (*s).st)), (*s).color.rgb, (*s).main);
+        var dark = lil_shade(albedo, shade_map_at(placed(input.uv, (*s).st)), (*s).color.rgb, (*s).main);
         if second_shadowed {
-            let second = lil_shade(albedo, textureSample(maps[SECOND_SHADE], texture_sampler, placed(input.uv, (*s).second_st)), (*s).second.rgb, (*s).main);
+            let second = lil_shade(albedo, second_shade_map_at(placed(input.uv, (*s).second_st)), (*s).second.rgb, (*s).main);
             dark = mix(dark, second, (*s).second.a * (1.0 - band(turn, width, (*s).second_border, (*s).second_blur, 0.0)));
         }
         shadowmix = band(turn, width, (*s).border, (*s).blur, 0.0);
@@ -892,7 +884,8 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     var replaced = vec3<f32>(0.0);
     glow += emissions(input.uv, dressed.color, mask.r, abs(dot(mesh_normal, view)), levels, &replaced);
     glow = max(glow * (*l).emission_scale, vec3<f32>(0.0));
-    let shade = textureSample(shade_texture, texture_sampler, placed(input.uv, (*l).st)).rgb * material.shade;
+    var shade = (*material).shade;
+    if shade_textured { shade *= textureSample(shade_texture, texture_sampler, placed(input.uv, (*l).st)).rgb; }
     var light = lighting(normal, toward, toward_width, masks.g, masks.a, dressed.color, shade);
     if emission_slots != 0u {
         // Poiyomi's emission replaces the lit colour by its own brightest channel.
@@ -901,7 +894,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         glow += saturate(replaced) * by;
     }
     if brdf_reached || coat_reached {
-        let white = lighting(normal, toward, toward_width, masks.g, masks.a, vec3<f32>(1.0), material.shade);
+        let white = lighting(normal, toward, toward_width, masks.g, masks.a, vec3<f32>(1.0), (*material).shade);
         if brdf_reached {
             let added = brdf(front, input.uv, normal, curvature, view, dressed.color, white, masks.g);
             light = light * added.a + added.rgb;
@@ -912,24 +905,24 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         let r = &(*l).lil_rim;
         let turned = max(1.0 - abs(dot(mix(mesh_normal, normal, (*r).normal), view)), 1e-4);
         let rim = fresnel_band(turned, fwidth(turned), (*r).power, (*r).border, (*r).blur) * mix(1.0, shadowmix, (*r).shadow_mask) * f32(front || (*r).backface != 0u);
-        let color = textureSample(maps[RIM0], texture_sampler, placed(input.uv, (*r).st)) * (*r).color;
+        let color = rim0_map_at(placed(input.uv, (*r).st)) * (*r).color;
         light += color.rgb * color.a * mix(vec3<f32>(1.0), unshadowed, (*r).main) * mix(vec3<f32>(1.0), flat_light(), (*r).lit) * rim;
     }
     light = max(light * (*l).post.color_scale, vec3<f32>(0.0));
     if post_processed { light = post_processed_color(light); }
     let color = light + glow + (*l).least_brightness * dress.color;
-    if draw.outline != 0u { return outlined(input, material, color, dress); }
-    return mixed(material, color, dressed.alpha);
+    if outline_kind == OUTLINE_LIT { return outlined(input, color, dress); }
+    return mixed(color, dressed.alpha);
 }
 
-fn mixed(material: MaterialData, color: vec3<f32>, coverage: f32) -> vec4<f32> {
-    let alpha = select(1.0, coverage, material.blend > 0.5);
-    return vec4<f32>(color * select(1.0, alpha, looks[draw.material].premultiplied != 0u), alpha);
+fn mixed(color: vec3<f32>, coverage: f32) -> vec4<f32> {
+    let alpha = select(1.0, coverage, materials[drawn()].blend > 0.5);
+    return vec4<f32>(displayed(color) * select(1.0, alpha, looks[drawn()].premultiplied != 0u), alpha);
 }
 
 // An outline's `color` as its hue, saturation, value and gamma settings leave it.
 fn toned(color: vec3<f32>) -> vec3<f32> {
-    let hull = looks[draw.material].hull;
+    let hull = looks[drawn()].hull;
     if hull.toned == 0u { return color; }
     var out = hue(pow(abs(color), vec3<f32>(hull.gamma)), Hue(hull.shift, hull.speed, 1.0, 1.0));
     let high = max(out.r, max(out.g, out.b));
@@ -940,10 +933,11 @@ fn toned(color: vec3<f32>) -> vec3<f32> {
 
 // An outline hull's colour over the surface's `lit` colour: a layer's own, tinted by the albedo and lit flat, or the
 // material's, mixed toward `lit`.
-fn outlined(input: Varying, material: MaterialData, lit: vec3<f32>, dress: Dressed) -> vec4<f32> {
-    var color = material.outline_color * mix(vec3<f32>(1.0), lit, material.outline_lighting_mix);
-    if material.outline_layered > 0.5 {
-        color = toned(textureSample(outline_width_texture, texture_sampler, input.uv).rgb * material.outline_color * mix(vec3<f32>(1.0), dress.color, material.outline_tint)) * flat_light();
+fn outlined(input: Varying, lit: vec3<f32>, dress: Dressed) -> vec4<f32> {
+    let material = &materials[drawn()];
+    var color = (*material).outline_color * mix(vec3<f32>(1.0), lit, (*material).outline_lighting_mix);
+    if outline_kind == OUTLINE_LAYERED {
+        color = toned(textureSample(outline_width_texture, texture_sampler, input.uv).rgb * (*material).outline_color * mix(vec3<f32>(1.0), dress.color, (*material).outline_tint)) * flat_light();
     }
-    return mixed(material, color, dress.alpha);
+    return mixed(color, dress.alpha);
 }

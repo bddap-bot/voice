@@ -54,8 +54,8 @@ shared! {
         base: [f32; 4],
         shade: [f32; 3],
         blend: f32,
-        shading_shift: f32,
-        shading_toony: f32,
+        toon_from: f32,
+        toon_by: f32,
         cutoff: f32,
         equalization: f32,
         outline_color: [f32; 3],
@@ -487,6 +487,20 @@ macro_rules! numbered {
 }
 
 numbered! {
+/// What an outline hull's colour takes.
+#[derive(Default)]
+enum Outlined {
+    /// The surface itself, no hull.
+    #[default]
+    None => "OUTLINE_NONE",
+    /// The material's outline colour mixed toward the surface's lit one.
+    Lit => "OUTLINE_LIT",
+    /// That colour alone.
+    Unlit => "OUTLINE_UNLIT",
+    /// A layer's own.
+    Layered => "OUTLINE_LAYERED",
+}
+
 /// How the shader lights a material.
 #[derive(Default)]
 enum Lighting {
@@ -527,43 +541,81 @@ enum BrdfForm {
     /// roughness its antialiasing widens, and dimmed at a glance below `Brdf::exposure_occlusion`'s light.
     Exposed => "BRDF_EXPOSED",
 }
+}
 
+macro_rules! textures {
+    ($(#[$about:meta])* enum $name:ident { $($(#[$note:meta])* $variant:ident => $texture:literal,)* }) => {
+        $(#[$about])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($(#[$note])* $variant,)* }
+
+        impl $name {
+            pub const ALL: &'static [$name] = &[$($name::$variant),*];
+
+            fn texture(self) -> &'static str {
+                match self { $($name::$variant => $texture,)* }
+            }
+        }
+    };
+}
+
+textures! {
 /// The textures a material's own bindings hold.
 enum Map {
     /// Where the hue (red), brightness (green), saturation (blue) and gamma (alpha) are adjusted.
-    Adjust => "ADJUST",
-    Normal => "NORMAL",
-    DetailNormal => "DETAIL_NORMAL",
-    Decal0 => "DECAL0",
-    Decal1 => "DECAL1",
-    Decal2 => "DECAL2",
-    Decal3 => "DECAL3",
+    Adjust => "adjust_map",
+    Normal => "normal_map",
+    DetailNormal => "detail_normal_map",
+    Decal0 => "decal0_map",
+    Decal1 => "decal1_map",
+    Decal2 => "decal2_map",
+    Decal3 => "decal3_map",
     /// Each decal's cover in its own channel; the first also covers the detail normal map.
-    DecalMasks => "DECAL_MASKS",
-    Emission0 => "EMISSION0",
-    Emission1 => "EMISSION1",
-    Emission2 => "EMISSION2",
-    Emission3 => "EMISSION3",
-    EmissionMasks => "EMISSION_MASKS",
-    MatcapMasks => "MATCAP_MASKS",
+    DecalMasks => "decal_masks_map",
+    Emission0 => "emission0_map",
+    Emission1 => "emission1_map",
+    Emission2 => "emission2_map",
+    Emission3 => "emission3_map",
+    EmissionMasks => "emission_masks_map",
+    MatcapMasks => "matcap_masks_map",
     /// Metallic, smoothness, reflection and specular.
-    Brdf => "BRDF",
+    Brdf => "brdf_map",
     /// The cube map's mask, the ambient occlusion, the alpha mask and the shadow's strength.
-    Masks => "MASKS",
+    Masks => "masks_map",
     /// Each rim's mask, then the dissolve's.
-    RimMasks => "RIM_MASKS",
-    Rim0 => "RIM0",
-    Rim1 => "RIM1",
-    Shade => "SHADE",
-    SecondShade => "SECOND_SHADE",
-    Ramp => "RAMP",
-    Coat => "COAT",
-    DissolveNoise => "DISSOLVE_NOISE",
-    DissolveDetail => "DISSOLVE_DETAIL",
+    RimMasks => "rim_masks_map",
+    Rim0 => "rim0_map",
+    Rim1 => "rim1_map",
+    Shade => "shade_map",
+    SecondShade => "second_shade_map",
+    Ramp => "ramp_map",
+    Coat => "coat_map",
+    DissolveNoise => "dissolve_noise_map",
+    DissolveDetail => "dissolve_detail_map",
 }
 }
 
-pub const MAPS: usize = Map::DissolveDetail as usize + 1;
+pub const MAPS: usize = Map::ALL.len();
+
+impl Map {
+    /// Its place among the figure shader's bindings, past those the shader declares itself.
+    pub const fn binding(self) -> u32 {
+        11 + self as u32
+    }
+
+    /// Its texture, and `<texture>_at`, which reads it, or white where the shader is compiled for materials that name none.
+    fn declarations() -> String {
+        Map::ALL.iter().map(|map| {
+            let (binding, texture) = (map.binding(), map.texture());
+            format!("@group(0) @binding({binding}) var {texture}: texture_2d<f32>;\noverride {texture}_named: bool = true;\nfn {texture}_at(uv: vec2<f32>) -> vec4<f32> {{\n    if {texture}_named {{ return textureSample({texture}, texture_sampler, uv); }}\n    return vec4<f32>(1.0);\n}}\n")
+        }).collect()
+    }
+
+    /// The override constants that compile out those `named` is false of.
+    pub fn constants(named: &[bool; MAPS]) -> impl Iterator<Item = (String, f64)> + '_ {
+        Map::ALL.iter().map(|&map| (format!("{}_named", map.texture()), named[map as usize] as u8 as f64))
+    }
+}
 
 /// A cube is held as `FALLBACK_LEVELS` blur levels, latitude-longitude images stacked top to bottom.
 pub const FALLBACK_WIDTH: u32 = 256;
@@ -653,6 +705,11 @@ features! {
 }
 
 impl Features {
+    #[cfg(test)]
+    pub fn every() -> Features {
+        Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true }
+    }
+
     /// Those a surface's alpha comes from: of its decals, the ones that set it.
     pub fn covering(self) -> Features {
         Features { decals: self.cutting, cutting: self.cutting, dissolve: self.dissolve, alpha: self.alpha, ..Features::default() }
@@ -662,8 +719,8 @@ impl Features {
 /// The shader's structs, override constants and numbers.
 pub fn declarations() -> String {
     use avatar_core::audio_link::{TEXELS, WIDTH};
-    let sizes = format!("const MAPS = {MAPS}u;\nconst FALLBACK_LEVELS = {FALLBACK_LEVELS}.0;\nconst FALLBACK_LEVEL_HEIGHT = {FALLBACK_LEVEL_HEIGHT}.0;\nconst AUDIO_LINK_WIDTH = {WIDTH}u;\nconst AUDIO_LINK_TEXELS = {TEXELS}u;\n");
-    structs() + &overrides() + &numbers() + &sizes
+    let sizes = format!("const FALLBACK_LEVELS = {FALLBACK_LEVELS}.0;\nconst FALLBACK_LEVEL_HEIGHT = {FALLBACK_LEVEL_HEIGHT}.0;\nconst AUDIO_LINK_WIDTH = {WIDTH}u;\nconst AUDIO_LINK_TEXELS = {TEXELS}u;\n");
+    structs() + &overrides() + &numbers() + &Map::declarations() + &sizes
 }
 
 pub const PLAIN_ST: [f32; 4] = [1.0, 1.0, 0.0, 0.0];

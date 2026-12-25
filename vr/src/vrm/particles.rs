@@ -862,7 +862,7 @@ pub struct Particles {
     to_model: Mat4,
     /// The time a step's births may take, and when this step's first began: births alone spend it.
     births: std::time::Duration,
-    births_from: Option<std::time::Instant>,
+    births_from: Option<std::time::Duration>,
     /// The system that births first this step.
     first: usize,
 }
@@ -1021,9 +1021,9 @@ impl Particles {
     fn emit_up_to(&mut self, count: usize, mut emit: impl FnMut(&mut Particles) -> bool) -> Option<usize> {
         let mut made = 0;
         if count > 0 && self.births_from.is_none() {
-            self.births_from = Some(std::time::Instant::now());
+            self.births_from = Some(crate::mover::clock());
         }
-        while made < count && self.births_from.is_some_and(|from| from.elapsed() < self.births) {
+        while made < count && self.births_from.is_some_and(|from| crate::mover::clock() - from < self.births) {
             if !emit(self) {
                 return None;
             }

@@ -20,11 +20,11 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Figure } from '../src/figure.js';
+import { fixture } from '../test/avatar-core.js';
 
 const FRAMES = 600;
-const built = (...given) => execFileSync('nix-build', [new URL('../vr/default.nix', import.meta.url).pathname, '--no-out-link', ...given], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim();
-const overlay = process.env.VOICE_VR ?? `${built()}/bin/voice-vr`;
-const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic'].map((name) => `${built('-A', 'crates')}/avatar-core-0.1.0/fixtures/${name}.glb`)];
+const overlay = process.env.VOICE_VR ?? `${execFileSync('nix-build', [new URL('../vr/default.nix', import.meta.url).pathname, '--no-out-link'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim()}/bin/voice-vr`;
+const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic'].map(fixture)];
 const scratch = await mkdtemp(path.join(tmpdir(), 'pose-parity-'));
 
 // The acts that work every control of the menu `figure` shows, one a frame, null for a frame without one.

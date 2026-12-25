@@ -8,6 +8,7 @@ use crate::builtins;
 use crate::evaluated::{Evaluated, Inputs, Unbuilt};
 use crate::gaze::Gaze;
 use crate::menu::Act;
+use crate::vrm::expressions::Configuration;
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::material_records::Looks;
 use crate::vrm::particles::Particles;
@@ -129,6 +130,12 @@ impl Mover {
     pub fn let_images_go(&mut self) {
         self.model.images = Vec::new();
         self.model.looks = Looks { reflects_scene: self.model.looks.reflects_scene, ..Default::default() };
+    }
+
+    /// What is kept of a figure with a menu: each parameter the avatar marks saved, set by a control or by its animator,
+    /// those the menu holds only while touched or open (`momentary`) as letting go leaves them.
+    pub fn kept(&self, momentary: &[String]) -> Option<Configuration> {
+        self.model.controls.as_ref().map(|_| self.core.kept(momentary))
     }
 
     /// Steps the figure `elapsed` seconds on. `place` sets the fitted figure in the world by where its feet are, `head`

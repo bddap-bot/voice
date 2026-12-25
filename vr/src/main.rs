@@ -358,12 +358,6 @@ impl Puppet {
     fn settings(&self) -> HashMap<String, f32> {
         self.mover.model.controls.as_ref().map_or_else(HashMap::new, |controls| menu::shown(&controls.menu, &self.mover.core))
     }
-
-    /// What the saved settings keep: each parameter the avatar marks saved, set by a control or by its animator, those the
-    /// menu holds only while touched or open (`momentary`) as letting go leaves them.
-    fn configuration(&self, momentary: &[String]) -> Option<vrm::expressions::Configuration> {
-        self.mover.model.controls.as_ref().map(|_| self.mover.core.kept(momentary))
-    }
 }
 
 /// Each tracked controller as what touches the puppet's springs: its drawn shape, once known, as the capsule it fills, and the right one's fingertip at its calibrated `tip`.
@@ -386,7 +380,7 @@ const KEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Writes the worn avatar's saved parameters to `settings` where they changed.
 fn keep_menu(settings: &mut settings::Settings, avatar: &str, puppet: &Puppet, board: &Board) {
-    if let Err(error) = puppet.configuration(&board.momentary()).map_or(Ok(()), |configuration| settings.keep(avatar, configuration)) {
+    if let Err(error) = puppet.mover.kept(&board.momentary()).map_or(Ok(()), |configuration| settings.keep(avatar, configuration)) {
         tracing::warn!("menu settings not kept: {error}");
     }
 }

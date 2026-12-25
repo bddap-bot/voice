@@ -129,7 +129,6 @@ export class Figure {
   menu() {
     return JSON.parse(this.words(this.call('menu')));
   }
-  // Its saved parameters in words that change only as they do, which `restore` takes back.
   kept() {
     return this.words(this.call('kept'));
   }

@@ -4,7 +4,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 import { Figure } from '../src/figure.js';
 import { PuppetRuntime } from '../src/puppet.js';
-import { syntheticFigure } from './synthetic.js';
+import { fixture } from './avatar-core.js';
 
 const read = async (path) => new Uint8Array(await readFile(new URL(path, import.meta.url)));
 const module = await WebAssembly.compile(await read('../docs/figure.wasm'));
@@ -174,7 +174,7 @@ test('the page hears of the menu after each act and while it is open, and of non
 });
 
 test("a figure's saved parameters return when it is worn again and its unsaved ones do not, each change written once", async (t) => {
-  const synthetic = await syntheticFigure();
+  const synthetic = await readFile(fixture('unity-synthetic'));
   const unsaved = /("name": ?"Wave", ?"default": ?\{"bool": ?false\}, ?"saved": ?)false/;
   assert.match(synthetic.toString('latin1'), unsaved);
   const saving = Buffer.from(synthetic.toString('latin1').replace(unsaved, '$1true '), 'latin1');
@@ -221,6 +221,37 @@ test("a figure's saved parameters return when it is worn again and its unsaved o
   third.runtime.pause();
   const { Hat, Wave } = JSON.parse(written.at(-1)).parameters;
   assert.deepEqual([Hat, Wave], [0, 0], 'a button held as the page pauses is kept as letting go leaves it');
+
+  written = [];
+  const fourth = await wear();
+  const reads = t.mock.method(fourth.runtime.figure, 'kept').mock;
+  fourth.frames(150);
+  assert.ok(reads.callCount() <= 3, `asked ${reads.callCount()} times in 2.5 s`);
+  const replace = async (into) => {
+    const figure = await Figure.wake(module, still);
+    t.mock.method(Figure, 'load', async () => figure);
+    await fourth.runtime.load(null, undefined, undefined, undefined, into);
+    fourth.runtime.touchMenu({ kind: 'open' });
+    fourth.frames(1);
+  };
+  const toggle = () => {
+    fourth.runtime.touchMenu({ kind: 'press', index: HAT });
+    fourth.frames(1);
+  };
+  toggle();
+  await replace(memory);
+  assert.equal(fourth.standing()[0], true, 'a change made as the same figure is loaded again returns');
+  toggle();
+  const others = [];
+  await replace({ read: () => null, write: (kept) => others.push(kept) });
+  assert.deepEqual([hats(), others], [[1, 0], []], 'and one made as another is loaded stays with its own');
+
+  const warned = t.mock.method(console, 'warn', () => {}).mock;
+  t.mock.method(fourth.runtime.figure, 'kept', () => { throw new Error('trapped'); });
+  await replace({ read: () => null, write() { throw new Error('no room'); } });
+  toggle();
+  await replace(memory);
+  assert.deepEqual(warned.calls.map(({ arguments: [, error] }) => error.message), ['trapped', 'no room'], 'a figure that cannot be kept can be replaced');
 
   written = ['not what it wrote'];
   assert.deepEqual((await wear()).standing(), [false, 0.25]);

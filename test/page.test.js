@@ -7,7 +7,7 @@ import { gzipSync } from 'node:zlib';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
 import { WIDTH, WINDOW } from '../docs/wake.js';
 import { MODEL } from '../docs/speaker.js';
-import { syntheticFigure } from './synthetic.js';
+import { fixture } from './avatar-core.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
 import { assessSmoke, canvasAspectMatches, clipClearsStage, evidenceRegion, installSmokeMeasurements, smokeLimits, smokeStatusText, smokeViewports } from './smoke-measurements.js';
 
@@ -3559,7 +3559,7 @@ globalThis.slide = (share) => {
   for (const type of ['pointerdown', 'pointerup']) at('[aria-label="Hue"]').dispatchEvent(new PointerEvent(type, { pointerId: 1, clientX: left + share * width, clientY: bottom - height / 2, bubbles: true }));
 };
 `;
-  const files = { '/fake-puppet.js': await readFile(new URL('../docs/puppet.js', import.meta.url)), '/figure.glb': await syntheticFigure(), '/clip.json': await readFile(new URL('../vr/golden/idle.json', import.meta.url)) };
+  const files = { '/fake-puppet.js': await readFile(new URL('../docs/puppet.js', import.meta.url)), '/figure.glb': await readFile(fixture('unity-synthetic')), '/clip.json': await readFile(new URL('../vr/golden/idle.json', import.meta.url)) };
   await driveLifecycle(setup, async ({ page, evaluate, until, event, events }) => {
     const open = async (id) => {
       await until(`worn('${id}')`);
@@ -3608,8 +3608,8 @@ globalThis.slide = (share) => {
     assert.equal(await open('42'), 'false,25', 'Defaults');
     await choose();
     await until('kept()[42] === 1');
-    await evaluate(`at('.menu-bar button').click(); at('#forget').click(); 0`);
+    await evaluate(`localStorage.setItem('other', 'stays'); at('.menu-bar button').click(); at('#forget').click(); 0`);
     await until(`at('#status').textContent === 'token forgotten'`);
-    assert.deepEqual(await evaluate('kept()'), {});
+    assert.deepEqual(await evaluate(`[kept(), localStorage.getItem('other')]`), [{}, 'stays']);
   }, { files, args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
 });

@@ -222,12 +222,11 @@ pub extern "C" fn menu() -> usize {
     }))
 }
 
-/// The figure's saved parameters, as `restore` takes them back and in one order while they stand, null for one without a menu.
+/// The figure's saved parameters, as `restore` takes them back: the same words until one changes.
 #[no_mangle]
 pub extern "C" fn kept() -> usize {
     say(with(|page| {
-        let kept = page.mover.model.controls.as_ref().map(|_| page.mover.core.kept(&page.menu.momentary()));
-        serde_json::to_string(&kept).expect("names and numbers")
+        serde_json::to_string(&page.mover.kept(&page.menu.momentary())).expect("names and numbers")
     }))
 }
 

@@ -179,7 +179,7 @@ export class PuppetRuntime {
     this.memory = memory;
     const remembered = memory.read();
     if (remembered !== null) figure.restore(remembered);
-    this.kept = figure.kept();
+    this.lastKept = figure.kept();
     this.keptAt = performance.now();
     this.rig = rigOf(figure);
     this.acts = [];
@@ -455,10 +455,12 @@ export class PuppetRuntime {
   // Writes only a change of its own, so that two pages showing one figure do not undo each other's.
   keep() {
     if (!this.figure) return;
-    const kept = this.figure.kept();
-    if (kept === this.kept) return;
-    this.memory.write(kept);
-    this.kept = kept;
+    try {
+      const kept = this.figure.kept();
+      if (kept === this.lastKept) return;
+      this.memory.write(kept);
+      this.lastKept = kept;
+    } catch (error) { console.warn('menu settings not kept:', error); }
   }
   showMenu(menu) {
     this.menu = menu;

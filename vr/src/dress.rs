@@ -77,7 +77,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             println!("{line}");
             lines.push(line.to_string());
             if matches!(control.kind, Kind::Toggle | Kind::Radial | Kind::TwoAxis | Kind::FourAxis) {
-                settings.keep(&avatar.id, puppet.configuration(&[]).ok_or("the menu went away")?)?;
+                settings.keep(&avatar.id, puppet.mover.kept(&[]).ok_or("the menu went away")?)?;
                 let values = puppet.settings();
                 let mut again = load(&mut Relay::connect(token, &cache)?, &avatar.id, &mut renderer, &Settings::read(&pictures).of(&avatar.id))?;
                 let worn = still(&mut again, &mut renderer, &mut figure, runtime, head)?;

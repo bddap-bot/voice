@@ -1,31 +1,30 @@
-const RATE = 24000;
+import { bytes, constants } from './own-core.js';
+
+const { rate } = constants.playback;
 
 export async function decodeSpeech(audio) {
-  const bytes = Uint8Array.from(atob(audio), (char) => char.charCodeAt(0));
-  const decoded = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(bytes.buffer);
+  const file = Uint8Array.from(atob(audio), (char) => char.charCodeAt(0));
+  const decoded = await new OfflineAudioContext(1, 1, rate).decodeAudioData(file.buffer);
   return decoded.getChannelData(0).slice();
 }
 
 export class LivePlayback {
-  constructor(onError, speaker = null, onPause = () => {}) {
+  constructor(onError, speaker = null, { onPause = () => {}, onPlayed = () => {} } = {}) {
     this.onError = onError;
     this.onPause = onPause;
+    this.onPlayed = onPlayed;
     this.speaker = speaker;
     this.quietWaiters = [];
     this.closed = false;
   }
   async attach() {
-    const context = this.context = new AudioContext({ sampleRate: RATE });
+    const context = this.context = new AudioContext({ sampleRate: rate });
     await context.audioWorklet.addModule(new URL('./playback-worklet.js', import.meta.url));
     if (this.closed) return null;
-    this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], numberOfInputs: 0 });
+    this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], numberOfInputs: 0, processorOptions: { core: bytes } });
     this.node.port.onmessage = ({ data }) => {
       if ('paused' in data) this.onPause(data.paused);
-      if (this.reply && data.stamp === this.reply.stamp) {
-        const reply = this.reply;
-        if (data.done) this.reply = null;
-        reply.played(data);
-      }
+      if (data.played) this.onPlayed(data.played);
       if (data.quiet) for (const resolve of this.quietWaiters.splice(0)) resolve();
     };
     const destination = context.createMediaStreamDestination();
@@ -51,26 +50,21 @@ export class LivePlayback {
       if (!this.closed && error.name !== 'NotAllowedError' && error.name !== 'AbortError') this.onError(error);
     });
   }
-  play(reply, { samples, words }) {
-    this.reply = reply;
-    this.node.port.postMessage({ type: 'speech', stamp: reply.stamp, samples, words }, [samples.buffer]);
+  play(samples) {
+    this.node?.port.postMessage({ samples }, [samples.buffer]);
   }
-  finish(reply) {
-    this.reply = reply;
-    this.node.port.postMessage({ type: 'finish', stamp: reply.stamp });
-  }
-  interrupt() {
-    this.reply = null;
-    this.node?.port.postMessage({ type: 'clear' });
+  // Drops what is queued; what plays from here on is reported under `clears`.
+  clear(clears) {
+    this.node?.port.postMessage({ clears });
   }
   pause(level) {
-    this.node?.port.postMessage({ type: 'pause', level });
+    this.node?.port.postMessage({ pause: level });
   }
-  quiet(ms = 2000) {
+  quiet(ms) {
     if (!this.node || this.closed) return Promise.resolve();
     return new Promise((resolve) => {
       this.quietWaiters.push(resolve);
-      this.node.port.postMessage({ type: 'quiet', ms });
+      this.node.port.postMessage({ quiet: ms });
     });
   }
   async close() {

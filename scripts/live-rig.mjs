@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { RATE } from '../docs/wake.js';
+import { constants } from '../docs/own-core.js';
 import { launchChromium, livePageArgs, openPage } from './chromium.mjs';
 import { developmentConfig, serveDevelopment } from './dev.mjs';
 
@@ -139,7 +139,7 @@ export async function runRig({ outDir, speech, page, extra = {}, captureFile = '
   const clip = (base64) => {
     const samples = new Float32Array(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)).buffer);
     const source = microphone.createBufferSource();
-    source.buffer = microphone.createBuffer(1, samples.length, ${RATE});
+    source.buffer = microphone.createBuffer(1, samples.length, ${constants.rate});
     source.buffer.copyToChannel(samples, 0);
     source.connect(destination);
     return source;

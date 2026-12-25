@@ -131,7 +131,7 @@ export async function openPage(call, url = 'about:blank') {
 
 const DOCUMENT_HTML = "(document.doctype ? new XMLSerializer().serializeToString(document.doctype) + '\\n' : '') + document.documentElement.outerHTML";
 
-export async function renderDom(chrome, url, { done, virtualTime = false }) {
+export async function renderDom(chrome, url, { done, virtualTime = null }) {
   const { call, listen, closed } = chrome.devtools;
   const loads = new Set();
   let wake = () => {}, fail;
@@ -158,13 +158,18 @@ export async function renderDom(chrome, url, { done, virtualTime = false }) {
     const { loaderId, errorText } = await page('Page.navigate', { url });
     if (errorText) throw new Error(`Chromium could not load ${url}: ${errorText}`);
     await step(until(() => loads.has(loaderId)));
-    if (virtualTime) await page('Emulation.setVirtualTimePolicy', { policy: 'pauseIfNetworkFetchesPending', maxVirtualTimeTaskStarvationCount: 9999 });
-    await evaluate(`new Promise((resolve) => {
-      const check = () => { if (${done}) { observer.disconnect(); resolve(); } };
+    const holds = condition => evaluate(`new Promise((resolve) => {
+      const check = () => { if (${condition}) { observer.disconnect(); resolve(); } };
       const observer = new MutationObserver(check);
       observer.observe(document.documentElement, { attributes: true, subtree: true });
       check();
     })`);
+    if (virtualTime) {
+      await holds(virtualTime.once);
+      await page('Emulation.setVirtualTimePolicy', { policy: 'pauseIfNetworkFetchesPending', maxVirtualTimeTaskStarvationCount: 9999 });
+      await evaluate(virtualTime.then);
+    }
+    await holds(done);
     return await evaluate(DOCUMENT_HTML);
   } finally {
     stop();

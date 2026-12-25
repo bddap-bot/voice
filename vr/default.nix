@@ -1,24 +1,23 @@
 { pkgs ? import <nixpkgs> { } }:
 let
-  pinned = builtins.match ".*url: '([^']+)',[[:space:]]*sha256: '([0-9a-f]+)'.*" (builtins.readFile ../docs/speaker.js);
-  speakerModel = pkgs.fetchurl { url = builtins.elemAt pinned 0; sha256 = builtins.elemAt pinned 1; };
-  # SAVA's streaming step from the page beside the weights it reads in place, pinned by the page.
-  turnPinned = builtins.match ".*url: '([^']+)',[[:space:]]*sha256: '([0-9a-f]+)'.*" (builtins.readFile ../docs/turn.js);
-  # The page's `widen`: each bf16 weight becomes the top half of an f32, which the graph reads.
+  # The model a module of the core pins.
+  pinned = source: let found = builtins.match ".*const URL: &str = \"([^\"]+)\";[[:space:]]*pub const SHA256: &str = \"([0-9a-f]+)\".*" (builtins.readFile source); in pkgs.fetchurl { url = builtins.elemAt found 0; sha256 = builtins.elemAt found 1; };
+  speakerModel = pinned ./core/src/speaker.rs;
+  # SAVA's streaming step beside the weights it reads in place, each bf16 weight widened to the top half of an f32 as the page's `widen` does.
   turnModel = pkgs.runCommand "voice-vr-turn-model" { nativeBuildInputs = [ pkgs.python3 ]; } ''
     mkdir $out
     cp ${../docs/turn/sava.onnx} $out/sava.onnx
-    python3 -c 'import struct, sys; data = open(sys.argv[1], "rb").read(); body = data[8 + struct.unpack("<Q", data[:8])[0]:]; out = bytearray(2 * len(body)); out[2::4] = body[0::2]; out[3::4] = body[1::2]; open(sys.argv[2], "wb").write(out)' ${pkgs.fetchurl { url = builtins.elemAt turnPinned 0; sha256 = builtins.elemAt turnPinned 1; }} $out/sava.f32
+    python3 -c 'import struct, sys; data = open(sys.argv[1], "rb").read(); body = data[8 + struct.unpack("<Q", data[:8])[0]:]; out = bytearray(2 * len(body)); out[2::4] = body[0::2]; out[3::4] = body[1::2]; open(sys.argv[2], "wb").write(out)' ${pinned ./core/src/turn.rs} $out/sava.f32
   '';
-  # The page's action embedding model at a fixed revision; vr/golden/actions.json holds the page's decisions on it.
+  # The page's action embedding model at a fixed revision.
   actionModel = let
-    id = builtins.elemAt (builtins.match ".*export const EMBEDDING_MODEL = '([^']+)';.*" (builtins.readFile ../docs/puppet-drivers.js)) 0;
+    id = builtins.elemAt (builtins.match ".*pub const MODEL: &str = \"([^\"]+)\";.*" (builtins.readFile ./core/src/action.rs)) 0;
     file = path: sha256: pkgs.fetchurl { url = "https://huggingface.co/${id}/resolve/751bff37182d3f1213fa05d7196b954e230abad9/${path}"; inherit sha256; };
   in pkgs.linkFarm "voice-vr-action-model" {
     "model_quantized.onnx" = file "onnx/model_quantized.onnx" "afdb6f1a0e45b715d0bb9b11772f032c399babd23bfc31fed1c170afc848bdb1";
     "tokenizer.json" = file "tokenizer.json" "da0e79933b9ed51798a3ae27893d3c5fa4a201126cef75586296df9b4d2c62a0";
   };
-  # Real recordings of three speakers from the model authors' examples (Apache-2.0), at the capture rate and, for the turn judge's comparison with the page, as published.
+  # Real recordings of three speakers from the model authors' examples (Apache-2.0), at the capture rate and, for the turn judge, as published.
   speech = pkgs.runCommand "voice-vr-speech" { nativeBuildInputs = [ pkgs.sox ]; } (''
     mkdir $out
   '' + pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (name: { path, sha256 }: ''
@@ -49,11 +48,12 @@ let
   };
   # The crate with nothing of its own in it, whose compile every edit reuses.
   empty = pkgs.runCommand "source" { } ''
-    mkdir -p $out/vr/src
+    mkdir -p $out/vr/src $out/vr/core/src
     cp ${./Cargo.toml} $out/vr/Cargo.toml
+    cp ${./core/Cargo.toml} $out/vr/core/Cargo.toml
     cp ${./Cargo.lock} $out/vr/Cargo.lock
     echo 'fn main() {}' > $out/vr/src/main.rs
-    touch $out/vr/src/page.rs
+    touch $out/vr/src/page.rs $out/vr/core/src/lib.rs
   '';
   withDeps = deps: ''
     # Cargo reads a dependency newer than its dependent as rebuilt; the store's one mtime keeps copy order out of that test.
@@ -61,7 +61,7 @@ let
     chmod -R u+w target
     find "$NIX_BUILD_TOP/cargo-vendor-dir" -exec touch -h -d @1 {} +
   '';
-  # The page's figure: the overlay's own modules as WebAssembly.
+  # The page's figure and its conversation's logic: the overlay's own modules as WebAssembly.
   page = let
     common = {
       version = "0.1.0";
@@ -72,7 +72,8 @@ let
       doCheck = false;
       buildPhase = ''
         runHook preBuild
-        (cd vr && CARGO_TARGET_DIR=$PWD/../target cargo build -j $NIX_BUILD_CORES --offline --release --lib --target wasm32-unknown-unknown)
+        export CARGO_TARGET_DIR=$PWD/target
+        (cd vr && cargo build -j $NIX_BUILD_CORES --offline --release --lib --target wasm32-unknown-unknown && cargo rustc -j $NIX_BUILD_CORES --offline --release -p voice-core --lib --crate-type cdylib --target wasm32-unknown-unknown -- -C strip=symbols)
         runHook postBuild
       '';
     };
@@ -80,7 +81,7 @@ let
       pname = "voice-page-deps";
       src = empty;
       installPhase = ''
-        find target -name '*figure*' -prune -exec rm -rf {} +
+        find target \( -name '*figure*' -o -name '*voice_core*' -o -name 'voice-core*' \) -prune -exec rm -rf {} +
         cp -r target $out
       '';
     });
@@ -88,10 +89,10 @@ let
     pname = "voice-page";
     src = pkgs.lib.fileset.toSource {
       root = ./..;
-      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ../docs/poses/standing.json ../docs/moods.json ];
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ];
     };
     preBuild = withDeps deps;
-    installPhase = "install -Dm644 target/wasm32-unknown-unknown/release/figure.wasm $out/figure.wasm";
+    installPhase = "install -Dm644 -t $out target/wasm32-unknown-unknown/release/figure.wasm && install -Dm644 target/wasm32-unknown-unknown/release/voice_core.wasm $out/core.wasm";
   });
   # The newest glibc the standalone headset's SteamOS ships; the bundle runs on the system's own loader and libraries.
   deviceGlibc = "2.39";
@@ -123,7 +124,7 @@ let
       src = empty;
       dontCargoInstall = true;
       installPhase = ''
-        find target \( -name 'voice-vr*' -o -name 'voice_vr*' -o -name '*figure*' \) -prune -exec rm -rf {} +
+        find target \( -name 'voice-vr*' -o -name 'voice_vr*' -o -name '*figure*' -o -name '*voice_core*' -o -name 'voice-core*' \) -prune -exec rm -rf {} +
         cp -r target $out
       '';
     });
@@ -131,9 +132,10 @@ let
     pname = "voice-vr";
     src = pkgs.lib.fileset.toSource {
       root = ./..;
-      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/live.js ../docs/speaker.js ../docs/turn.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ];
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ../test/fixtures/wake-phrase.json ../test/fixtures/action-sentences.json ];
     };
     preBuild = withDeps deps;
+    cargoTestFlags = [ "--workspace" ];
     preCheck = ''
       export LD_LIBRARY_PATH=${pkgs.vulkan-loader}/lib
       export VK_ICD_FILENAMES=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.${pkgs.stdenv.hostPlatform.parsed.cpu.name}.json

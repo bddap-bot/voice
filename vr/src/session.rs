@@ -11,13 +11,13 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc};
 
-use crate::audio::{Audio, AudioGap, PlaybackBuffer, RATE};
-use crate::conversation::Wake;
-use crate::identity::identity;
-use crate::hub::{Command, Tell};
+use crate::audio::{Audio, AudioGap, Playback, RATE};
 use crate::relay::{message, split, Relay, Token};
 use crate::speaker::{Ear, Hearing};
 use crate::turn::Tap;
+use voice_core::conversation::Wake;
+use voice_core::hub;
+use voice_core::identity::identity;
 
 const FRAME: usize = RATE as usize / 50;
 const TICK: Duration = Duration::from_millis(20);
@@ -30,6 +30,12 @@ pub const CONNECT_PATIENCE: Duration = Duration::from_secs(90);
 pub const REDIAL: Duration = Duration::from_secs(2);
 /// Most of the microphone queued for sending; anything older is dropped so speech goes out live.
 const BACKLOG: usize = 3 * FRAME;
+
+pub enum Command {
+    Hub(hub::Command),
+    /// Opens a call that carries the conversation on, in place of this one.
+    Renew(Wake),
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
@@ -53,11 +59,11 @@ pub struct Session {
     muted: Arc<AtomicBool>,
     events: mpsc::Receiver<Event>,
     commands: mpsc::Sender<Command>,
-    played: Arc<Mutex<PlaybackBuffer>>,
+    played: Arc<Mutex<Playback>>,
 }
 
 impl Session {
-    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>, turns: Tap, ring: crate::audio_link::Ring, played: Arc<Mutex<PlaybackBuffer>>) -> Session {
+    pub fn open(token: &Token, cache: &Path, wake: Wake, muted: bool, hearing: Arc<Mutex<Hearing>>, turns: Tap, ring: crate::audio_link::Ring, played: Arc<Mutex<Playback>>) -> Session {
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         let (event_sender, events) = mpsc::channel();
@@ -105,7 +111,7 @@ impl Session {
     }
 
     pub fn quiet(&self, duration: Duration) -> bool {
-        self.played.lock().unwrap().quiet((duration.as_secs_f64() * RATE as f64) as usize)
+        self.played.lock().unwrap().quiet(duration)
     }
 
 }
@@ -123,10 +129,15 @@ struct Link {
     muted: Arc<AtomicBool>,
     events: mpsc::Sender<Event>,
     commands: mpsc::Receiver<Command>,
-    played: Arc<Mutex<PlaybackBuffer>>,
+    played: Arc<Mutex<Playback>>,
     ring: crate::audio_link::Ring,
     turns: Mutex<Tap>,
     hearing: Arc<Mutex<Hearing>>,
+}
+
+/// The event that gives Live a direction.
+fn direct(text: &str) -> Value {
+    json!({ "type": "session.context.append", "channel": "developer", "content": [{ "type": "input_text", "text": text }] })
 }
 
 fn offer_id() -> String {
@@ -298,7 +309,7 @@ impl Link {
                                 "session.started" if !open => {
                                     open = true;
                                     let mut channel = rtc.channel(channel).ok_or("the event channel closed")?;
-                                    channel.write(false, Tell(identity().closing.clone()).event().to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
+                                    channel.write(false, direct(&identity().closing).to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
                                     if previous.take().is_some() {
                                         tracing::info!("call {id} started without a greeting; the previous call retired");
                                     }
@@ -373,17 +384,18 @@ impl Link {
             for command in self.commands.try_iter() {
                 match command {
                     Command::Renew(wake) => return Ok(wake),
-                    Command::Frame(verb, body) => {
+                    Command::Hub(hub::Command::Frame(verb, body)) => {
                         if let Err(error) = relay.post(verb, Some(&body)) {
                             return Err(format!("the relay closed: {error}"));
                         }
                     }
-                    Command::Tell(tell) => match rtc.channel(channel).filter(|_| open) {
+                    Command::Hub(hub::Command::Tell(direction)) => match rtc.channel(channel).filter(|_| open) {
                         Some(mut channel) => {
-                            channel.write(false, tell.event().to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
+                            channel.write(false, direct(&direction).to_string().as_bytes()).map_err(|error| format!("event channel: {error}"))?;
                         }
-                        None => tracing::warn!("not told, the event channel is not open: {tell:?}"),
+                        None => tracing::warn!("not told, the event channel is not open: {direction:?}"),
                     },
+                    Command::Hub(hub::Command::Record(name, detail)) => tracing::info!(%detail, "{name}"),
                 }
             }
             let now = Instant::now();

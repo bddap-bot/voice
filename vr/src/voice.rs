@@ -3,17 +3,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::action::{Action, Actions};
-use crate::audio;
-use crate::conversation::{self, Trace};
+use crate::audio::{self, Speaker};
+use crate::clock::now;
 use crate::hub::{self, Hub};
-use crate::identity::{identity, includes_phrase};
 use crate::relay::{Relay, Token};
 use crate::session::{self, Session};
-use crate::speaker::{self, Hearing, Mode, Report, Stored};
-use crate::turn::{Call, Judge};
+use crate::speaker::{self, Hearing, Mode, Stored};
+use crate::turn::Judge;
+use voice_core::conversation::{Entry, Trace};
+use voice_core::hub::{renewal_wanted, Command, Cue, RENEW_IDLE, RENEW_QUIET, SIGN_OFF_QUIET};
+use voice_core::identity::identity;
+use voice_core::speaker::Report;
+use voice_core::turn::Call;
 
-/// The page's wait for quiet after the sign-off.
-const SIGN_OFF_QUIET: Duration = Duration::from_secs(2);
 /// How long a session that never opened stays up to show why before going dormant.
 const FAILED_HOLD: Duration = Duration::from_secs(10);
 /// An opened call that dies is reopened with the conversation, at most once in this long.
@@ -29,7 +31,6 @@ struct Awake {
     call_opened: bool,
     reopened: Option<Instant>,
     audio_seconds: f64,
-    said: String,
     activity: Instant,
     mouth: f32,
     hub: Hub,
@@ -62,8 +63,12 @@ pub struct VoiceId {
     pub learning: Option<f32>,
 }
 
-pub fn renewal_due(trace: &Trace, audio_seconds: f64, idle: Duration, quiet: bool) -> bool {
-    (trace.over_window() || audio_seconds >= 600.0) && idle >= Duration::from_secs(4) && quiet
+/// A line of the board's log.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Logged {
+    Entry(Entry),
+    /// The overlay's own word on the connection, not part of the conversation.
+    Note(String),
 }
 
 impl Voice {
@@ -135,23 +140,24 @@ impl Voice {
         let reports = std::mem::take(&mut self.hearing.lock().unwrap().reports);
         for report in reports {
             match report {
-                Report::Progress(progress) if self.learning.is_some() => self.learning = Some(progress),
-                Report::Learned(print) if self.learning.is_some() => {
-                    self.stored = Some(Stored { model: speaker::page().sha256.to_owned(), print, off: false });
+                Ok(Report::Progress(progress)) if self.learning.is_some() => self.learning = Some(progress),
+                Ok(Report::Learned(print)) if self.learning.is_some() => {
+                    self.stored = Some(Stored { model: voice_core::speaker::SHA256.to_owned(), print, off: false });
                     Stored::write(self.stored.as_ref(), &self.voiceprint);
                     self.stop_learning("voice learned: other voices are filtered out");
                 }
-                Report::Error(error) if self.learning.is_some() => self.stop_learning(&format!("could not learn your voice: {error}")),
+                Err(error) if self.learning.is_some() => self.stop_learning(&format!("could not learn your voice: {error}")),
                 _ => {}
             }
         }
     }
 
     /// The newest `most` entries of the conversation and its hub calls, for the board.
-    pub fn log(&self, most: usize) -> Vec<conversation::Entry> {
-        let mut log = self.trace.log(most);
+    pub fn log(&self, most: usize) -> Vec<Logged> {
+        let mut log: Vec<Logged> = self.trace.entries().rev().take(most).cloned().map(Logged::Entry).collect();
+        log.reverse();
         if let Some(notice) = self.awake.as_ref().and_then(|awake| awake.notice.clone()) {
-            log.push(conversation::Entry::Note(notice));
+            log.push(Logged::Note(notice));
             log.drain(..log.len().saturating_sub(most));
         }
         log
@@ -177,24 +183,25 @@ impl Voice {
     pub fn summon(&mut self) {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
-        let hub = Hub::default();
-        let session = Session::open(&self.token, &self.cache, self.trace.wake(Instant::now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.played.clone());
-        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, said: String::new(), activity: Instant::now(), mouth: 0.0, hub, notice: None, failed: None, _span: tracing::info_span!("session") });
+        let hub = Hub::new(Speaker::default(), format!("{:016x}", fastrand::u64(..)));
+        let session = Session::open(&self.token, &self.cache, self.trace.wake(now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.player.0.clone());
+        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), mouth: 0.0, hub, notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
     /// Ends the session and releases the microphone; an opened session hands the hub what it never heard and becomes memory for the next.
     pub fn dismiss(&mut self, reason: &str) {
         self.actions.reset();
         if let Some(mut ended) = self.awake.take().filter(|ended| ended.opened) {
-            ended.hub.ended(&mut self.trace, Instant::now());
+            ended.hub.leave(&self.trace, now());
+            ended.hub.ended(&mut self.trace, now());
             let frames = ended.hub.drain();
             if !frames.is_empty() {
                 let (token, cache) = (self.token.clone(), self.cache.clone());
                 std::thread::spawn(move || {
                     let sent = Relay::connect(&token, &cache).and_then(|mut relay| {
                         frames.iter().try_for_each(|frame| match frame {
-                            hub::Command::Frame(verb, body) => relay.post(verb, Some(body)),
-                            hub::Command::Tell(_) | hub::Command::Renew(_) => Ok(()),
+                            Command::Frame(verb, body) => relay.post(verb, Some(body)),
+                            Command::Tell(_) | Command::Record(..) => Ok(()),
                         })
                     });
                     if let Err(error) = sent {
@@ -202,7 +209,7 @@ impl Voice {
                     }
                 });
             }
-            self.trace.slept(Instant::now());
+            self.trace.slept(now());
         }
         self.stop_learning("voice learning stopped");
         tracing::info!("{reason}, dormant");
@@ -252,7 +259,6 @@ impl Voice {
                 Call::Onset(level) => awake.session.pause(level),
             }
         }
-        let sign_off = &identity().sign_off;
         let mut ended = None;
         for event in awake.session.events() {
             match event {
@@ -269,26 +275,22 @@ impl Voice {
                 }
                 session::Event::Heard(delta) => {
                     tracing::info!("heard {delta:?}");
-                    awake.hub.heard(&delta, &mut self.trace, Instant::now());
+                    awake.hub.heard(&delta, &mut self.trace, now());
                     awake.activity = Instant::now();
                 }
                 session::Event::ModelDone => awake.hub.model_done(&mut self.trace),
-                session::Event::Speech(body, end) => awake.hub.speech(&body, end, &mut self.trace, Instant::now()),
+                session::Event::Speech(body, end) => hub::speech(&mut awake.hub, &body, end, &mut self.trace, now()),
                 session::Event::ModelText(delta) => {
-                    awake.said.push_str(&delta);
-                    let keep = 4 * sign_off.len();
-                    if let Some((cut, _)) = awake.said.char_indices().find(|&(at, _)| awake.said.len() - at <= keep) {
-                        awake.said.drain(..cut);
-                    }
-                    let signed_off = includes_phrase(&awake.said, sign_off);
-                    if signed_off && !awake.hub.sleeping() {
+                    if awake.hub.model_said(&delta) {
                         tracing::info!("sign-off heard");
-                        awake.hub.sleep();
                         awake.session.listen_for_quiet();
                     }
                 }
-                session::Event::Delegated(id) => awake.hub.delegated(&id, &mut self.trace, Instant::now()),
-                session::Event::Hub(body) => awake.hub.reply(&body, &mut self.trace),
+                session::Event::Delegated(id) => awake.hub.delegated(&id, &mut self.trace, now()),
+                session::Event::Hub(body) => match hub::reply(&body) {
+                    Ok((reply, display)) => awake.hub.reply(reply, display, &mut self.trace),
+                    Err(error) => tracing::warn!("{error}"),
+                },
                 session::Event::HubError { id, message } => awake.hub.failed(&id, &message, &mut self.trace),
                 session::Event::AudioSeconds(seconds) => awake.audio_seconds = seconds,
                 session::Event::Closed(reason) if !awake.opened => {
@@ -301,10 +303,10 @@ impl Voice {
                     tracing::error!("Live session closed: {reason}");
                     if std::mem::take(&mut awake.call_opened) && !awake.hub.sleeping() && awake.reopened.is_none_or(|at| at.elapsed() >= REOPEN_EVERY) {
                         tracing::info!("reopening the session with the conversation");
-                        awake.hub.renewing = true;
+                        awake.hub.connect();
                         awake.reopened = Some(Instant::now());
-                        awake.hub.interrupt(&mut self.trace, "connection closed");
-                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.played.clone());
+                        awake.hub.interrupt(&mut self.trace, "connection closed", now());
+                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.player.0.clone());
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }
@@ -312,14 +314,12 @@ impl Voice {
                 }
             }
         }
-        awake.hub.step(&mut self.trace, Instant::now());
-        for action in awake.hub.actions.drain(..) {
-            if let Some(text) = action {
+        awake.hub.step(&mut self.trace, now());
+        for cue in awake.hub.take_cues() {
+            if let Cue::Word { .. } = cue {
                 awake.activity = Instant::now();
-                self.actions.spoke(&text);
-            } else {
-                self.actions.reset();
             }
+            self.actions.cue(&cue);
         }
         if ended.is_none() && awake.hub.sleeping() && awake.session.quiet(SIGN_OFF_QUIET) {
             ended = Some("signed off".into());
@@ -331,18 +331,21 @@ impl Voice {
             return self.dismiss(&reason);
         }
         for command in awake.hub.drain() {
-            awake.session.send(command);
+            if let Command::Frame("delegate", request) = &command {
+                tracing::info!("delegating {request}");
+            }
+            awake.session.send(session::Command::Hub(command));
         }
         if awake.opened && awake.hub.renewable()
-            && renewal_due(&self.trace, awake.audio_seconds, awake.activity.elapsed(), awake.session.quiet(hub::TURN_QUIET))
+            && renewal_wanted(&self.trace, awake.audio_seconds) && awake.activity.elapsed() >= RENEW_IDLE && awake.session.quiet(RENEW_QUIET)
         {
-            awake.hub.renewing = true;
-            awake.session.send(hub::Command::Renew(self.trace.continuation()));
+            awake.hub.connect();
+            awake.session.send(session::Command::Renew(self.trace.continuation()));
         }
     }
 
     pub fn take_action(&mut self) -> Option<Action> {
-        self.actions.take(Instant::now())
+        self.actions.take(now())
     }
 
     /// The mouth opening, easing toward what the reply's output energy asks for.
@@ -362,22 +365,6 @@ mod tests {
     use super::*;
     use base64::Engine;
 
-    #[test]
-    fn renewal_requires_a_long_call_and_both_transcript_and_playback_quiet() {
-        let trace = Trace::default();
-        assert!(!renewal_due(&trace, 599.0, Duration::from_secs(4), true));
-        assert!(!renewal_due(&trace, 600.0, Duration::from_millis(3999), true));
-        assert!(!renewal_due(&trace, 600.0, Duration::from_secs(4), false));
-        assert!(renewal_due(&trace, 600.0, Duration::from_secs(4), true));
-        let mut trace = Trace::default();
-        trace.opened(1, 0);
-        trace.heard("Hello", Instant::now());
-        trace.spoke("Hi");
-        assert!(renewal_due(&trace, 0.0, Duration::from_secs(4), true));
-        trace.opened(1, 1);
-        assert!(!renewal_due(&trace, 0.0, Duration::from_secs(4), true));
-    }
-
     fn voice(name: &str) -> (Voice, PathBuf) {
         let directory = std::env::temp_dir().join(format!("voice-vr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
@@ -391,7 +378,7 @@ mod tests {
         voice.hearing.lock().unwrap().mode().clone()
     }
 
-    fn report(voice: &mut Voice, report: Report) {
+    fn report(voice: &mut Voice, report: Result<Report, String>) {
         voice.hearing.lock().unwrap().reports.push(report);
         voice.step();
     }
@@ -402,9 +389,9 @@ mod tests {
         assert_eq!((voice.voice_id(), mode(&voice)), (VoiceId::default(), Mode::Open));
         voice.toggle_learning();
         assert_eq!((voice.voice_id().learning, mode(&voice)), (Some(0.0), Mode::Learn));
-        report(&mut voice, Report::Progress(0.5));
+        report(&mut voice, Ok(Report::Progress(0.5)));
         assert_eq!(voice.voice_id().learning, Some(0.5));
-        report(&mut voice, Report::Learned(vec![0.6, 0.8]));
+        report(&mut voice, Ok(Report::Learned(vec![0.6, 0.8])));
         assert_eq!(voice.voice_id(), VoiceId { stored: true, off: false, learning: None });
         assert_eq!(mode(&voice), Mode::Filter([0.6, 0.8].as_slice().into()));
         assert_eq!(Stored::read(&path).unwrap().print, [0.6, 0.8]);
@@ -441,10 +428,10 @@ mod tests {
         voice.toggle_learning();
         voice.dismiss("dismissed");
         assert_eq!((voice.voice_id().learning, mode(&voice)), (None, Mode::Open));
-        report(&mut voice, Report::Learned(vec![1.0]));
+        report(&mut voice, Ok(Report::Learned(vec![1.0])));
         assert!(!voice.voice_id().stored && !path.exists(), "a voiceprint finished after learning stopped is dropped");
         voice.toggle_learning();
-        report(&mut voice, Report::Error("the model is missing".into()));
+        report(&mut voice, Err("the model is missing".into()));
         assert_eq!((voice.voice_id().learning, mode(&voice)), (None, Mode::Open));
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
@@ -472,7 +459,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(voice.awake() && !voice.opened(), "a failed open stays up to show why");
-        assert!(matches!(voice.log(5).last(), Some(conversation::Entry::Note(note)) if note.starts_with("Could not connect: ")), "{:?}", voice.log(5));
+        assert!(matches!(voice.log(5).last(), Some(Logged::Note(note)) if note.starts_with("Could not connect: ")), "{:?}", voice.log(5));
         voice.awake.as_mut().unwrap().failed = Some(Instant::now() - FAILED_HOLD);
         voice.step();
         assert!(!voice.awake() && voice.log(5).is_empty(), "then goes dormant and the note leaves with it");

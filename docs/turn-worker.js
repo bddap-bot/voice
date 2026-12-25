@@ -1,61 +1,66 @@
 import * as ort from './lib/ort.js';
-import { FRAME, GRAPH, RATE, TURN, WEIGHTS, turnStream, widen } from './turn.js';
+import { openCore } from './core.js';
+import { turnStream, widen } from './turn-model.js';
 
-const RECENT = TURN.onsetFrames * FRAME;
 let loading;
 let stream;
 let queue = Promise.resolve();
 
-async function weights() {
+async function weights({ url, sha256 }) {
   const cache = await caches.open('voice-turn-model');
-  const response = await cache.match(TURN.url) ?? await fetch(TURN.url);
+  const response = await cache.match(url) ?? await fetch(url);
   if (!response.ok) throw new Error(`turn model download failed: ${response.status}`);
   const bytes = await response.clone().arrayBuffer();
   const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-  if (digest !== TURN.sha256) {
-    await cache.delete(TURN.url);
+  if (digest !== sha256) {
+    await cache.delete(url);
     throw new Error('turn model failed its integrity check');
   }
-  await cache.put(TURN.url, response).catch(() => {});
+  await cache.put(url, response).catch(() => {});
   return widen(bytes);
 }
 
-async function graph() {
-  const response = await fetch(new URL(`./turn/${GRAPH}`, import.meta.url));
+async function graph(name) {
+  const response = await fetch(new URL(`./turn/${name}`, import.meta.url));
   if (!response.ok) throw new Error(`turn graph download failed: ${response.status}`);
   return new Uint8Array(await response.arrayBuffer());
 }
 
-function session() {
-  loading ??= Promise.all([graph(), weights()]).then(([model, data]) => ort.InferenceSession.create(model, { externalData: [{ path: WEIGHTS, data }] }));
+async function load() {
+  const core = await openCore();
+  const { turn } = core.constants();
+  const [model, data] = await Promise.all([graph(turn.graph), weights(turn)]);
+  return { core, session: await ort.InferenceSession.create(model, { externalData: [{ path: turn.weights, data }] }) };
+}
+
+function loaded() {
+  loading ??= load();
   loading.catch(() => { loading = undefined; });
   return loading;
 }
 
-// `at` is when the last of `samples` was heard; the judge's P(speech) is for the frame three back, which ended two frames before the frame it came with.
+// `at` is when the last of `samples` was heard.
 async function hear(listener, samples, at) {
-  const model = await session();
-  listener.stream ??= turnStream(ort, model);
-  listener.recent = Float32Array.from([...listener.recent, ...samples].slice(-RECENT));
-  listener.received += samples.length;
-  for (const { speech, ended } of await listener.stream.push(samples)) {
-    const frame = listener.frames++;
-    if (stream !== listener) continue;
-    const voiced = speech >= TURN.speech;
-    if (voiced) listener.voicedTo = Math.max(0, frame - 2) * FRAME;
-    if (voiced && !listener.voiced) postMessage({ tap: listener.tap, onset: Math.sqrt(listener.recent.reduce((sum, sample) => sum + sample * sample, 0) / RECENT) });
-    listener.voiced = voiced;
-    if (ended === listener.ended) continue;
-    listener.ended = ended;
-    postMessage({ tap: listener.tap, ended, speechEnd: ended ? at - (listener.received - listener.voicedTo) * 1000 / RATE : null });
+  const { core, session } = await loaded();
+  if (stream !== listener) return;
+  if (!listener.run) {
+    listener.run = turnStream(ort, session);
+    core.call('turn_start');
+  }
+  core.give(samples).call('turn_heard', at);
+  for (let length; (length = core.call('turn_frame'));) {
+    const verdict = await listener.run(core.taken(length));
+    if (stream !== listener) return;
+    core.call('turn_verdict', ...verdict);
+    for (const call of core.json()) postMessage({ tap: listener.tap, ...call });
   }
 }
 
 onmessage = ({ data }) => {
-  if (data.load) session().catch(() => {});
+  if (data.load) loaded().catch(() => {});
   else if (data.audio) {
     stream?.port.close();
-    const listener = stream = { tap: data.tap, port: data.audio, stream: null, ended: false, voiced: false, recent: new Float32Array(RECENT), received: 0, frames: 0, voicedTo: 0, failed: false };
+    const listener = stream = { tap: data.tap, port: data.audio, run: null, failed: false };
     postMessage({ tap: listener.tap, ended: false });
     listener.port.onmessage = ({ data: samples }) => {
       if (stream !== listener || listener.failed) return;

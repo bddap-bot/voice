@@ -3,10 +3,9 @@ mod audio;
 mod audio_link;
 mod bench;
 mod board;
-mod calls;
 mod chosen;
 mod clearance;
-mod conversation;
+mod clock;
 mod device;
 mod drawing;
 mod dress;
@@ -14,12 +13,10 @@ mod echo;
 mod builtins;
 mod evaluated;
 mod gaze;
-mod identity;
 mod menu;
 mod session;
 mod settings;
 mod speaker;
-mod spectrum;
 mod telemetry;
 mod turn;
 mod viseme;
@@ -388,13 +385,12 @@ fn played(clip: &str) -> bool {
     family == IDLE || action::gestures().chain(motion::moods()).any(|name| name == family)
 }
 
-/// Acts out one of the page's decisions as the page's `applyTranscriptAction` does.
 fn act(animator: &mut Animator, action: &action::Action) {
     let outcome = match action.kind {
-        action::Kind::Gesture if animator.gesture(&action.name) => "played",
+        action::Kind::Gesture if animator.gesture(action.name) => "played",
         action::Kind::Gesture => "refused, no clip",
         action::Kind::Mood => {
-            animator.mood(Some(&action.name));
+            animator.mood(Some(action.name));
             "drawn"
         }
         action::Kind::None => "ignored",
@@ -469,7 +465,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut voice = Voice::new(token.clone(), cache.clone(), state.join("voiceprint.json"));
     let mut listener = listen(&puppet.mover.model, &voice);
     let wake_file = state.join("wake.json");
-    let wake_head = match std::fs::read(&wake_file).map_err(|error| format!("{}: {error}", wake_file.display())).and_then(|bytes| wake::Head::parse(&bytes, wake::phrase())) {
+    let wake_head = match std::fs::read(&wake_file).map_err(|error| format!("{}: {error}", wake_file.display())).and_then(|bytes| voice_core::wake::Head::parse(&bytes, wake::phrase())) {
         Ok(head) => Some(std::sync::Arc::new(head)),
         Err(error) => {
             tracing::warn!("no wake word, the gesture alone wakes: {error}");
@@ -557,11 +553,11 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         }
         while let Some(heard) = spotter.as_ref().and_then(wake::Spotter::heard) {
             match heard {
-                Ok(wake::Heard::Wake(score)) => {
+                Ok(voice_core::wake::Heard::Wake(score)) => {
                     tracing::info!("wake word heard: score {score:.3}, waking");
                     summoned = true;
                 }
-                Ok(wake::Heard::Miss(peak)) => tracing::info!("wake word near miss: peak {peak:.3}"),
+                Ok(voice_core::wake::Heard::Miss(peak)) => tracing::info!("wake word near miss: peak {peak:.3}"),
                 Err(error) => {
                     tracing::warn!("wake spotter: {error}");
                     spotter = None;

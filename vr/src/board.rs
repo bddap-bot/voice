@@ -4,8 +4,8 @@ use font8x8::legacy::BASIC_LEGACY;
 
 use std::collections::HashMap;
 
-use crate::calls::State;
-use crate::conversation::Entry;
+use crate::voice::Logged;
+use voice_core::conversation::{Entry, Speaker, State, Turn};
 use crate::menu::{self, Act};
 use crate::placement::{Anchor, Vec3};
 use crate::voice::VoiceId;
@@ -146,7 +146,7 @@ pub struct Board {
     /// When the appearance library was last revealed, while it shows.
     library: Option<Instant>,
     shows_log: bool,
-    pub log: Vec<Entry>,
+    pub log: Vec<Logged>,
     pub active: usize,
     pub pending: Option<usize>,
     pub muted: bool,
@@ -336,14 +336,14 @@ impl Board {
         let mut lines = Vec::new();
         for entry in &self.log {
             match entry {
-                Entry::Heard(text) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, INK, HEARD))),
-                Entry::Spoke(text) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, SPOKE_INK, BUTTON))),
-                Entry::Note(text) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, INK, DISMISS))),
-                Entry::Call(call) => {
+                Logged::Entry(Entry::Turn(Turn { speaker: Speaker::User, text })) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, INK, HEARD))),
+                Logged::Entry(Entry::Turn(Turn { speaker: Speaker::Live, text })) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, SPOKE_INK, BUTTON))),
+                Logged::Note(text) => lines.extend(wrap(text, fits, usize::MAX).into_iter().map(|line| (line, INK, DISMISS))),
+                Logged::Entry(Entry::Call(call)) => {
                     let mark = match call.state {
                         State::Waiting => PENDING,
                         State::Replied => ACTIVE,
-                        State::Failed => DISMISS,
+                        State::Failed(_) => DISMISS,
                     };
                     let request = wrap(&call.request, fits, REQUEST_LINES);
                     let request = if request.is_empty() && call.replies.is_empty() { vec![String::new()] } else { request };
@@ -727,6 +727,7 @@ fn wrap(text: &str, width: usize, most: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use voice_core::conversation::{Call, Origin};
     use crate::placement::{length, local_tip, marker, sub, under_controller, Pose, TIP};
 
     fn rect_of(board: &Board, press: Press) -> [f32; 4] {
@@ -1135,8 +1136,12 @@ mod tests {
         assert_ne!(riding.1, stuck.1, "Set down, then Pick up");
     }
 
-    fn call(request: &str, replies: &[&str], state: State) -> Entry {
-        Entry::Call(crate::calls::Call { id: request.into(), at: 0, request: request.into(), state, replies: replies.iter().map(|reply| reply.to_string()).collect() })
+    fn call(request: &str, replies: &[&str], state: State) -> Logged {
+        Logged::Entry(Entry::Call(Call { id: request.into(), origin: Origin::Delegated, request: request.into(), context: Vec::new(), state, replies: replies.iter().map(|reply| reply.to_string()).collect(), timing_ms: None }))
+    }
+
+    fn turn(speaker: Speaker, text: &str) -> Logged {
+        Logged::Entry(Entry::Turn(Turn { speaker, text: text.into() }))
     }
 
     #[test]
@@ -1144,12 +1149,12 @@ mod tests {
         let mut board = Board::new(6, 0);
         board.reveal(Instant::now());
         board.log = vec![
-            Entry::Heard("What is queued right now on every lane of the build queue, and which are stalled?".into()),
+            turn(Speaker::User, "What is queued right now on every lane of the build queue, and which are stalled?"),
             call("What is queued right now on every lane of the build queue, and which are stalled?", &[], State::Waiting),
-            Entry::Spoke("Checking.".into()),
+            turn(Speaker::Live, "Checking."),
             call("Is the printer busy?", &["It is idle.", "The bed is clear."], State::Replied),
-            call("Lost one", &[], State::Failed),
-            Entry::Heard("And the deck".into()),
+            call("Lost one", &[], State::Failed("gone".into())),
+            turn(Speaker::User, "And the deck"),
         ];
         let lines = board.log_lines();
         assert_eq!(lines.iter().map(|(line, _, _)| line.as_str()).collect::<Vec<_>>(), [
@@ -1178,7 +1183,7 @@ mod tests {
         assert!(first + LOG_LINES as u32 * LINE <= cell_top, "the log ends above the library");
 
         let shown = board.height();
-        board.log.push(Entry::Heard("one two three four five six seven eight nine ten ".repeat(20)));
+        board.log.push(turn(Speaker::User, &"one two three four five six seven eight nine ten ".repeat(20)));
         let lines = board.log_lines();
         assert_eq!(lines.len(), LOG_LINES);
         assert!(lines.iter().all(|&(_, _, mark)| mark == HEARD) && lines.last().unwrap().0.ends_with("ten"), "a long utterance shows its newest words");

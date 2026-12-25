@@ -15,7 +15,8 @@ const harness = `<!doctype html><meta charset="utf-8"><style>body{margin:0;backg
 <script>globalThis.__idle = { frames: 0, events: [], ready: false }; addEventListener('error', (event) => __idle.events.push({ error: String(event.message) })); addEventListener('unhandledrejection', (event) => __idle.events.push({ error: String(event.reason?.stack ?? event.reason) }));</script>
 <script type="module">
 import { PuppetRuntime } from './puppet.js';
-import { RATE, listenForWake, startWakeSpotter } from './wake.js';
+import { constants } from './own-core.js';
+import { listenForWake, startWakeSpotter } from './wake.js';
 const options = new URLSearchParams(location.search);
 if (options.has('puppet')) {
   const runtime = new PuppetRuntime(document.querySelector('#puppet'));
@@ -31,11 +32,11 @@ if (options.has('spotter')) {
   const model = await fetch('/wake-demo.json').then((r) => r.json());
   const heard = (resolve) => (event) => { __idle.events.push(event); if (event.ready) resolve(); };
   if (options.has('phrase')) {
-    const { audio } = await fetch('/golden/wake.json').then((r) => r.json());
+    const { audio } = await fetch('/wake-phrase.json').then((r) => r.json());
     const samples = Float32Array.from(new Int16Array(Uint8Array.from(atob(audio), (c) => c.charCodeAt(0)).buffer), (sample) => sample / 32767);
     const offline = options.has('offline');
-    const context = offline ? new OfflineAudioContext(1, samples.length + RATE, RATE) : new AudioContext({ sampleRate: RATE });
-    const buffer = context.createBuffer(1, samples.length + RATE, RATE);
+    const context = offline ? new OfflineAudioContext(1, samples.length + constants.rate, constants.rate) : new AudioContext({ sampleRate: constants.rate });
+    const buffer = context.createBuffer(1, samples.length + constants.rate, constants.rate);
     buffer.copyToChannel(samples, 0);
     const source = context.createBufferSource();
     source.buffer = buffer;
@@ -64,6 +65,7 @@ async function serve() {
     if (url.pathname === '/') return response.writeHead(200, { 'content-type': 'text/html' }).end(harness);
     const file = url.pathname.startsWith('/golden/') ? path.join(root, 'vr', url.pathname)
       : url.pathname === '/wake-demo.json' ? path.join(root, 'scripts/wake-demo.json')
+      : url.pathname === '/wake-phrase.json' ? path.join(root, 'test/fixtures/wake-phrase.json')
       : path.join(root, 'docs', url.pathname);
     try {
       const body = await readFile(file);

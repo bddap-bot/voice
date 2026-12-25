@@ -7,7 +7,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ort from 'onnxruntime-node';
 import { NAME, VR_WAKE_PHRASE, WAKE_PHRASE } from '../docs/identity.js';
-import { CHUNK, RATE, WIDTH, WINDOW, WakeDecision, headScore, wakeFeatures } from '../docs/wake.js';
+import { openCore } from '../docs/core.js';
+import { constants, core } from '../docs/own-core.js';
+import { holdHead, wakeStream } from '../docs/wake-model.js';
 
 const root = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const cache = process.env.VOICE_WAKE_CACHE ?? path.join(root, 'node_modules/.cache/wake');
@@ -63,6 +65,7 @@ const NEAR_MISS = [
   'Careful, the candle is lit.', 'Klaatu barada necktie.', 'The hour has come to leave.', 'I summon the dragon card.',
 ];
 const SOUNDALIKES = ['Marcus', 'Cyrus', 'Corbin', 'Carlos', 'Horace', 'Chorus'];
+const { rate: RATE, wake: { chunk: CHUNK, width: WIDTH, window: WINDOW } } = constants;
 const PRE = Math.round(2.2 * RATE);
 const POST = Math.round(0.8 * RATE);
 const SESSION_GAP_MS = 20 * 60 * 1000;
@@ -376,11 +379,25 @@ function augmented(audio, rng, babble) {
   return out.map((sample) => Math.max(-1, Math.min(1, sample * gain)));
 }
 
-let features;
+const sessions = new Map();
+const session = (name) => {
+  if (!sessions.has(name)) sessions.set(name, ort.InferenceSession.create(path.join(root, 'docs/wake', `${name}.onnx`), { intraOpNumThreads: 1 }));
+  return sessions.get(name);
+};
 
 async function streamed(audio) {
-  features ??= wakeFeatures(ort, (name) => ort.InferenceSession.create(path.join(root, 'docs/wake', `${name}.onnx`)));
-  return (await features).all(audio);
+  const hear = await wakeStream(ort, session, await openCore());
+  const embeddings = [];
+  let first = 0;
+  for (let chunk = 0; (chunk + 1) * CHUNK <= audio.length; chunk++) {
+    const { embedding } = await hear(audio.subarray(chunk * CHUNK, (chunk + 1) * CHUNK));
+    if (!embedding) continue;
+    if (!embeddings.length) first = chunk;
+    embeddings.push(embedding);
+  }
+  const joined = new Float32Array(embeddings.length * WIDTH);
+  embeddings.forEach((embedding, index) => joined.set(embedding, index * WIDTH));
+  return { first, embeddings: joined };
 }
 
 async function embedded(stream) {
@@ -422,17 +439,26 @@ function positiveWindows(stream) {
   return out;
 }
 
+const stored = ({ mean, scale, w1, b1, w2, b2 }, phrase, threshold = 0.5) => ({ phrase, threshold, mean: encode(mean), scale: encode(scale), w1: encode(w1), b1: encode(b1), w2: encode(w2), b2 });
+
+// Scores each window with `head` until another is held.
+function scorer(head) {
+  holdHead(core, stored(head, ''), '');
+  return (window) => core.give(window).call('wake_score');
+}
+
 function scores(head, stream) {
+  const score = scorer(head);
   const out = new Float32Array(windowCount(stream));
   const window = new Float32Array(WINDOW * WIDTH);
-  for (let index = 0; index < out.length; index++) out[index] = headScore(head, windowAt(stream.embeddings, index + WINDOW - 1, window));
+  for (let index = 0; index < out.length; index++) out[index] = score(windowAt(stream.embeddings, index + WINDOW - 1, window));
   return out;
 }
 
 function wakes(stream, streamScores, threshold) {
-  const decision = new WakeDecision({ threshold });
+  core.call('wake_decisions', threshold);
   const out = [];
-  streamScores.forEach((score, index) => { if (decision.decide(score)?.wake) out.push(seconds(stream, index + WINDOW - 1)); });
+  streamScores.forEach((score, index) => { if (core.call('wake_decide', score) > 0) out.push(seconds(stream, index + WINDOW - 1)); });
   return out;
 }
 
@@ -500,8 +526,9 @@ function fit(positives, negatives, rng, windows, steps = 4000) {
   for (let step = 1; step <= steps; step++) {
     if (step % 1000 === 0 && step < steps) {
       const scored = [];
+      const score = scorer(head);
       const window = new Float32Array(inputs);
-      for (let pick = 0; pick < count; pick++) scored.push([headScore(head, negativeAt(pick, window)), pick]);
+      for (let pick = 0; pick < count; pick++) scored.push([score(negativeAt(pick, window)), pick]);
       hard = scored.sort((a, b) => b[0] - a[0]).slice(0, 4096).map(([, pick]) => pick);
     }
     gradients.w1.fill(0);
@@ -670,7 +697,7 @@ async function train({ phrase, corpus, acavMegabytes, out }) {
     else add('evalNegative', 'recorded ordinary speech', own({ key, label: item.file, audio: async () => item.clip }));
   }
   const extract = async (list) => {
-    const out = await pool(list, 3, (stream) => embedded({ ...stream, key: ['features', ...stream.key] }));
+    const out = await pool(list, os.availableParallelism(), (stream) => embedded({ ...stream, key: ['features', ...stream.key] }));
     console.log(`features for ${out.length} streams`);
     return out;
   };
@@ -693,7 +720,7 @@ async function train({ phrase, corpus, acavMegabytes, out }) {
     if (name !== 'recorded session') metrics.recall[name].bySpeed = Object.fromEntries(SPEEDS.map((speed) => [speed, recall(evaluated.filter((stream) => stream.speed === speed), threshold)]));
   }
   for (const [name, list] of Object.entries(streams.evalNegative)) metrics.falseAccepts[name] = falseAccepts(await scored(list), threshold);
-  const model = { phrase, threshold, mean: encode(head.mean), scale: encode(head.scale), w1: encode(head.w1), b1: encode(head.b1), w2: encode(head.w2), b2: head.b2, metrics };
+  const model = { ...stored(head, phrase, threshold), metrics };
   await mkdir(path.dirname(out), { recursive: true });
   await writeFile(out, `${JSON.stringify(model, (key, value) => key === 'missed' || key === 'accepted' ? undefined : value)}\n`);
   console.log(JSON.stringify({ threshold, ...metrics }, null, 2));

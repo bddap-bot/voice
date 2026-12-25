@@ -1,9 +1,9 @@
 use std::sync::OnceLock;
 use std::time::Duration;
 
-const SOURCE: &str = include_str!("../../docs/identity.js");
+const SOURCE: &str = include_str!("../../../docs/identity.js");
 
-/// The page's identity constants, read from its own module so the two never drift.
+/// The constants of `docs/identity.js`, which the page imports as they are.
 pub struct Identity {
     pub name: String,
     /// The hand-off phrase's first word and the words it has been heard as, as phrase keys.
@@ -92,12 +92,12 @@ pub fn phrase_key(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
-/// The page's `includesPhrase`: letters and digits only, case-folded.
+/// Whether a text says a phrase, by letters and digits only, case-folded.
 pub fn includes_phrase(text: &str, phrase: &str) -> bool {
     phrase_key(text).contains(&phrase_key(phrase))
 }
 
-/// The page's `beforeNameCall`: text that ends with the hand-off phrase or a near sound of it, said as its own phrase and not asked, without the phrase.
+/// Text that ends with the hand-off phrase or a near sound of it, said as its own phrase and not asked, without the phrase.
 pub fn before_name_call(text: &str) -> Option<&str> {
     let word = |c: char| c.is_alphanumeric() || c == '\'';
     let name_end = text.trim_end_matches(|c: char| !word(c));
@@ -107,9 +107,6 @@ pub fn before_name_call(text: &str) -> Option<&str> {
         return None;
     }
     let before = name_end[..name_start].trim_end_matches(|c: char| !word(c));
-    if before.len() == name_start {
-        return None;
-    }
     let call_start = before.trim_end_matches(word).len();
     let preceding = text[..call_start].trim_end_matches([' ', '\t']);
     let own_phrase = preceding.is_empty() || preceding.ends_with(['.', ',', '!', '?', ';', ':', '\n']);
@@ -121,7 +118,7 @@ fn words(text: &str) -> Vec<String> {
     text.to_lowercase().replace('\u{2019}', "'").split(|c: char| !(c.is_alphanumeric() || c == '\'')).filter(|word| !word.is_empty()).map(str::to_owned).collect()
 }
 
-/// The page's `requestWords`: the words of a turn by the rule beside `PLEASANTRIES` in identity.js, and whether it held a closing.
+/// The words of a turn by the rule beside `PLEASANTRIES` in identity.js, and whether it held a closing.
 fn request_words(text: &str) -> (usize, bool) {
     let identity = identity();
     let mut words: Vec<String> = words(text).into_iter().filter(|word| !identity.name_sounds.contains(&phrase_key(word)) && !identity.call_sounds.contains(&phrase_key(word)) && !identity.noise.contains(word)).collect();
@@ -140,13 +137,13 @@ fn request_words(text: &str) -> (usize, bool) {
     (words.len(), closed)
 }
 
-/// The page's `closes`: a closing with no more than `REQUEST_WORDS` words beside it.
+/// A closing with no more than `REQUEST_WORDS` words beside it.
 pub fn closes(text: &str) -> bool {
     let (count, closed) = request_words(text);
     closed && count <= identity().request_words
 }
 
-/// The page's `forHub`: whether the page relays a turn to the hub itself; `least` lowers the words a turn needs while the hub owes a reply.
+/// Whether a turn goes to the hub without Live delegating it; `least` lowers the words a turn needs while the hub owes a reply.
 pub fn for_hub(text: &str, least: Option<usize>) -> bool {
     let (count, closed) = request_words(text);
     if closed {
@@ -156,7 +153,7 @@ pub fn for_hub(text: &str, least: Option<usize>) -> bool {
     }
 }
 
-/// The page's `withoutTrailingPhrase`.
+/// A text without the phrase it may end in.
 pub fn without_trailing_phrase<'a>(text: &'a str, phrase: &str) -> &'a str {
     let mut key = phrase_key(phrase);
     let mut start = text.len();
@@ -227,6 +224,7 @@ mod tests {
         assert!(for_hub("Hm.", Some(0)));
         assert!(!for_hub("Goodbye.", Some(0)));
         assert!(closes("That'll be all\nfor now."));
+        assert!(closes("Goodbye. That's all for me."));
         assert!(!closes("Check the printer and the backup, then goodbye."));
         assert!(!closes("for now."));
     }

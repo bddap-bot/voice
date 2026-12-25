@@ -1,60 +1,69 @@
 import * as ort from './lib/ort.js';
-import { MODEL, SpeakerEnrollment, SpeakerGate } from './speaker.js';
+import { openCore } from './core.js';
 
 let loading;
 let current;
 let listener;
 let queue = Promise.resolve();
 
-async function modelBytes() {
+async function modelBytes({ url, sha256 }) {
   const cache = await caches.open('voice-speaker-model');
-  const response = await cache.match(MODEL.url) ?? await fetch(MODEL.url);
+  const response = await cache.match(url) ?? await fetch(url);
   if (!response.ok) throw new Error(`speaker model download failed: ${response.status}`);
   const bytes = await response.clone().arrayBuffer();
   const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-  if (digest !== MODEL.sha256) {
-    await cache.delete(MODEL.url);
+  if (digest !== sha256) {
+    await cache.delete(url);
     throw new Error('speaker model failed its integrity check');
   }
-  await cache.put(MODEL.url, response).catch(() => {});
+  await cache.put(url, response).catch(() => {});
   return bytes;
 }
 
-function session() {
-  loading ??= modelBytes().then((bytes) => ort.InferenceSession.create(bytes));
+async function load() {
+  const core = await openCore();
+  const { speaker } = core.constants();
+  return { core, speaker, session: await ort.InferenceSession.create(await modelBytes(speaker)) };
+}
+
+function loaded() {
+  loading ??= load();
   loading.catch(() => { loading = undefined; });
   return loading;
 }
 
 async function start({ id, voiceprint, enroll }) {
-  const model = await session();
-  let spent = 0;
-  const embed = async (features, frames) => {
-    const started = performance.now();
-    const output = await model.run({ [model.inputNames[0]]: new ort.Tensor('float32', features, [1, frames, 80]) });
-    spent = Math.round(performance.now() - started);
-    return output[model.outputNames[0]].data;
-  };
-  const post = (event) => postMessage({ id, ...event });
+  const { core, speaker, session } = await loaded();
   current = id;
-  if (enroll) {
-    const enrollment = new SpeakerEnrollment({ embed });
-    let reported = 0;
-    listener = async (chunk) => {
-      if (reported === 1) return;
-      const { progress, voiceprint: learned } = await enrollment.push(chunk);
-      if (learned) post({ voiceprint: learned });
-      else if (progress > reported) post({ progress });
-      reported = progress;
-    };
-  } else {
-    const gate = new SpeakerGate({ voiceprint, embed, send: (event) => post('score' in event ? { ...event, ms: spent } : event) });
-    listener = (chunk) => gate.push(chunk);
-  }
+  if (enroll) core.call('speaker_learn', speaker.windows);
+  else core.give(voiceprint).call('speaker_gate');
+  let embedding = false;
+  const report = () => {
+    core.call('speaker_reports');
+    for (const event of core.json()) postMessage({ id, ...event });
+  };
+  // The stream goes on while a span is embedded, so a slow model delays decisions without queueing them.
+  const embed = async () => {
+    if (embedding) return;
+    embedding = true;
+    for (let frames; current === id && (frames = core.call('speaker_wanted'));) {
+      const started = performance.now();
+      const output = await session.run({ [session.inputNames[0]]: new ort.Tensor('float32', core.taken(frames * speaker.bins), [1, frames, speaker.bins]) });
+      if (current !== id) return;
+      core.give(output[session.outputNames[0]].data).call('speaker_embedded', performance.now() - started);
+      report();
+    }
+    embedding = false;
+  };
+  listener = (chunk) => {
+    core.give(chunk).call('speaker_heard');
+    report();
+    embed().catch((error) => postMessage({ id, error: String(error?.stack ?? error) }));
+  };
 }
 
 onmessage = ({ data }) => {
-  if (data.load) session().catch(() => {});
+  if (data.load) loaded().catch(() => {});
   else if (data.stop) queue = queue.then(() => { if (current === data.id) current = listener = undefined; });
   else if (data.chunk) queue = queue.then(() => current === data.id && listener(data.chunk)).catch((error) => postMessage({ id: data.id, error: String(error?.stack ?? error) }));
   else queue = queue.then(() => start(data)).catch((error) => postMessage({ id: data.id, error: String(error?.stack ?? error) }));

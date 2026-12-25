@@ -17,7 +17,7 @@ export function developmentConfig(token = process.env.VOICE_DEV_TOKEN?.trim()) {
 
 // A checkout without the built bundle serves a page whose script never runs, so it would sit at the token prompt.
 function ensureBuilt() {
-  if (['puppet.js', 'figure-worker.js', 'figure.wasm', 'lib'].every((built) => existsSync(path.join(root, built)))) return;
+  if (['puppet.js', 'figure-worker.js', 'figure.wasm', 'core.wasm', 'lib'].every((built) => existsSync(path.join(root, built)))) return;
   execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: path.dirname(root), stdio: ['ignore', 'inherit', 'inherit'] });
 }
 

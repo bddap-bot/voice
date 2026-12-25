@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { HANG_MS, launchChromium, openPage } from '../scripts/chromium.mjs';
-import { CHUNK } from '../docs/wake.js';
+import { constants } from '../docs/own-core.js';
 import config from '../docs/config.js';
 
 const docs = fileURLToPath(new URL('../docs/', import.meta.url));
@@ -76,7 +76,7 @@ try {
   stage('session');
   const mel = await ort.InferenceSession.create('./wake/melspectrogram.onnx');
   stage('run');
-  const { output } = await mel.run({ input: new ort.Tensor('float32', new Float32Array(${CHUNK + 480}), [1, ${CHUNK + 480}]) });
+  const { output } = await mel.run({ input: new ort.Tensor('float32', new Float32Array(${constants.wake.mel[1]}), ${JSON.stringify(constants.wake.mel)}) });
   stage('transformers');
   const { env } = await import('./lib/transformers.js');
   result = { mel: output.data.length > 0, wasm: env.backends.onnx.wasm.wasmPaths.wasm, violations };

@@ -1,16 +1,18 @@
 import { Microphone } from './microphone.js';
 import wbgInit, { init as wasmInit, connect, send_only, recv } from './relay/botq_dash_wasm.js';
-import { AckUploader, AudioChunker, ConversationTrace, EventBatcher, ReplyWatch, heardReceipt, SessionClock, TranscriptBatcher, closes, contextEvent, errorEvent, forHub, includesPhrase, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
+import { AckUploader, AudioChunker, EventBatcher, SessionClock, TranscriptBatcher, contextEvent, errorEvent, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
 import { PuppetChannel } from './puppet-client.js';
-import { TranscriptActionDriver, webGpuAdapter } from './puppet-drivers.js';
+import { learnActions, webGpuAdapter } from './embedder.js';
 import { StageTrace, traceStages } from './stage-trace.js';
 import { LivePlayback, decodeSpeech } from './live-playback.js';
 import { FigureMenu } from './figure-menu.js';
 import { PuppetRuntime } from './puppet.js';
-import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from './identity.js';
-import { loadHead, startWakeSpotter } from './wake.js';
-import { MODEL, learnVoice, prepareSpeaker, startSpeakerGate } from './speaker.js';
-import { HandOffHold, listenForTurns, prepareTurn } from './turn.js';
+import { CLOSING, IDENTITY, INACTIVITY_MS, WAKE_PHRASE } from './identity.js';
+import { core, constants } from './own-core.js';
+import { startWakeSpotter } from './wake.js';
+import { holdHead } from './wake-model.js';
+import { learnVoice, prepareSpeaker, startSpeakerGate } from './speaker.js';
+import { listenForTurns, prepareTurn } from './turn.js';
 import { disposeRenderer, renderChart, renderMath, renderMermaid } from './lib/render.js';
 
 import config, { configuredToken } from './config.js';
@@ -20,11 +22,6 @@ const PAGE_KEY = `${KEY}.page`;
 const FORMER_ORIGIN_CLEARED = `${KEY}.formerOriginCleared`;
 const FORMER_ORIGIN_RETURN = '#former-origin-cleared';
 const ALPN = 'voice-web/1';
-const UNANSWERED_MS = 3000;
-const HUB_TURN_START_MS = 20000;
-const HUB_TURN_QUIET_MS = 1500;
-const RENEW_AUDIO_S = 600;
-const RENEW_QUIET_MS = 4000;
 const $ = (id) => document.getElementById(id);
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -69,32 +66,62 @@ let wakeModelWaiter;
 let listeningModel;
 let inactivity;
 let renewal;
-let requestEnd;
+let due;
+let output;
 const startSpotter = globalThis.__voiceStartSpotter ?? startWakeSpotter;
 const speaker = globalThis.__voiceSpeaker ?? { learnVoice, prepareSpeaker, startSpeakerGate };
 const turns = globalThis.__voiceTurn ?? { listenForTurns, prepareTurn };
-const hold = new HandOffHold({
-  handOff: (id) => handOff(id),
-  log: (name, detail) => { if (name === 'released') recordSession('turn-hold-released', JSON.stringify(detail)); },
-});
-const replyWatch = new ReplyWatch({ record: (name, detail) => recordSession(name, JSON.stringify(detail)), limitMs: HUB_TURN_START_MS });
 const VOICEPRINT = `${config.storageKey}.voiceprint`;
 let learning;
 const shareWaiters = new Map();
-function applyTranscriptAction(action, timing) {
+function applyAction({ kind, name, score, sentence }) {
   const pose = puppetRuntime?.poseName ?? null;
-  let outcome = action.kind === 'none' ? 'ignored' : puppetRuntime ? 'played' : 'refused';
-  if (outcome === 'played' && action.kind === 'mood') puppetRuntime.mood(action.name);
-  else if (outcome === 'played' && action.kind === 'gesture') {
-    if (!puppetRuntime.gesture(action.name)) outcome = 'refused';
+  let outcome = kind === 'none' ? 'ignored' : puppetRuntime ? 'played' : 'refused';
+  if (outcome === 'played' && kind === 'mood') puppetRuntime.mood(name);
+  else if (outcome === 'played' && kind === 'gesture') {
+    if (!puppetRuntime.gesture(name)) outcome = 'refused';
   }
-  recordSession('transcript-action', JSON.stringify({ sentence: timing.sentence, action: `${action.kind}:${action.name}`, score: action.score, pose, outcome, playAtMinusNow: timing.playAtMinusNow }));
+  recordSession('transcript-action', JSON.stringify({ sentence, action: `${kind}:${name}`, score, pose, outcome }));
 }
-const actionDriver = new TranscriptActionDriver(applyTranscriptAction);
-const hubWaiting = new Set();
-let lastHandOff;
-let lastDraft;
-const hubReplies = [];
+const actions = learnActions(core);
+actions.catch(() => {});
+let decisions = Promise.resolve();
+function decide(asked) {
+  decisions = decisions.then(async () => {
+    await (await actions)(asked);
+    converse({ do: 'step' });
+  }).catch(() => {});
+}
+// Where the conversation stands since its last act.
+let talk = { owed: false };
+const displays = new Map();
+function converse(act, samples) {
+  const next = core.converse({ now: Date.now(), audio_seconds: usageSeconds, ...act }, samples);
+  const previous = talk;
+  talk = next;
+  clearTimeout(due);
+  if (next.due !== null) due = setTimeout(() => converse({ do: 'step' }), Math.max(0, next.due - Date.now()));
+  if (next.cleared !== null) output?.clear(next.cleared);
+  if (next.play.length) output.play(next.play);
+  for (const command of next.out) follow(command);
+  for (const stamp of next.shows) displays.get(stamp)();
+  for (const { word, first } of next.words) presentWord(word, first);
+  if (next.log.length) render(next.log);
+  if (next.owed !== previous.owed) puppetRuntime?.waiting(next.owed);
+  next.asked.forEach(decide);
+  if (next.action) applyAction(next.action);
+  return next.answer;
+}
+function follow({ frame, body, tell: direction, record, detail }) {
+  if (direction) return tell(conversation?.audioOwner, 'developer', direction);
+  if (record) {
+    if (record === 'hub-request-failed') stageTrace?.hubReplied(detail.id, detail.message.slice(0, 256) || 'failed');
+    return recordSession(record, JSON.stringify(detail));
+  }
+  if (frame !== 'delegate') return sendFrame(`${frame}\n${JSON.stringify(body)}`).catch(recordPageError);
+  const traceparent = stageTrace?.delegationCreated(body.id);
+  sendFrame(`delegate\n${JSON.stringify({ ...body, traceparent })}`).catch((error) => converse({ do: 'requestFailed', id: body.id, message: error.message }));
+}
 let stageTrace;
 const traces = new EventBatcher((spans) => sendFrame(`spans\n${JSON.stringify({ spans })}`));
 const puppetChannel = new PuppetChannel(sendFrame, caches, () => token?.endpoint_id ?? '', config.transferTimeout);
@@ -300,38 +327,28 @@ function sendBytes(value) {
   sendQueue = next.catch(() => {});
   return next;
 }
-let logNodes = new WeakMap();
+const logNodes = [];
 let following = true;
 function updateFollowing() {
   following = $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight <= 1;
 }
 $('log').addEventListener('scroll', updateFollowing);
-function render(entries) {
-  if (!entries.length) {
-    $('log').replaceChildren();
-    logNodes = new WeakMap();
-    updateFollowing();
-    return;
-  }
-  for (const entry of entries) {
-    let record = logNodes.get(entry);
+function render(log) {
+  for (const [index, { turn, call }] of log) {
+    if (call?.origin === 'pushed') continue;
+    let record = logNodes[index];
     if (!record) {
-    const node = document.createElement('article');
-    node.className = 'turn';
-    const tag = document.createElement('div');
-    tag.className = 'tag';
+      const node = document.createElement('article');
+      node.className = 'turn';
+      const tag = document.createElement('div');
+      tag.className = 'tag';
+      tag.textContent = call ? 'delegated' : turn.speaker === 'user' ? 'model heard' : 'hub speech';
       const body = document.createElement('div');
-    node.append(tag);
-      node.append(body);
+      node.append(tag, body);
       $('log').append(node);
-      record = { node, tag, body };
-      logNodes.set(entry, record);
+      record = logNodes[index] = { body };
     }
-    const name = entry.kind === 'heard' ? 'model heard' : entry.kind === 'spoken' ? entry.source : 'delegated';
-    record.tag.textContent = name;
-    const lines = entry.kind === 'heard' ? [['heard', entry.text]]
-      : entry.kind === 'spoken' ? [['spoke', entry.text]]
-      : [['sent to hub', entry.sent], ['context sent', JSON.stringify(entry.context)], ...(entry.timing === null && !entry.failed ? [['hub reply', 'waiting…']] : (entry.reply ? [['hub reply', entry.reply]] : [])), ['hub timing', entry.timing === null ? 'waiting…' : `${entry.timing} ms`]];
+    const lines = call ? callLines(call) : [[turn.speaker === 'user' ? 'heard' : 'spoke', turn.text]];
     record.body.replaceChildren(...lines.map(([key, value]) => {
       const line = document.createElement('div');
       line.className = 'line';
@@ -345,10 +362,12 @@ function render(entries) {
   if (following) $('log').scrollTop = $('log').scrollHeight;
   keepPage();
 }
+function callLines({ request, context, state, replies, timing_ms }) {
+  const reply = state === 'waiting' ? 'waiting…' : state.failed ?? replies.join(' ');
+  return [['sent to hub', request], ['context sent', JSON.stringify(context)], ...(reply ? [['hub reply', reply]] : []), ['hub timing', timing_ms === null ? 'waiting…' : `${timing_ms} ms`]];
+}
 const restored = JSON.parse(sessionStorage.getItem(PAGE_KEY));
-let trace = new ConversationTrace(render, restored?.trace);
-if (restored?.awake) trace.slept(restored.at);
-render(trace.entries);
+if (restored) converse({ do: 'restore', kept: restored.trace, sleptAt: restored.awake ? restored.at : null });
 try {
   puppetRuntime = new PuppetRuntime($('puppet'));
   puppetRuntime.onAnimation = (state) => recordSession('animation', JSON.stringify(state));
@@ -365,7 +384,7 @@ try {
 }
 function keepPage() {
   const awake = Boolean(conversation || starting);
-  if (document.visibilityState === 'hidden' && (awake || trace.entries.length)) sessionStorage.setItem(PAGE_KEY, JSON.stringify({ trace: trace.snapshot(), awake, at: Date.now() }));
+  if (document.visibilityState === 'hidden' && (awake || logNodes.length)) sessionStorage.setItem(PAGE_KEY, JSON.stringify({ trace: converse({ do: 'keep' }).kept, awake, at: Date.now() }));
   else sessionStorage.removeItem(PAGE_KEY);
 }
 
@@ -386,7 +405,7 @@ async function listen(mine) {
       }
       const body = at < 0 ? '' : dec.decode(raw.subarray(at + 1));
       if (verb === 'hub-end') {
-        receiveHub(JSON.parse(body), chunks).catch(recordPageError);
+        receiveHub(JSON.parse(body), chunks);
         chunks = [];
       }
       else if (verb === 'speech' || verb === 'speech-end') receiveSpeech(JSON.parse(body), verb === 'speech-end');
@@ -404,7 +423,7 @@ async function listen(mine) {
       else if (verb === 'wake-model-error') wakeModelWaiter?.reject(new Error(JSON.parse(body).message));
       else if (verb === 'hub-error') {
         const failure = JSON.parse(body);
-        hubFailed(failure.id, failure.message);
+        converse({ do: 'requestFailed', id: failure.id, message: failure.message });
       }
       else if (verb === 'share-ok') receiveShare(JSON.parse(body));
       else if (verb === 'share-error') receiveShareError(JSON.parse(body));
@@ -549,7 +568,7 @@ function receiveShare(result) {
   const waiter = shareWaiters.get(result.id);
   if (!waiter) return;
   shareWaiters.delete(result.id);
-  trace.shared(result.id, waiter.text || 'image');
+  converse({ do: 'shared', id: result.id, material: waiter.text || 'image' });
   waiter.resolve(result);
 }
 function failShares(error) {
@@ -557,7 +576,6 @@ function failShares(error) {
   shareWaiters.clear();
 }
 function receiveShareError(result) {
-  trace.failed(result.id, result.message);
   const waiter = shareWaiters.get(result.id);
   if (waiter) {
     shareWaiters.delete(result.id);
@@ -709,7 +727,7 @@ function wakeable() {
 function storedVoice() {
   try {
     const { model, print, off = false } = JSON.parse(localStorage.getItem(VOICEPRINT));
-    return model === MODEL.sha256 ? { print: Float32Array.from(print), off } : null;
+    return model === constants.speaker.sha256 ? { print: Float32Array.from(print), off } : null;
   } catch {
     return null;
   }
@@ -731,7 +749,7 @@ function syncVoiceprint() {
 function toggleVoiceFilter() {
   const voice = storedVoice();
   if (!voice) return;
-  localStorage.setItem(VOICEPRINT, JSON.stringify({ model: MODEL.sha256, print: [...voice.print], off: !voice.off }));
+  localStorage.setItem(VOICEPRINT, JSON.stringify({ model: constants.speaker.sha256, print: [...voice.print], off: !voice.off }));
   prepareVoice();
   syncVoiceprint();
   const attempt = refilter();
@@ -764,7 +782,7 @@ async function toggleVoiceprint() {
     if (learning === current) learned(current, { error: error.message });
   }
 }
-function learned(current, { progress, voiceprint, error }) {
+function learned(current, { progress, learned: voiceprint, error }) {
   if (learning !== current) return;
   if (error) {
     recordPageError(new Error(error));
@@ -775,7 +793,7 @@ function learned(current, { progress, voiceprint, error }) {
     syncVoiceprint();
   }
   if (!voiceprint) return;
-  localStorage.setItem(VOICEPRINT, JSON.stringify({ model: MODEL.sha256, print: [...voiceprint] }));
+  localStorage.setItem(VOICEPRINT, JSON.stringify({ model: constants.speaker.sha256, print: voiceprint }));
   stopLearning('voice learned: other voices are filtered out', 'ok');
 }
 function stopLearning(message = '', kind = '') {
@@ -796,7 +814,7 @@ async function applyVoiceFilter(attempt) {
     try {
       gate = await speaker.startSpeakerGate(attempt.stream, voiceprint, (event) => {
         if (event.error) speakerFilterFailed(attempt, new Error(event.error));
-        else if ('score' in event) recordSession('speaker-score', JSON.stringify(event), attempt.offerId ?? null);
+        else if ('score' in event) recordSession('speaker-score', JSON.stringify(event.score), attempt.offerId ?? null);
       });
     } catch (error) {
       if (!attempt.gate && activeVoiceprint()) speakerFilterFailed(attempt, error);
@@ -808,21 +826,21 @@ async function applyVoiceFilter(attempt) {
   if (!attempt.released) await attempt.sender?.replaceTrack((attempt.gate?.stream ?? attempt.stream).getAudioTracks()[0]);
   tapTurns(attempt);
 }
-function turnHeard({ ended, speechEnd, onset, error }) {
+function turnHeard({ ended, speechEnd = null, onset, error }) {
   if (error) {
-    hold.ended(false);
+    converse({ do: 'turn', ended: false });
     return recordPageError(new Error(error));
   }
   if (onset !== undefined) return conversation?.audioOwner?.playback?.pause(onset);
   recordSession('turn-ended', JSON.stringify({ ended }));
-  hold.ended(ended, speechEnd);
+  converse({ do: 'turn', ended, speechEnd });
 }
 function tapTurns(attempt) {
   const heard = attempt.released ? null : attempt.gate?.stream ?? attempt.stream;
   if (attempt.turnStream === heard) return;
   attempt.turnStream = heard;
   const previous = attempt.turnTap;
-  attempt.turnTap = heard && turns.listenForTurns(heard, turnHeard).catch((error) => { hold.ended(false); recordPageError(error, attempt.offerId ?? null); return null; });
+  attempt.turnTap = heard && turns.listenForTurns(heard, turnHeard).catch((error) => { converse({ do: 'turn', ended: false }); recordPageError(error, attempt.offerId ?? null); return null; });
   previous?.then((tap) => tap?.close()).catch(recordPageError);
 }
 function speakerFilterFailed(attempt, error) {
@@ -838,8 +856,7 @@ async function wakeModel() {
     sendFrame('wake-model').catch(reject);
   });
   if (!model) throw new Error('the backend has no wake model');
-  loadHead(model);
-  if (model.phrase !== WAKE_PHRASE) throw new Error(`the backend wake model listens for another phrase: ${model.phrase}`);
+  holdHead(core, model, WAKE_PHRASE);
   return model;
 }
 function syncSpotter() {
@@ -884,19 +901,16 @@ function stayAwake() {
     stopConversation('', 'inactivity');
   }, INACTIVITY_MS);
   clearTimeout(renewal);
-  renewal = setTimeout(renew, RENEW_QUIET_MS);
-}
-function renewable(current) {
-  return conversation === current && !starting && !current.sleeping && !current.pendingStanding && !hubReplies.length && !hubWaiting.size && !hold.held;
+  renewal = setTimeout(renew, constants.playback.renewIdleMs);
 }
 async function renew() {
   const current = conversation;
   const scheduled = renewal;
-  if (!current || !(trace.overWindow() || usageSeconds >= RENEW_AUDIO_S) || !renewable(current)) return;
-  await current.audioOwner.playback.quiet(HUB_TURN_QUIET_MS);
-  if (renewal !== scheduled || !renewable(current)) return;
-  recordSession('renew', String(trace.sessionTurns()), current.id);
-  current.renewing = true;
+  const renewable = () => conversation === current && !starting && talk.renewable;
+  if (!current || !renewable()) return;
+  await current.audioOwner.playback.quiet(constants.playback.renewQuietMs);
+  if (renewal !== scheduled || !renewable()) return;
+  recordSession('renew', String(talk.turns), current.id);
   try { await startConversation(false, current); }
   catch (error) {
     if (conversation === current) callDropped(`renewal failed: ${error.message}`);
@@ -993,32 +1007,24 @@ function onLiveEvent(message, source) {
     return;
   }
   const owner = source === starting?.channel ? starting : conversation?.audioOwner;
-  if (event.type === 'turn.done' && event.turn?.role === 'assistant' && !hold.held && !conversation?.sleeping && trace.spendClosing()) clearTimeout(requestEnd);
-  if (event.type === 'delegation.created') delegate(event.item?.id, owner);
+  if (event.type === 'turn.done' && event.turn?.role === 'assistant') converse({ do: 'modelDone' });
+  else if (event.type === 'delegation.created') {
+    if (typeof event.item?.id === 'string') converse({ do: 'delegated', id: event.item.id });
+  }
   else if (event.type === 'input_transcript.added') {
     const delta = event.item?.text ?? '';
-    if (hubReplies[0]?.started && /[\p{L}\p{N}]/u.test(delta)) interruptHubReplies('barge-in');
     recordSession('input_utterance', delta);
     stageTrace?.inputTranscript();
     stayAwake();
-    trace.heard(delta);
-    clearTimeout(requestEnd);
-    // A request already held goes at once; otherwise the model has three seconds to delegate it under its own id.
-    if (trace.endsRequest() && !conversation?.sleeping) requestEnd = setTimeout(() => handOff(hold.take() ?? `turn_${crypto.randomUUID()}`), hold.held ? 0 : UNANSWERED_MS);
-    conversation?.transcript?.add('user', delta);
-    if (!conversation?.sleeping) sendDraft();
-    if (/[\p{L}\p{N}]/u.test(delta)) {
-      hold.heard();
-      if (!conversation?.sleeping) relayTurn(owner);
-    }
+    converse({ do: 'heard', text: delta });
+    conversation?.transcript.add('user', delta);
   }
   else if (event.type === 'output_transcript.added' && conversation) {
-    const said = conversation.said + (event.item?.text ?? '');
-    conversation.said = said.slice(-4 * SIGN_OFF.length);
-    if (includesPhrase(said, SIGN_OFF)) fallAsleep();
+    if (converse({ do: 'modelSaid', text: event.item?.text ?? '' }).signedOff) fallAsleep();
   }
   else if (event.type === 'session.usage.updated') {
     usageSeconds = Number(event.usage?.audio_duration_ms ?? usageSeconds * 1000) / 1000;
+    converse({ do: 'step' });
     const limit = usageLimit(event);
     if (limit && owner && !owner.limitReported) {
       owner.limitReported = true;
@@ -1039,195 +1045,44 @@ function liveClosed(payload) {
     cancelStarting();
   }
 }
-function relayTurn(owner) {
-  if (hold.held && trace.endsRequest()) return;
-  const request = trace.beforeNameCall();
-  if (request !== null && (request || hold.held || hubWaiting.size)) return;
-  // A closing arrives in pieces, so it is judged on everything said since the last hand-off; it drops a hand-off only the page holds.
-  if (closes(trace.pending().sent)) {
-    if (hold.held && !owner?.delegations.has(hold.held.id)) {
-      hold.clear();
-      if (!hubReplies[0]?.started) playHubReplies();
-    }
-  } else if (hold.held) {
-    // More words of the same utterance leave a reply delivered mid-utterance playable.
-    return;
-  } else if (forHub(trace.newestTurn(), hubWaiting.size ? 1 : undefined)) {
-    hold.due(`turn_${crypto.randomUUID()}`, false);
-  }
-}
-
-function presentWord(reply, word) {
+function presentWord(word, first) {
   stayAwake();
-  if (!reply.said.length) {
-    reply.show?.();
-    reply.show = null;
-    replyWatch.spoke();
-    stageTrace?.outputTranscript();
-  }
-  const text = conversation.spoken ? ' ' + word : word;
-  conversation.spoken = true;
-  reply.said.push(word);
-  const playAt = performance.now();
-  conversation.transcript.add('model', text);
-  trace.spoke(reply.said.length === 1 ? word : text, reply.said.length === 1);
-  actionDriver.push(text, playAt);
-  puppetRuntime?.speak(text, playAt);
+  if (first) stageTrace?.outputTranscript();
+  const text = conversation?.spoken ? ` ${word}` : word;
+  if (conversation) conversation.spoken = true;
+  conversation?.transcript.add('model', text);
+  puppetRuntime?.speak(text, performance.now());
 }
 function tell(owner, channel, content) {
   if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content)));
 }
-// Only the hand-off makes the words a request; a draft lets the server start the reads it will need.
-function sendDraft() {
-  const text = trace.pending().sent;
-  if (!text || text === lastDraft) return;
-  lastDraft = text;
-  sendFrame(`draft\n${JSON.stringify({ text })}`).catch(recordPageError);
-}
-function delegate(id, owner) {
-  if (!owner || typeof id !== 'string') return;
-  owner.delegations.add(id);
-  if (trace.endsRequest()) handOff(id);
-  else hold.due(id, true);
-}
-function handOff(id) {
-  hold.clear();
-  if (!hubReplies[0]?.started) playHubReplies();
-  lastDraft = undefined;
-  clearTimeout(requestEnd);
-  if (!trace.pending().sent && lastHandOff !== undefined) {
-    return recordSession('delegation-joined', JSON.stringify({ id, joined: lastHandOff, answered: !hubWaiting.has(lastHandOff) }));
-  }
-  const turn = trace.delegated(id);
-  hubWaiting.add(id);
-  puppetRuntime?.waiting(true);
-  const traceparent = stageTrace?.delegationCreated(id);
-  if (!turn.sent) return hubFailed(id, 'no transcript before the delegation');
-  lastHandOff = id;
-  sendFrame(`delegate\n${JSON.stringify({ id, text: turn.sent, context: turn.context, duration_ms: turn.duration_ms, traceparent })}`).catch((error) => hubFailed(id, error.message));
-}
-function hubFailed(id, message) {
-  if (!hubWaiting.has(id)) return;
-  finishHubWait(id);
-  trace.failed(id, message);
-  stageTrace?.hubReplied(id, String(message).slice(0, 256) || 'failed');
-}
 function fallAsleep() {
   const current = conversation;
-  if (!current || current.sleeping) return;
-  current.sleeping = true;
-  hold.clear();
   recordSession('sleep', 'sign-off');
-  current.audioOwner.playback.quiet().then(() => { if (conversation === current) stopConversation('', 'sign-off'); });
+  current.audioOwner.playback.quiet(constants.playback.signOffQuietMs).then(() => { if (conversation === current) stopConversation('', 'sign-off'); });
 }
-function finishHubWait(id) {
-  hubWaiting.delete(id);
-  if (!hubWaiting.size) puppetRuntime?.waiting(false);
+function receiveHub({ display, ...reply }, chunks) {
+  if (display) displays.set(reply.stamp, () => { displays.delete(reply.stamp); showDisplay(display, chunks); });
+  if (reply.commentary.length || reply.instructions.length) stageTrace?.hubReplied(reply.id);
+  converse({ do: 'reply', reply, shows: Boolean(display) });
 }
-async function receiveHub(result, chunks) {
-  const { id, stamp, commentary, instructions, display } = result;
-  const show = display && (() => showDisplay(display, chunks));
-  const unspoken = commentary.length && (!conversation || conversation.sleeping) ? 'Live is asleep' : undefined;
-  const acknowledged = sendFrame(`hub-ack\n${JSON.stringify({ id, stamp, unspoken })}`);
-  if (commentary.length || instructions.length) {
-    finishHubWait(id);
-    trace.hub(id, commentary, result.timing_ms);
-    stageTrace?.hubReplied(id);
-  }
-  if (commentary.length && !unspoken) {
-    const reply = {
-      result, stamp, show, arrived: Promise.resolve(), phrases: [], started: false, said: [],
-      played({ word, done, dry }) {
-        if (hubReplies[0] !== reply) return;
-        if (dry) recordSession('speech-dry', JSON.stringify({ id, dry_ms: dry }));
-        else if (done) finishSpeech();
-        else presentWord(reply, word);
-      },
-    };
-    hubReplies.push(reply);
-    if (hubReplies.length === 1) playHubReplies();
-  } else show?.();
-  if (instructions.length) standBy(instructions);
-  await acknowledged;
-}
-function receiveSpeech(frame, end) {
-  const reply = hubReplies.find(({ stamp }) => stamp === frame.stamp);
-  if (!reply) return;
-  const decoded = end ? null : decodeSpeech(frame.audio);
+let arrivals = Promise.resolve();
+function receiveSpeech({ id, stamp, status, words, audio }, end) {
+  const decoded = end ? null : decodeSpeech(audio);
   decoded?.catch(() => {});
-  reply.arrived = reply.arrived.then(async () => {
-    if (reply.status) return;
-    try {
-      if (end) reply.status = frame.status;
-      else reply.phrases.push({ samples: await decoded, words: frame.words });
-    } catch (error) { reply.status = `speech decoding failed: ${error.message}`; }
-    if (reply === hubReplies[0]) playHubReplies();
+  arrivals = arrivals.then(async () => {
+    if (end) return converse({ do: 'speechEnded', id, stamp, status });
+    let samples;
+    try { samples = await decoded; } catch (error) { return converse({ do: 'speechEnded', id, stamp, status: `speech decoding failed: ${error.message}` }); }
+    converse({ do: 'speech', id, stamp, words }, samples);
   }).catch(recordPageError);
-}
-function playHubReplies() {
-  if (conversation?.renewing) return;
-  const reply = hubReplies[0];
-  if (!reply) return applyStanding();
-  if (!reply.started && hold.held && trace.pending().sent) return;
-  const playback = conversation.audioOwner.playback;
-  if (!reply.timer) replyWatch.handed(reply.result.id);
-  clearTimeout(reply.timer);
-  if (reply.status && reply.status !== 'complete') return finishSpeech(reply.status);
-  for (const phrase of reply.phrases.splice(0)) {
-    reply.started = true;
-    playback.play(reply, phrase);
-  }
-  if (reply.status) playback.finish(reply);
-  else reply.timer = setTimeout(() => finishSpeech('speech timeout'), HUB_TURN_START_MS);
-}
-function finishSpeech(reason) {
-  const reply = hubReplies.shift();
-  if (reason) {
-    conversation.audioOwner.playback.interrupt();
-    actionDriver.reset();
-    reply.show?.();
-  } else actionDriver.push('.');
-  reportHeard(reply, reason);
-  playHubReplies();
-}
-function standBy(instructions) {
-  if (!conversation || conversation.sleeping || sameInstructions(instructions, conversation.pendingStanding ?? conversation.standing)) return;
-  conversation.pendingStanding = instructions;
-  applyStanding();
-}
-const sameInstructions = (a, b) => a.length === b.length && a.every((text, index) => text === b[index]);
-function applyStanding() {
-  const current = conversation;
-  if (!current?.pendingStanding || current.sleeping || current.renewing || hubReplies.length) return;
-  const instructions = current.pendingStanding;
-  current.pendingStanding = null;
-  current.standing = instructions;
-  instructions.forEach((content) => tell(current.audioOwner, 'developer', content));
-}
-function interruptHubReplies(reason) {
-  conversation?.audioOwner.playback.interrupt();
-  actionDriver.reset();
-  for (const reply of hubReplies.splice(0)) reportHeard(reply, reason);
-  applyStanding();
-}
-function reportHeard({ result, said, timer }, reason) {
-  clearTimeout(timer);
-  if (reason) {
-    replyWatch.missed(reason);
-    sendFrame(`speech-cancel\n${JSON.stringify({ stamp: result.stamp })}`).catch(recordPageError);
-  }
-  sendFrame(`hub-heard\n${JSON.stringify(heardReceipt(result, said, reason))}`).catch(recordPageError);
 }
 function paintOff() {
   syncSpotter();
-  hubWaiting.clear();
-  lastHandOff = undefined;
-  hold.clear();
-  clearTimeout(requestEnd);
-  interruptHubReplies('conversation ended');
+  converse({ do: 'ended' });
+  displays.clear();
   clearTimeout(inactivity);
   clearTimeout(renewal);
-  puppetRuntime?.waiting(false);
   puppetRuntime?.pose('sit');
   puppetRuntime?.asleep(true);
   $('elapsed').textContent = '00:00';
@@ -1260,13 +1115,17 @@ async function startConversation(redialed = false, renewing = null) {
   try { turns.prepareTurn(); } catch (error) { recordPageError(error); }
   const reusedRelay = connected;
   let redial = false;
-  const attempt = { cancelled: false, offered: false, cancelSent: false, cancelMic: null, cancelIce: null, cancelData: null, stream: null, gate: null, sender: null, notice: '', outputStream: null, recorders: [], pc: null, channel: null, delegations: new Set() };
+  const attempt = { cancelled: false, offered: false, cancelSent: false, cancelMic: null, cancelIce: null, cancelData: null, stream: null, gate: null, sender: null, notice: '', outputStream: null, recorders: [], pc: null, channel: null };
   attempt.playback = new LivePlayback((error) => {
     if (attempt.cancelled || (starting !== attempt && conversation?.audioOwner !== attempt)) return;
     recordPageError(error);
     stopConversation('Live playback failed');
-  }, $('speaker'), (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.offerId ?? null));
+  }, $('speaker'), {
+    onPause: (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.offerId ?? null),
+    onPlayed: (played) => converse({ do: 'played', ...played }),
+  });
   starting = attempt;
+  converse({ do: 'connect', name: renewing || redialed ? null : crypto.randomUUID() });
   syncSpotter();
   if (!renewing) {
     puppetRuntime?.asleep(false);
@@ -1280,7 +1139,6 @@ async function startConversation(redialed = false, renewing = null) {
     }
     if (attempt.cancelled) return;
 
-    render(trace.entries);
     if (!renewing) usageSeconds = 0;
     setStatus();
     attempt.stream = await openMicrophone(attempt);
@@ -1304,7 +1162,7 @@ async function startConversation(redialed = false, renewing = null) {
     attempt.offerId = crypto.randomUUID();
     const answerPromise = waitForAnswer(attempt.offerId);
     attempt.offered = true;
-    const offered = renewing ? trace.continuation() : trace.wake();
+    const offered = converse({ do: 'offer' }).offer;
     await sendFrame(`${renewing ? 'renew' : 'offer'}\n${JSON.stringify({ id: attempt.offerId, sdp: attempt.pc.localDescription.sdp, instructions: [IDENTITY], ...offered })}`);
     if (attempt.cancelled) {
       cancelOffer(attempt);
@@ -1315,7 +1173,6 @@ async function startConversation(redialed = false, renewing = null) {
     if (attempt.cancelled) return;
     recordSession('live-config-sdp-answer', JSON.stringify(modelToolFields(answer)), attempt.offerId);
     if (!Number.isSafeInteger(answer.context_turns) || answer.context_turns < 1) throw new Error('the answer names no context window');
-    trace.window = answer.context_turns;
     await attempt.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
     await started;
     if (attempt.cancelled) return;
@@ -1323,23 +1180,27 @@ async function startConversation(redialed = false, renewing = null) {
     if (!attempt.outputStream || attempt.cancelled) return;
     $('speaker').srcObject = attempt.outputStream;
     puppetRuntime?.attachAudio(attempt.outputStream, attempt).catch((error) => setStatus(`mouth unavailable: ${error.message}`, 'err'));
-    trace.opened(offered.context?.length ?? 0);
     const transcript = new TranscriptBatcher(attempt.offerId, persistenceUploads, { onTurn: (side, at) => telemetry.add({ kind: 'transcript', session_id: attempt.offerId, name: side, at }) });
     tell(attempt, 'developer', CLOSING);
+    const opened = () => {
+      output = attempt.playback;
+      converse({ do: 'opened', window: answer.context_turns, seeded: offered.context?.length ?? 0 });
+    };
     if (renewing) {
       const previous = renewing.audioOwner;
       recordSession('close', 'renewed', renewing.id);
       renewing.transcript.flush();
-      Object.assign(renewing, { pc: attempt.pc, channel: attempt.channel, id: attempt.offerId, audioOwner: attempt, transcript, renewing: false });
+      Object.assign(renewing, { pc: attempt.pc, channel: attempt.channel, id: attempt.offerId, audioOwner: attempt, transcript });
       usageSeconds = 0;
       recorderFlush = Promise.all([recorderFlush, release(previous)]).then(() => {});
       startRecorders(attempt, attempt.offerId);
       recordSession('open', 'renewed', attempt.offerId);
-      playHubReplies();
+      opened();
       return;
     }
     const clock = new SessionClock({ onTick: (seconds) => { $('elapsed').textContent = formatElapsed(seconds); } });
-    conversation = { pc: attempt.pc, channel: attempt.channel, clock, id: attempt.offerId, audioOwner: attempt, said: '', standing: [], transcript };
+    conversation = { pc: attempt.pc, channel: attempt.channel, clock, id: attempt.offerId, audioOwner: attempt, transcript };
+    opened();
     startRecorders(attempt, attempt.offerId);
     clock.start();
     puppetRuntime?.pose('listen');
@@ -1375,25 +1236,19 @@ function release(attempt) {
   attempt.playback?.close().catch(recordPageError);
   return flushed;
 }
-function sendUnrelayed() {
-  const { sent, context, duration_ms } = trace.pending();
-  if (/[\p{L}\p{N}]/u.test(sent)) sendFrame(`ended\n${JSON.stringify({ text: sent, context, duration_ms })}`).catch(() => {});
-}
 function stopConversation(reason = '', cause = reason) {
   if (starting) cancelStarting();
   const current = conversation;
   if (!current) return;
-  replyWatch.missed('session ended');
+  sendFrame('cancel').catch(() => {});
+  converse({ do: 'ended' });
   conversation = null;
   recorderFlush = Promise.all([recorderFlush, release(current.audioOwner)]).then(() => {});
   recordSession('close', cause, current.id);
-  sendFrame('cancel').catch(() => {});
-  sendUnrelayed();
   current.clock.stop();
   stageTrace?.sessionEnded();
   stageTrace = null;
   current.transcript.flush();
-  trace.slept();
   paintOff();
   $('speaker').srcObject = null;
   const item = document.createElement('div');
@@ -1516,10 +1371,12 @@ async function loadPrivatePuppets() {
 $('puppet').addEventListener('click', toggleConversation);
 $('reset').addEventListener('click', () => {
   stopConversation('', 'reset');
-  interruptHubReplies('reset');
   paintOff();
-  trace = new ConversationTrace(render);
-  render(trace.entries);
+  converse({ do: 'forget' });
+  logNodes.length = 0;
+  $('log').replaceChildren();
+  updateFollowing();
+  keepPage();
   sendFrame('forget').catch((error) => setStatus(`reset incomplete: ${error.message}`, 'err'));
 });
 $('puppet').addEventListener('keydown', (event) => {
@@ -1569,7 +1426,7 @@ $('puppet').addEventListener('webglcontextlost', () => {
 });
 $('puppet').addEventListener('webglcontextrestored', () => { if (puppetAsked && puppetCatalog) showPuppet(puppetAsked).catch(reportPuppetError); });
 // Not stopConversation: the hidden-page save already recorded Live as open, so a reload resumes it.
-window.addEventListener('pagehide', (event) => { if (!event.persisted && conversation) { sendFrame('cancel').catch(() => {}); sendUnrelayed(); } });
+window.addEventListener('pagehide', (event) => { if (!event.persisted && conversation) { sendFrame('cancel').catch(() => {}); converse({ do: 'leave' }); } });
 if (location.hash === FORMER_ORIGIN_RETURN) { localStorage.setItem(FORMER_ORIGIN_CLEARED, '1'); history.replaceState(null, '', location.pathname + location.search); }
 const leavingForFormerOrigin = location.origin === config.origin && !localStorage.getItem(FORMER_ORIGIN_CLEARED);
 if (leavingForFormerOrigin) location.replace(config.formerOrigin);

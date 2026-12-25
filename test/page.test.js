@@ -5,8 +5,7 @@ import { createServer } from 'node:http';
 import test from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
-import { WIDTH, WINDOW } from '../docs/wake.js';
-import { MODEL } from '../docs/speaker.js';
+import { constants } from '../docs/own-core.js';
 import { fixture } from './avatar-core.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
 import { assessSmoke, canvasAspectMatches, clipClearsStage, evidenceRegion, installSmokeMeasurements, smokeLimits, smokeStatusText, smokeViewports } from './smoke-measurements.js';
@@ -35,6 +34,7 @@ test('private smoke poses the puppet directly instead of toggling a conversation
 });
 
 const zeros = (length) => Buffer.from(new Float32Array(length).buffer).toString('base64');
+const { WINDOW, WIDTH } = { WINDOW: constants.wake.window, WIDTH: constants.wake.width };
 const testWakeModel = { phrase: WAKE_PHRASE, threshold: 0.5, b2: 0, mean: zeros(WINDOW * WIDTH), scale: zeros(WINDOW * WIDTH), w1: zeros(WINDOW * WIDTH), b1: zeros(1), w2: zeros(1) };
 const gzipped = (bytes) => [...gzipSync(Uint8Array.from(bytes))];
 const mockWasm = `
@@ -327,20 +327,33 @@ globalThis.__voiceStartSpotter = async (stream, heard, model) => {
 };
 globalThis.sentLiveEvents = [];
 import('/live.js').then((live) => { globalThis.checkClientEvent = live.checkedClientEvent; });
-import('/turn.js').then(({ TURN }) => { const quiet = TURN.quietMs; Object.defineProperty(TURN, 'quietMs', { get: () => (globalThis.heldTurns || globalThis.pageQuiet ? quiet : 0) }); });
+import('/core.js').then(({ Core }) => {
+  const converse = Core.prototype.converse;
+  let ahead = 0;
+  // A held turn goes at once, as if the quiet after it had passed.
+  Core.prototype.converse = function (act, samples) {
+    const { now } = act.do === 'step' ? { now: Date.now() + ahead } : { now: Date.now() };
+    const answer = converse.call(this, { ...act, now }, samples);
+    ahead = answer.held && !globalThis.heldTurns && !globalThis.pageQuiet ? 4000 : 0;
+    return ahead ? { ...answer, due: now } : answer;
+  };
+});
 window.addEventListener('load', async () => {
+  await import('/main.js');
+  window.dispatchEvent(new Event('page-open'));
+  const ready = () => { document.body.dataset.ready = ''; if (!globalThis.virtualTime) window.dispatchEvent(new Event('test-ready')); };
   if (localStorage.getItem('voice.token')) return;
   globalThis.statusTextWrites = [];
   new MutationObserver(() => statusTextWrites.push(document.querySelector('#status').textContent)).observe(document.querySelector('#status'), { childList: true, characterData: true, subtree: true });
   document.querySelector('#token').value = btoa(JSON.stringify({ endpoint_id: 'test', secret: 'test' }));
   document.querySelector('#connect').click();
   await until(() => document.querySelector('#puppet').getAttribute('aria-disabled') !== 'true');
-  if (globalThis.skipTap) return window.dispatchEvent(new Event('test-ready'));
+  if (globalThis.skipTap) return ready();
   document.querySelector('#puppet').click();
   const status = () => document.querySelector('#status').textContent;
   await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'true' || status().startsWith('conversation could not start:') || status() === 'no microphone found');
   document.body.dataset.startTest = status() || 'puppet';
-  window.dispatchEvent(new Event('test-ready'));
+  ready();
 });
 `;
 
@@ -358,7 +371,7 @@ async function dumpDom(url, args, { virtualTime = false } = {}) {
   const chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox', '--autoplay-policy=no-user-gesture-required', ...args] });
   let timer;
   try {
-    const rendered = renderDom(chrome, url, { done: "document.body?.hasAttribute('data-result')", virtualTime });
+    const rendered = renderDom(chrome, url, { done: "document.body?.hasAttribute('data-result')", virtualTime: virtualTime && { once: "document.body.hasAttribute('data-ready')", then: "window.dispatchEvent(new Event('test-ready'))" } });
     rendered.catch(() => {});
     const ceiling = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`the page set no result within ${HANG_MS} ms: ${chrome.stderr}`)), HANG_MS); });
     const stdout = await Promise.race([rendered, ceiling]);
@@ -379,7 +392,6 @@ async function pageServer(testSetup, files = {}) {
     .replace('./puppet.js', '/fake-puppet.js');
   const live = await readFile(new URL('../docs/live.js', import.meta.url));
   const puppetClient = await readFile(new URL('../docs/puppet-client.js', import.meta.url));
-  const puppetDrivers = await readFile(new URL('../docs/puppet-drivers.js', import.meta.url));
   const requests = [];
   let destinations = 0, destinationArrived = () => {};
   const server = createServer(async (request, response) => {
@@ -387,7 +399,7 @@ async function pageServer(testSetup, files = {}) {
     requests.push(path);
     if (path === '/panel-link-destination') { destinations++; destinationArrived(); response.writeHead(200, { 'content-type': 'text/html', 'cache-control': 'no-store' }); response.end('<!doctype html><script>window.close()</script>'); return; }
     if (path === '/panel-links-loaded') { while (destinations < Number(searchParams.get('count'))) await new Promise((resolve) => { destinationArrived = resolve; }); response.end(); return; }
-    const served = files[path] ?? (path === '/test-setup.js' ? setup : path === '/main.js' ? main : path === '/botq_dash_wasm.js' ? mockWasm : path === '/fake-puppet.js' ? fakePuppet : path === '/puppet-client.js' ? puppetClient : path === '/puppet-drivers.js' ? puppetDrivers : path === '/live.js' ? live : path === '/' ? index : await readFile(new URL(`../docs${path}`, import.meta.url)).catch(() => null));
+    const served = files[path] ?? (path === '/test-setup.js' ? setup : path === '/main.js' ? main : path === '/botq_dash_wasm.js' ? mockWasm : path === '/fake-puppet.js' ? fakePuppet : path === '/puppet-client.js' ? puppetClient : path === '/live.js' ? live : path === '/' ? index : await readFile(new URL(`../docs${path}`, import.meta.url)).catch(() => null));
     if (served === null) { response.writeHead(404); response.end(); return; }
     response.writeHead(200, { 'content-type': path.endsWith('.js') ? 'text/javascript' : path.endsWith('.css') ? 'text/css' : path.endsWith('.woff2') ? 'font/woff2' : path.endsWith('.wasm') ? 'application/wasm' : 'text/html' });
     response.end(served);
@@ -397,7 +409,7 @@ async function pageServer(testSetup, files = {}) {
 }
 
 async function runPage(testSetup, { virtualTime, scale = 1, size = '390,844', mobile = false } = {}) {
-  const { server, requests, url } = await pageServer(testSetup);
+  const { server, requests, url } = await pageServer(`globalThis.virtualTime = ${Boolean(virtualTime)};${testSetup}`);
   try {
     const page = await dumpDom(url, [
       '--disable-gpu',
@@ -836,7 +848,7 @@ window.addEventListener('test-ready', async () => {
 
 test('a page with no token opens on its token field', async () => {
   const { result, stderr } = await runPage(`
-document.addEventListener('DOMContentLoaded', () => {
+window.addEventListener('page-open', () => {
   globalThis.fresh = { expanded: document.querySelector('#card-toggle').getAttribute('aria-expanded'), shown: document.querySelector('#token').getClientRects().length > 0, focused: document.activeElement.id };
 });
 window.addEventListener('test-ready', () => { document.body.dataset.result = JSON.stringify(fresh); });
@@ -866,7 +878,7 @@ window.addEventListener('test-ready', () => {
   ], stderr);
 });
 
-const voiceprintSetup = (model = MODEL.sha256, off = false) => `localStorage.setItem('voice.token.voiceprint', JSON.stringify({ model: ${JSON.stringify(model)}, print: [0.5, 0.75]${off ? ', off: true' : ''} }));`;
+const voiceprintSetup = (model = constants.speaker.sha256, off = false) => `localStorage.setItem('voice.token.voiceprint', JSON.stringify({ model: ${JSON.stringify(model)}, print: [0.5, 0.75]${off ? ', off: true' : ''} }));`;
 
 test('without a voiceprint for the current model a conversation sends the microphone itself', async () => {
   const result = await runWakePage(`
@@ -898,7 +910,7 @@ test('voice ID switches a live session both ways, keeps the voiceprint, and off 
     on: { label: 'Voice ID on', pressed: 'true', hidden: false, gates: 1, closed: [0], sent: true, print: true, live: 'true' },
     off: { label: 'Voice ID off', pressed: 'false', hidden: false, gates: 1, closed: [1], sent: true, print: true, live: 'true' },
     back: { label: 'Voice ID on', pressed: 'true', hidden: false, gates: 2, closed: [1, 0], sent: true, print: true, live: 'true' },
-    next: { gates: 2, sent: true, stored: { model: MODEL.sha256, print: [0.5, 0.75], off: true } },
+    next: { gates: 2, sent: true, stored: { model: constants.speaker.sha256, print: [0.5, 0.75], off: true } },
   });
 });
 
@@ -949,7 +961,7 @@ test('voice ID off persists across reloads with no model loaded, and forgetting 
     await sleepNow();
     document.querySelector('#voice-print').click();
     return { loaded, forgotten: { stored: localStorage.getItem('voice.token.voiceprint'), hidden: toggle.classList.contains('hidden'), label: toggle.textContent } };
-  `, { setup: voiceprintSetup(MODEL.sha256, true) });
+  `, { setup: voiceprintSetup(constants.speaker.sha256, true) });
   assert.deepEqual(result, {
     loaded: { label: 'Voice ID off', gates: 0, prepared: 0, sent: true },
     forgotten: { stored: null, hidden: true, label: 'Voice ID on' },
@@ -970,11 +982,11 @@ test('learning a voice happens between conversations, pauses wake listening and 
     const paused = spotter.closed - before;
     learning.heard({ progress: 0.5 });
     const halfway = document.querySelector('#voice-print').textContent;
-    learning.heard({ voiceprint: Float32Array.from([0.5, 0.75]) });
+    learning.heard({ learned: [0.5, 0.75] });
     await until(() => testSpotter !== spotter);
     return { refused, input: learning.input.getAudioTracks()[0] === testMicrophoneOutput, learnedFrom: learning.voiceprint, paused, halfway, label: document.querySelector('#voice-print').textContent, closed: learning.closed, stored: JSON.parse(localStorage.getItem('voice.token.voiceprint')), status: document.querySelector('#status').textContent, keys: Object.keys(localStorage).sort() };
   `, { setup: voiceprintSetup('an earlier model', true) });
-  assert.deepEqual(result, { refused: 'learn your voice between conversations', input: true, learnedFrom: null, paused: 1, halfway: 'Stop learning (50%)', label: 'Forget my voice', closed: 1, stored: { model: MODEL.sha256, print: [0.5, 0.75] }, status: 'voice learned: other voices are filtered out', keys: ['voice.token', 'voice.token.voiceprint'] });
+  assert.deepEqual(result, { refused: 'learn your voice between conversations', input: true, learnedFrom: null, paused: 1, halfway: 'Stop learning (50%)', label: 'Forget my voice', closed: 1, stored: { model: constants.speaker.sha256, print: [0.5, 0.75] }, status: 'voice learned: other voices are filtered out', keys: ['voice.token', 'voice.token.voiceprint'] });
 });
 
 test('a voiceprint filters each conversation, mute still silences the microphone, and a filter failure falls back to it', async () => {
@@ -984,7 +996,7 @@ test('a voiceprint filters each conversation, mute still silences the microphone
     document.querySelector('#mic-mute').click();
     const muted = testMicrophoneTrack.readyState;
     document.querySelector('#mic-mute').click();
-    gate.heard({ score: 0.75, from: 0, to: 16000, ms: 90 });
+    gate.heard({ score: { score: 0.75, from: 0, to: 16000, ms: 90 } });
     gate.heard({ error: 'Error: speaker model download failed: 404\\n    at modelBytes' });
     await until(() => (globalThis.replacedTracks ?? []).length && sessionEvents('speaker-score').length);
     const failed = { replaced: replacedTracks[0] === testMicrophoneOutput, closed: gate.closed, status: document.querySelector('#status').textContent, live: document.querySelector('#puppet').getAttribute('aria-pressed') };
@@ -1212,7 +1224,7 @@ window.addEventListener('test-ready', () => {
 test('Android DPR 3 keeps the visual stage height stable and renders after sixty seconds', async () => {
   const { result, stderr } = await runPage(`
   const heights = [];
-  window.addEventListener('load', () => new ResizeObserver(() => heights.push(document.querySelector('#puppet').clientHeight)).observe(document.querySelector('#puppet')));
+  window.addEventListener('page-open', () => new ResizeObserver(() => heights.push(document.querySelector('#puppet').clientHeight)).observe(document.querySelector('#puppet')));
   window.addEventListener('test-ready', () => {
     const initial = document.querySelector('#puppet').clientHeight;
   setTimeout(() => {
@@ -1530,7 +1542,7 @@ test('a display payload appears newest first without changing the puppet gesture
 window.addEventListener('test-ready', () => {
   replyFromHub('unknown', 'display_1', [], 1, { display: { markdown: '**Result** details', link: 'https://example.test/result', image: { mime: 'image/png' } } }, Uint8Array.from([137,80,78,71,13,10,26,10]));
   replyFromHub('unknown', 'display_2', [], 1, { display: { markdown: 'Newest' } });
-  replyFromHub('unknown', undefined, ['plain'], 1);
+  replyFromHub('unknown', 'plain', ['plain'], 1);
   until(() => globalThis.hubAcks?.length === 3 && document.querySelectorAll('.display-item').length === 2).then(() => {
     document.body.dataset.result = JSON.stringify({ count: document.querySelectorAll('.display-item').length, first: document.querySelector('.display-item')?.textContent, link: document.querySelector('.display-item:last-child a')?.href, image: Boolean(document.querySelector('.display-item:last-child img')), gestured: testPuppet.calls.some((call) => call[0] === 'gesture') });
   });
@@ -1656,9 +1668,10 @@ const { LivePlayback } = await import('/live-playback.js');
 LivePlayback.prototype.quiet = async () => {};
 LivePlayback.prototype.attach = async function () {
   this.context = { close: async () => {} };
+  let clears, count = 0;
   this.node = { disconnect() {}, port: { postMessage: data => {
-    if (data.type === 'speech') for (const { word } of data.words) this.reply.played({ word });
-    if (data.type === 'finish') queueMicrotask(() => this.reply.played({ done: true }));
+    if ('clears' in data) [clears, count] = [data.clears, 0];
+    if (data.samples) queueMicrotask(() => this.onPlayed({ clears, count: count += data.samples.length }));
   } } };
   return new MediaStream();
 };
@@ -1898,7 +1911,7 @@ globalThis.heldTurns = true;
 window.addEventListener('test-ready', async () => {
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const frames = () => (globalThis.delegateFrames ?? []).map(({ id, text }) => ({ id, text }));
-  const { TURN } = await import('/turn.js');
+  const TURN = { quietMs: 3000, settleMs: 1000 };
   const ended = (value) => turnTaps[0].heard({ ended: value });
   const counts = [];
   hear('Okay. So');
@@ -2485,8 +2498,8 @@ test('the spotter listens with the model the backend serves', async () => {
 
 for (const [name, served, error] of [
   ['without a backend model', null, 'the backend has no wake model'],
-  ['with a backend model for another phrase', { ...demoModel, phrase: 'another phrase' }, 'the backend wake model listens for another phrase: another phrase'],
-  ['with a backend model missing its weights', { phrase: WAKE_PHRASE, threshold: 0.9 }, 'invalid wake model'],
+  ['with a backend model for another phrase', { ...demoModel, phrase: 'another phrase' }, `the wake model listens for "another phrase", not "${WAKE_PHRASE}"`],
+  ['with a backend model missing its weights', { phrase: WAKE_PHRASE, threshold: 0.9 }, 'invalid wake model: missing field `mean`'],
   ['when the backend cannot read its model', 'unreadable', 'wake model unreadable'],
 ]) test(`${name} the spotter stays off, says so without retrying, and a tap still opens a session`, async () => {
   const result = await runWakePage(`
@@ -2497,7 +2510,7 @@ for (const [name, served, error] of [
     const requests = count('wake-model');
     document.querySelector('#puppet').click();
     await until(() => document.querySelector('#puppet').getAttribute('aria-pressed') === 'true');
-    return { spotter: Boolean(globalThis.testSpotter), errors: [...new Set(errors())], requests };
+    return { spotter: Boolean(globalThis.testSpotter), errors: [...new Set(errors().map((error) => error.replace(/ at line .*/, '')))], requests };
   `, { setup: `globalThis.backendWakeModel = ${JSON.stringify(served)};`, virtualTime: true });
   assert.deepEqual(result, { spotter: false, errors: [error], requests: 1 });
 });

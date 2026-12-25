@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import { SIGN_OFF } from '../docs/identity.js';
-import { includesPhrase } from '../docs/live.js';
+import { core } from '../docs/own-core.js';
 import { spokenBetween } from '../test/live-capture.js';
 import { rigSpeech, runRig } from './live-rig.mjs';
 
@@ -52,8 +52,8 @@ await runRig({ outDir, speech, page, extra: { sessions: sessions.map(({ name }) 
         failure = 'the dismissal left the session open';
         await tap(name, ch, false);
       }
-      else if (!includesPhrase(spokenAfter, SIGN_OFF)) failure = 'the session closed without the sign-off';
-      else if (!includesPhrase(spokenAfter.split(/\s+/).slice(-SIGN_OFF.split(' ').length - 1).join(' '), SIGN_OFF)) failure = 'spoke after the sign-off';
+      else if (!core.includesPhrase(spokenAfter, SIGN_OFF)) failure = 'the session closed without the sign-off';
+      else if (!core.includesPhrase(spokenAfter.split(/\s+/).slice(-SIGN_OFF.split(' ').length - 1).join(' '), SIGN_OFF)) failure = 'spoke after the sign-off';
       else await sleep(3000);
     }
     const row = { name, minutes: Math.round((now() - start) / 600) / 100, turns: turns.length, delegated, spokenAfter, failure };

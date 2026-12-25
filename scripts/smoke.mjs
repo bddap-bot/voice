@@ -10,8 +10,8 @@ import { assessSmoke, clipClearsStage, evidenceRegion, installSmokeMeasurements,
 const execute = promisify(execFile);
 import { serveDevelopment } from './dev.mjs';
 import { NAME, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
-import { includesPhrase } from '../docs/live.js';
-import { RATE } from '../docs/wake.js';
+import { core } from '../docs/own-core.js';
+import { constants } from '../docs/own-core.js';
 
 const development = process.argv.includes('--dev');
 const mode = (development || process.argv.includes('--private')) ? 'private' : 'public';
@@ -159,7 +159,7 @@ async function runViewport(viewport, executable, server) {
       globalThis.__smokeSay = async (encoded) => {
         const samples = new Float32Array(Uint8Array.from(atob(encoded), (character) => character.charCodeAt(0)).buffer);
         const source = microphone.createBufferSource();
-        source.buffer = microphone.createBuffer(1, samples.length, ${RATE});
+        source.buffer = microphone.createBuffer(1, samples.length, ${constants.rate});
         source.buffer.copyToChannel(samples, 0);
         source.connect(destination);
         source.start();
@@ -262,7 +262,7 @@ async function runViewport(viewport, executable, server) {
       await cdp.evaluate(`new Promise((resolve) => { const check = () => { if (document.querySelector('#puppet').getAttribute('aria-pressed') === 'false' && document.querySelector('#puppet').getAttribute('aria-disabled') === 'false') return resolve(); setTimeout(check, 100); }; check(); })`);
       const channels = await liveRecord();
       if (channels.length !== 1 || !channels[0].events.includes('session.started') || channels[0].state !== 'closed') throw new Error('the wake phrase did not open one session that the sleep request closed: ' + JSON.stringify(channels));
-      if (!includesPhrase(channels[0].spoken.slice(beforeFarewell.spoken.length), SIGN_OFF) || channels[0].delegations !== beforeFarewell.delegations) throw new Error('the sleep request did not end the session through the sign-off without a hub call: ' + JSON.stringify(channels));
+      if (!core.includesPhrase(channels[0].spoken.slice(beforeFarewell.spoken.length), SIGN_OFF) || channels[0].delegations !== beforeFarewell.delegations) throw new Error('the sleep request did not end the session through the sign-off without a hub call: ' + JSON.stringify(channels));
       const heard = await cdp.evaluate('__smokeHeard');
       const sessions = { channels, heard, endpoint: JSON.parse(Buffer.from(server.token, 'base64url')).endpoint_id, liveSessionOpened, liveSessionClosed: true };
       await writeFile(path.join(output, `${viewport.name}-connection.json`), JSON.stringify(sessions, null, 2));

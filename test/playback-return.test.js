@@ -29,7 +29,7 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
       });
     `);
     if (request.url === '/covered') return response.end('<!doctype html><title>Covered</title>Linked page');
-    try { response.setHeader('content-type', 'text/javascript'); response.end(await readFile(new URL('../docs' + request.url, import.meta.url))); }
+    try { response.setHeader('content-type', request.url.endsWith('.wasm') ? 'application/wasm' : 'text/javascript'); response.end(await readFile(new URL('../docs' + request.url, import.meta.url))); }
     catch { response.writeHead(404).end(); }
   });
   let chrome, deadline, expired = false;
@@ -87,7 +87,7 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
       const speaker = document.querySelector('#speaker');
       speaker.srcObject = await playback.attach(); await speaker.play();
       const samples = Float32Array.from({ length: 24000 * 90 }, (_, i) => 0.4 * Math.sin(i / 8));
-      playback.node.port.postMessage({ type: 'speech', stamp: 'tone', samples, words: [] });
+      playback.play(samples);
       await context.audioWorklet.addModule('/probe.js');
       const probe = new AudioWorkletNode(context, 'peak-probe');
       context.createMediaStreamSource(speaker.captureStream()).connect(probe).connect(context.destination);

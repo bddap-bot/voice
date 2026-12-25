@@ -3032,14 +3032,13 @@ mod tests {
         pixels.chunks_exact(row).flat_map(|line| &line[..row / 2]).copied().collect()
     }
 
-    /// A recorded transcript the page waves at, through the overlay's driver and the real classifier, to the figure on screen.
+    /// A recorded transcript, through the overlay's driver and the real classifier, to the figure on screen.
     #[test]
-    fn a_recorded_transcript_the_page_waves_at_waves_the_overlays_figure() {
+    fn a_recorded_transcript_waves_the_figure() {
         use glam::Quat;
         assert!(crate::played("wave") && crate::played("idle"), "the overlay loads the gesture clips beside its idles");
-        let replay = &crate::action::tests::replays()[0];
-        let decisions = crate::action::tests::replay(replay);
-        assert!(decisions.iter().any(|action| action.name == "wave"), "the page waves at this transcript: {decisions:?}");
+        let decisions = crate::action::tests::replay(crate::action::tests::WAVE);
+        assert!(decisions.iter().any(|action| action.name == "wave"), "{decisions:?}");
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let standing = model.standing();
         let raised = Quat::from_rotation_z(-1.2).to_array().repeat(2);

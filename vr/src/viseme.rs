@@ -11,7 +11,7 @@ use std::collections::VecDeque;
 use std::sync::OnceLock;
 
 use crate::audio::RATE;
-use crate::spectrum::{triangles, Fft};
+use voice_core::spectrum::{triangles, Fft};
 
 /// In the order of VRChat's `Viseme` parameter.
 pub const NAMES: [&str; 15] = ["sil", "PP", "FF", "TH", "DD", "kk", "CH", "SS", "nn", "RR", "aa", "E", "ih", "oh", "ou"];
@@ -178,7 +178,7 @@ impl Visemes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::audio::PlaybackBuffer;
+    use crate::audio::Playback;
 
     const PULL: usize = RATE as usize / 100;
     const PACKET: usize = RATE as usize / 50;
@@ -186,7 +186,7 @@ mod tests {
     /// Each pull's viseme with the time in the script of the last sample it played, for a script's speech arriving in
     /// real time, as a reply's does at the slowest, and played through the overlay's playback.
     fn played(samples: &[f32]) -> Vec<(Option<f64>, usize)> {
-        let mut buffer = PlaybackBuffer::default();
+        let mut buffer = Playback::default();
         let (mut pushed, mut played) = (0, 0);
         let mut output = vec![0.0; PULL];
         let mut readings = Vec::new();

@@ -2,7 +2,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { RATE } from '../docs/wake.js';
+import { constants } from '../docs/own-core.js';
 import { AUDIBLE, CUTS, assessLatency, audibleSpans, handOffs, repliesHeard, table, totals } from '../test/latency-measurements.js';
 import { hubFrames, recordedRows } from '../test/live-capture.js';
 import { rigSpeech, runRig } from './live-rig.mjs';
@@ -33,8 +33,8 @@ const SPOKEN = {
 const ECHO_DB = -30;
 const ROOM = {
   echo: 10 ** (ECHO_DB / 20),
-  floor: noise(10 * RATE, 0.002, random('room floor'), 'pink'),
-  sounds: { clatter: noise(0.3 * RATE, 0.05, random('room clatter'), 'white'), swell: noise(RATE, 0.03, random('room swell'), 'brown') },
+  floor: noise(10 * constants.rate, 0.002, random('room floor'), 'pink'),
+  sounds: { clatter: noise(0.3 * constants.rate, 0.05, random('room clatter'), 'white'), swell: noise(constants.rate, 0.03, random('room swell'), 'brown') },
 };
 const SOUND_AFTER_MS = [2000, 5000];
 const SHORT_REPLY = 'Noted.';
@@ -53,7 +53,7 @@ async function measure() {
     const speaker = utterance.id.split('-')[0];
     if (seen.has(speaker)) continue;
     const audio = await utterance.audio();
-    if (audio.length < 4 * RATE || audio.length > 9 * RATE) continue;
+    if (audio.length < 4 * constants.rate || audio.length > 9 * constants.rate) continue;
     seen.add(speaker);
     if (skipped++ < FROM * RECORDED_PER_SESSION) continue;
     recorded.push({ key: `libri-${utterance.id}`, text: utterance.text, audio });
@@ -65,7 +65,7 @@ async function measure() {
   const extent = Object.fromEntries(Object.entries(speech).map(([key, { audio }]) => {
     const bytes = Buffer.from(audio, 'base64');
     const spans = speechSpans(new Float32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength / 4), 0.5);
-    return [key, { onsetMs: spans[0].start / RATE * 1000, offsetMs: spans.at(-1).end / RATE * 1000 }];
+    return [key, { onsetMs: spans[0].start / constants.rate * 1000, offsetMs: spans.at(-1).end / constants.rate * 1000 }];
   }));
 
   const plan = [];

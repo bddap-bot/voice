@@ -1,5 +1,5 @@
-const CACHE = 'voice-shell-v13';
-const SHELL = ['.', 'index.html', 'main.js', 'live.js', 'config.js', 'puppet-client.js', 'puppet-drivers.js', 'puppet.js', 'figure-worker.js', 'figure.wasm', 'lib/render.js', 'manifest.webmanifest', 'icons/icon.svg'];
+const CACHE = 'voice-shell-v14';
+const SHELL = ['.', 'index.html', 'main.js', 'live.js', 'config.js', 'core.js', 'own-core.js', 'core.wasm', 'puppet-client.js', 'embedder.js', 'puppet.js', 'figure-worker.js', 'figure.wasm', 'lib/render.js', 'manifest.webmanifest', 'icons/icon.svg'];
 const HASHED = /\/lib\/[^/]+-[A-Z0-9]{8}\.(js|css|woff2|wasm)$/;
 
 self.addEventListener('install', (e) => {

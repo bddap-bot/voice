@@ -1,5 +1,5 @@
 import { SIGN_OFF } from '../docs/identity.js';
-import { includesPhrase } from '../docs/live.js';
+import { core } from '../docs/own-core.js';
 import { AUDIBLE } from './latency-measurements.js';
 import { spokenBetween } from './live-capture.js';
 
@@ -69,7 +69,7 @@ export function scoreTrial({ capture, ch, item, start, turnAt, speechEnd, replyA
     clarifying: /\?/.test(spokenBetween(capture, ch, start, firstRelay ?? end)),
     ownAnswer: /\?/.test(playedBeforeRelay) || words(playedBeforeRelay).length > ACKNOWLEDGEMENT_WORDS || (!sent.length && words(played).length > 0),
     spoke: words(played).length > 0,
-    signedOff: includesPhrase(played, SIGN_OFF),
+    signedOff: core.includesPhrase(played, SIGN_OFF),
     promisedSilence: SILENCE.test(afterPhrase),
     playedSilence: SILENCE.test(playedAfterPhrase),
     audibleAfterSpeechMs: levels.length ? levels.filter(({ rms }) => rms > AUDIBLE).length * LEVEL_MS : null,

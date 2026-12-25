@@ -28,13 +28,15 @@
         "nix-build vr/default.nix --no-out-link",
         "npm run build",
         "npm test",
+        "node scripts/turn-reference.mjs",
+        "node test/action-evaluation.js",
         "node scripts/pose-parity.mjs",
         "bash vr/check-catalog.sh",
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link",
         "nix-build vr/default.nix -A harness --no-out-link"
       ],
-      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it; the page's figure is built from the same modules, so the page's tests run it, and its pose is held beside the overlay's on the golden figure and avatar-core's fixture"
+      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it; the page's figure and its conversation are built from the same modules, so the page's tests run them, and the figure's pose is held beside the overlay's on the golden figure and avatar-core's fixture; the turn judge must still give its published verdicts and the action classifier its scores"
     },
     {
       "paths": [
@@ -60,45 +62,12 @@
     },
     {
       "paths": [
-        "scripts/vr-wake-golden.mjs"
-      ],
-      "tests": [
-        "node --check scripts/vr-wake-golden.mjs",
-        "node scripts/vr-wake-golden.mjs && git diff --exit-code vr/golden/wake.json",
-        "nix-build vr/default.nix --no-out-link"
-      ],
-      "why": "the script writes the page spotter's golden that the overlay host's build compares its own features, scores and decisions against"
-    },
-    {
-      "paths": [
-        "scripts/vr-speaker-golden.mjs"
-      ],
-      "tests": [
-        "node --check scripts/vr-speaker-golden.mjs",
-        "node scripts/vr-speaker-golden.mjs && git diff --exit-code vr/golden/speaker.json",
-        "nix-build vr/default.nix --no-out-link"
-      ],
-      "why": "the script writes the page speaker filter's golden that the overlay host's build compares its own features, detections and gate decisions against"
-    },
-    {
-      "paths": [
         "scripts/turn-graph.py"
       ],
       "tests": [
         "python3 -m py_compile scripts/turn-graph.py"
       ],
-      "why": "the script writes the turn judge's graph with the model's own PyTorch package, which no test environment here holds; the graph it wrote is checked against that package's streaming session by the turn golden and the overlay host build"
-    },
-    {
-      "paths": [
-        "scripts/vr-turn-golden.mjs"
-      ],
-      "tests": [
-        "node --check scripts/vr-turn-golden.mjs",
-        "node scripts/vr-turn-golden.mjs && git diff --exit-code vr/golden/turn.json",
-        "nix-build vr/default.nix --no-out-link"
-      ],
-      "why": "the script writes the page turn judge's per-frame verdicts on public speech clips, checked against reference values from the model's PyTorch streaming session, that the overlay host's build compares its own verdicts against"
+      "why": "the script writes the turn judge's graph with the model's own PyTorch package, which no test environment here holds; the graph it wrote is checked against that package's streaming session by scripts/turn-reference.mjs and the overlay host build"
     },
     {
       "paths": [
@@ -150,32 +119,28 @@
     },
     {
       "paths": [
-        "scripts/vr-action-golden.mjs",
-        "test/action-evaluation.js"
-      ],
-      "tests": [
-        "node --check scripts/vr-action-golden.mjs",
-        "node test/action-evaluation.js",
-        "node scripts/vr-action-golden.mjs && git diff --exit-code vr/golden/actions.json",
-        "nix-build vr/default.nix --no-out-link"
-      ],
-      "why": "the real embedding model must reach every action token from natural conversational sentences; the golden script also runs these sentences for the native overlay host to compare its classifier against"
-    },
-    {
-      "paths": [
-        "docs/puppet-drivers.js"
+        "test/action-evaluation.js",
+        "test/fixtures/action-sentences.json"
       ],
       "tests": [
         "npm run build",
         "node test/action-evaluation.js",
-        "node scripts/vr-action-golden.mjs && git diff --exit-code vr/golden/actions.json",
+        "nix-build vr/default.nix --no-out-link"
+      ],
+      "why": "the real embedding model must reach every action token from natural conversational sentences, on the page's runtime and on the overlay's"
+    },
+    {
+      "paths": [
+        "docs/embedder.js"
+      ],
+      "tests": [
+        "npm run build",
+        "node test/action-evaluation.js",
         "node --test --test-name-pattern='display pipe tables' test/page.test.js",
         "npm test",
-        "npm run smoke:ci",
-        "nix-build vr/default.nix --no-out-link",
-        "nix-build vr/default.nix -A bundle --no-out-link"
+        "npm run smoke:ci"
       ],
-      "why": "Classifier changes must pass real-model embedding invariance and action evaluation as well as browser coverage; the native overlay host reads the page's labels, instructions and decisions from the golden this file writes, and pins its embedding model by the name exported here."
+      "why": "the embedder must pass real-model embedding invariance and action evaluation as well as browser coverage"
     },
     {
       "paths": [
@@ -206,11 +171,13 @@
     },
     {
       "paths": [
-        "docs/speaker.js"
+        "docs/turn-model.js",
+        "docs/turn/**",
+        "scripts/turn-reference.mjs"
       ],
       "tests": [
         "npm run build",
-        "node scripts/vr-speaker-golden.mjs && git diff --exit-code vr/golden/speaker.json",
+        "node scripts/turn-reference.mjs",
         "node --test --test-name-pattern='display pipe tables' test/page.test.js",
         "npm test",
         "npm run smoke:ci",
@@ -218,36 +185,17 @@
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link"
       ],
-      "why": "the speaker filter is run by the page and read by the native overlay host, which parses its constants, pins its model and compares against its golden"
+      "why": "the page and the native overlay host run the turn judge's graph, whose verdicts must stay those its publisher's own streaming session gives"
     },
     {
       "paths": [
-        "docs/turn.js",
-        "docs/turn/**"
-      ],
-      "tests": [
-        "npm run build",
-        "node scripts/vr-turn-golden.mjs && git diff --exit-code vr/golden/turn.json",
-        "node --test --test-name-pattern='display pipe tables' test/page.test.js",
-        "npm test",
-        "npm run smoke:ci",
-        "nix-build vr/default.nix --no-out-link",
-        "nix-build vr/default.nix -A bundle --no-out-link",
-        "nix-build vr/default.nix -A simulatedController --no-out-link"
-      ],
-      "why": "the turn judge's graph, constants and weights pin are run by the page and read by the native overlay host, which parses its constants, pins its model and compares against the page's golden"
-    },
-    {
-      "paths": [
-        "docs/wake.js",
         "docs/wake/**",
         "scripts/wake-demo.json",
         "docs/identity.js",
-        "scripts/wake.mjs"
+        "test/fixtures/wake-phrase.json"
       ],
       "tests": [
         "npm run build",
-        "node scripts/vr-wake-golden.mjs && git diff --exit-code vr/golden/wake.json",
         "node --test --test-name-pattern='display pipe tables' test/page.test.js",
         "npm test",
         "npm run smoke:ci",
@@ -255,7 +203,7 @@
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link"
       ],
-      "why": "the wake spotter, its models, the demo model, the trainer and the phrases are run by the page and compiled into or compared by the native overlay host"
+      "why": "the wake models, the demo model and the phrases are read by the page and compiled into the native overlay host"
     },
     {
       "paths": [

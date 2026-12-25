@@ -130,7 +130,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         };
         let frames = |span: Duration| (span.as_secs_f64() / FRAME.as_secs_f64()) as usize;
         if let Some(samples) = &speech {
-            let mut reply = crate::audio::PlaybackBuffer::default();
+            let mut reply = crate::audio::Playback::default();
             let mut output = vec![0.0; (FRAME.as_secs_f64() * crate::audio::RATE as f64).round() as usize];
             let mut arriving = samples.chunks(output.len());
             let mut mouth = 0.0;

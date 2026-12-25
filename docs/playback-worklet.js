@@ -1,56 +1,42 @@
-import { PlaybackBuffer } from './playback-buffer.js';
-import { FRAME, RATE, TURN } from './turn.js';
+import { Core } from './core.js';
 
+const REPORT_SECONDS = 0.02;
+
+// Plays what it is given and reports how much of it, since the newest clear, has played.
 class LivePlaybackProcessor extends AudioWorkletProcessor {
-  constructor() {
+  constructor({ processorOptions: { core } }) {
     super();
-    this.buffer = new PlaybackBuffer({ recent: sampleRate * TURN.overMs / 1000, window: sampleRate * TURN.onsetFrames * FRAME / RATE, pause: Math.round(sampleRate * TURN.pauseMs / 1000), floor: 10 ** (TURN.echoDb / 20) });
-    this.reset();
+    this.core = new Core(new WebAssembly.Module(core));
+    this.core.call('playback_start', sampleRate);
+    this.clear(0);
     this.quiet = null;
     this.port.onmessage = ({ data }) => {
-      if (data.type === 'clear') this.reset();
-      if (data.type === 'speech') {
-        if (this.dry) this.port.postMessage({ stamp: data.stamp, dry: Math.round(1000 * this.dry / sampleRate) });
-        this.dry = 0;
-        this.stamp = data.stamp;
-        const start = this.cursor + this.buffer.size;
-        for (const { word, at } of data.words) this.words.push({ word, start: start + Math.round(at * sampleRate) });
-        this.buffer.queue(data.samples);
+      if ('clears' in data) {
+        this.core.call('playback_clear');
+        this.clear(data.clears);
       }
-      if (data.type === 'finish') {
-        this.stamp = data.stamp;
-        this.finished = true;
-      }
-      if (data.type === 'pause' && this.buffer.pause(data.level)) this.port.postMessage({ paused: true });
-      if (data.type === 'quiet') {
-        this.quiet = Math.round(sampleRate * data.ms / 1000);
-        this.buffer.silentRun = 0;
+      if (data.samples) this.core.give(data.samples).call('playback_push');
+      if ('pause' in data && this.core.call('playback_pause', data.pause)) this.port.postMessage({ paused: true });
+      if ('quiet' in data) {
+        this.core.call('playback_listen_for_quiet');
+        this.quiet = data.quiet;
       }
     };
   }
-  reset() {
-    this.buffer.clear();
-    this.words = [];
-    this.cursor = 0;
-    this.dry = 0;
-    this.finished = false;
-    this.stamp = null;
+  clear(clears) {
+    Object.assign(this, { clears, count: 0, reported: 0 });
   }
   process(inputs, [[output]]) {
-    const paused = this.buffer.paused;
-    const queued = this.buffer.size;
-    this.buffer.process(output);
-    this.cursor += queued - this.buffer.size;
-    if (this.cursor && !queued && !this.finished) this.dry += output.length;
-    while (this.words.length && (this.words[0].start < this.cursor || this.finished && !this.buffer.size)) {
-      this.port.postMessage({ stamp: this.stamp, word: this.words.shift().word });
+    const paused = this.core.call('playback_paused');
+    this.count += this.core.call('playback_pull', output.length);
+    output.set(this.core.taken(output.length));
+    const unreported = this.count - this.reported;
+    if (unreported >= REPORT_SECONDS * sampleRate || unreported && !this.core.call('playback_queued')) {
+      this.reported = this.count;
+      this.port.postMessage({ played: { clears: this.clears, count: this.count } });
     }
-    if (this.finished && !this.buffer.size) {
-      this.port.postMessage({ stamp: this.stamp, done: true });
-      this.reset();
-    }
-    if (paused && !this.buffer.paused) this.port.postMessage({ paused: false });
-    if (this.quiet !== null && this.buffer.quiet(this.quiet)) {
+    if (paused && !this.core.call('playback_paused')) this.port.postMessage({ paused: false });
+    if (this.quiet !== null && this.core.call('playback_quiet', this.quiet)) {
       this.quiet = null;
       this.port.postMessage({ quiet: true });
     }

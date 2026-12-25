@@ -138,7 +138,7 @@ async function renderTicking(t, tick) {
     chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox'] });
     t.mock.timers.enable({ apis: ['setTimeout'] });
     await record();
-    const stdout = await renderDom(chrome, `http://127.0.0.1:${server.address().port}/`, { done: 'document.body.dataset.ticks >= 7', virtualTime: true });
+    const stdout = await renderDom(chrome, `http://127.0.0.1:${server.address().port}/`, { done: 'document.body.dataset.ticks >= 7', virtualTime: { once: 'true', then: '' } });
     assert.ok((await readdir(chrome.scratch)).some(name => /^\.?(org\.chromium\.Chromium|com\.google\.Chrome)\./.test(name)), 'Chromium keeps its temporary files in its scratch directory');
     return { stdout };
   } catch (error) {

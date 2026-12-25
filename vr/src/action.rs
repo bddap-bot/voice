@@ -8,60 +8,18 @@ use regex::Regex;
 use serde::Deserialize;
 use tract_onnx::prelude::*;
 use unicode_normalization::UnicodeNormalization;
+pub use voice_core::action::{Action, Kind};
+use voice_core::action::{examples, Asked, LABELS};
+use voice_core::hub::Cue;
 
-/// docs/puppet-drivers.js as its golden records it: the labels and posture override the page classifies with.
-const PAGE: &str = include_str!("../golden/actions.json");
-/// The page driver's `minimumMs` between two actions.
-const MINIMUM: Duration = Duration::from_millis(900);
 const MAX_TOKENS: usize = 512;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    None,
-    Gesture,
-    Mood,
-}
-
-#[derive(Deserialize)]
-struct Label {
-    kind: Kind,
-    name: String,
-    examples: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct Posture {
-    source: String,
-    flags: String,
-}
-
-#[derive(Deserialize)]
-struct Page {
-    labels: Vec<Label>,
-    posture: Posture,
-}
-
-fn page() -> &'static Page {
-    static PARSED: OnceLock<Page> = OnceLock::new();
-    PARSED.get_or_init(|| serde_json::from_str(PAGE).expect("vr/golden/actions.json"))
-}
-
-/// The gestures the page can play; each is a clip of the same name in the catalog.
+/// The gestures speech can call for; each is a clip of the same name in the catalog.
 pub fn gestures() -> impl Iterator<Item = &'static str> {
-    page().labels.iter().filter(|label| label.kind == Kind::Gesture).map(|label| label.name.as_str())
+    LABELS.iter().filter(|label| label.kind == Kind::Gesture).map(|label| label.name)
 }
 
-/// One decision, as the page's driver hands it to `applyTranscriptAction`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Action {
-    pub kind: Kind,
-    pub name: String,
-    pub score: f32,
-    pub sentence: String,
-}
-
-/// The page's BERT tokenizer for the embedding model: BertNormalizer, BertPreTokenizer, WordPiece, then `[CLS] … [SEP]`.
+/// The embedding model's BERT tokenizer: BertNormalizer, BertPreTokenizer, WordPiece, then `[CLS] … [SEP]`.
 struct Tokenizer {
     vocab: HashMap<String, i64>,
     words: Regex,
@@ -153,7 +111,7 @@ type Plan = TypedSimplePlan<TypedModel>;
 /// Plans kept for recent token counts; each costs about 13 MB.
 const PLANS: usize = 4;
 
-/// The page's embedder: the same quantized sentence model, mean-pooled and normalized, one text at a time.
+/// The quantized sentence model, mean-pooled and normalized, one text at a time.
 /// The model's integer kernels are only planned for a fixed token count, so each count gets its own plan.
 struct Embedder {
     tokenizer: Tokenizer,
@@ -221,111 +179,41 @@ impl Embedder {
     }
 }
 
-fn cosine(a: &[f32], b: &[f32]) -> f32 {
-    let (mut dot, mut aa, mut bb) = (0.0, 0.0, 0.0);
-    for (x, y) in a.iter().zip(b) {
-        dot += x * y;
-        aa += x * x;
-        bb += y * y;
-    }
-    dot / (aa * bb).sqrt()
-}
-
-/// The page's EmbeddingActionClassifier: the label whose examples' mean embedding lies nearest the sentence.
-pub struct Classifier {
+struct Classifier {
     embedder: Embedder,
-    posture: Regex,
-    centroids: Vec<(Kind, &'static str, Vec<f32>)>,
+    centroids: voice_core::action::Classifier,
 }
 
 impl Classifier {
-    pub fn load(directory: &Path) -> Result<Classifier, String> {
+    fn load(directory: &Path) -> Result<Classifier, String> {
         let embedder = Embedder::load(directory)?;
-        let posture = &page().posture;
-        let flags = if posture.flags.contains('i') { "(?i)" } else { "" };
-        let posture = Regex::new(&format!("{flags}{}", posture.source)).map_err(|error| format!("the page's posture pattern: {error}"))?;
-        let examples: Vec<(usize, Vec<i64>)> = page().labels.iter().enumerate().flat_map(|(label, entry)| entry.examples.iter().map(move |example| (label, example))).map(|(label, example)| (label, embedder.tokenizer.ids(example))).collect();
+        let examples: Vec<Vec<i64>> = examples().map(|example| embedder.tokenizer.ids(example)).collect();
+        // By length, so each length's plan is made once.
         let mut order: Vec<usize> = (0..examples.len()).collect();
-        order.sort_by_key(|&at| examples[at].1.len());
+        order.sort_by_key(|&at| examples[at].len());
         let mut vectors = vec![Vec::new(); examples.len()];
         for at in order {
-            vectors[at] = embedder.embed_ids(&examples[at].1)?;
+            vectors[at] = embedder.embed_ids(&examples[at])?;
         }
-        let mut centroids = Vec::new();
-        for (index, label) in page().labels.iter().enumerate() {
-            let own: Vec<&Vec<f32>> = examples.iter().zip(&vectors).filter(|((owner, _), _)| *owner == index).map(|(_, vector)| vector).collect();
-            let centroid = (0..own[0].len()).map(|at| own.iter().map(|vector| vector[at]).sum::<f32>() / own.len() as f32).collect();
-            centroids.push((label.kind, label.name.as_str(), centroid));
-        }
-        Ok(Classifier { embedder, posture, centroids })
+        Ok(Classifier { centroids: voice_core::action::Classifier::new(&vectors), embedder })
     }
 
-    pub fn classify(&self, text: &str) -> Result<(Kind, &'static str, f32), String> {
-        if self.posture.is_match(text) {
-            return Ok((Kind::None, "neutral", 1.0));
-        }
-        let vector = self.embedder.embed(text)?;
-        let mut best: Option<(Kind, &'static str, f32)> = None;
-        for (kind, name, centroid) in &self.centroids {
-            let score = cosine(&vector, centroid);
-            if best.map_or(true, |(_, _, top)| score > top) {
-                best = Some((*kind, name, score));
-            }
-        }
-        best.ok_or_else(|| "no labels".into())
+    fn decide(&self, sentence: &str) -> Result<Action, String> {
+        self.centroids.decide(sentence, |sentence| self.embedder.embed(sentence))
     }
 }
 
-/// The page's TranscriptActionDriver over Live's output transcript: completed sentences.
-#[derive(Default)]
-struct Driver {
-    pending: String,
-}
-
-fn completed_sentences(text: &str) -> (Vec<&str>, &str) {
-    let mut sentences = Vec::new();
-    let mut start = 0;
-    let mut chars = text.char_indices().peekable();
-    while let Some((at, char)) = chars.next() {
-        if matches!(char, '.' | '!' | '?') {
-            let mut end = at + 1;
-            while let Some(&(next, '.' | '!' | '?')) = chars.peek() {
-                end = next + 1;
-                chars.next();
-            }
-            sentences.push(&text[start..end]);
-            start = end;
-        }
-    }
-    (sentences, &text[start..])
-}
-
-impl Driver {
-    /// Takes one output delta; returns the sentences it completed.
-    fn push(&mut self, delta: &str) -> Vec<String> {
-        self.pending.push_str(delta);
-        let pending = std::mem::take(&mut self.pending);
-        let (sentences, rest) = completed_sentences(&pending);
-        let sentences = sentences.into_iter().filter(|sentence| !sentence.chars().all(|char| matches!(char, '.' | '!' | '?') || char.is_whitespace())).map(|sentence| sentence.trim().to_owned()).collect();
-        self.pending = rest.to_owned();
-        sentences
-    }
-}
-
-/// The page's actions for the overlay: the driver here, the classifier on its own thread, decisions in order and spaced as the page spaces them.
+/// The figure's actions, decided on a thread of their own.
 pub struct Actions {
-    driver: Driver,
-    epoch: u64,
-    requests: Sender<(u64, String)>,
-    decisions: Receiver<(u64, Action)>,
-    due: VecDeque<Action>,
-    next: Option<Instant>,
+    actions: voice_core::action::Actions,
+    requests: Sender<Asked>,
+    decisions: Receiver<(u32, Action)>,
 }
 
-fn serve(load: impl FnOnce() -> Result<Classifier, String>, requests: Receiver<(u64, String)>, decisions: Sender<(u64, Action)>) {
+fn serve(load: impl FnOnce() -> Result<Classifier, String>, requests: Receiver<Asked>, decisions: Sender<(u32, Action)>) {
     let mut classifier = None;
     let mut load = Some(load);
-    for (epoch, sentence) in requests {
+    for Asked { epoch, sentence } in requests {
         if let Some(load) = load.take() {
             let started = Instant::now();
             match load() {
@@ -337,61 +225,46 @@ fn serve(load: impl FnOnce() -> Result<Classifier, String>, requests: Receiver<(
             }
         }
         let Some(classifier) = &classifier else { continue };
-        let action = match classifier.classify(&sentence) {
-            Ok((kind, name, score)) => Action { kind, name: name.to_owned(), score, sentence },
-            Err(error) => {
-                tracing::warn!("{error}");
-                continue;
+        match classifier.decide(&sentence) {
+            Ok(action) => {
+                if decisions.send((epoch, action)).is_err() {
+                    return;
+                }
             }
-        };
-        if decisions.send((epoch, action)).is_err() {
-            return;
+            Err(error) => tracing::warn!("{error}"),
         }
     }
 }
 
-/// Where the bundle or the build put the page's embedding model and its tokenizer.
+/// Where the bundle or the build put the embedding model and its tokenizer.
 fn model_directory() -> Result<PathBuf, String> {
     std::env::var_os("VOICE_VR_ACTION_MODEL").map(PathBuf::from).ok_or_else(|| "VOICE_VR_ACTION_MODEL is not set".into())
 }
 
 impl Actions {
     pub fn start() -> Actions {
-        Actions::with(|| Classifier::load(&model_directory()?))
-    }
-
-    fn with(load: impl FnOnce() -> Result<Classifier, String> + Send + 'static) -> Actions {
         let (requests, served) = mpsc::channel();
         let (decided, decisions) = mpsc::channel();
-        std::thread::spawn(move || serve(load, served, decided));
-        Actions { driver: Driver::default(), epoch: 0, requests, decisions, due: VecDeque::new(), next: None }
+        std::thread::spawn(move || serve(|| Classifier::load(&model_directory()?), served, decided));
+        Actions { actions: Default::default(), requests, decisions }
     }
 
-    /// One output transcript delta.
-    pub fn spoke(&mut self, delta: &str) {
-        for sentence in self.driver.push(delta) {
-            let _ = self.requests.send((self.epoch, sentence));
+    /// Follows what the figure says.
+    pub fn cue(&mut self, cue: &Cue) {
+        for asked in self.actions.cue(cue) {
+            let _ = self.requests.send(asked);
         }
     }
 
-    /// Drops pending decisions, as the page's reset does.
     pub fn reset(&mut self) {
-        self.epoch += 1;
-        self.driver = Driver::default();
-        self.due.clear();
-        self.next = None;
+        self.actions.reset();
     }
 
-    /// Decisions ready to act on now, at most one per MINIMUM.
-    pub fn take(&mut self, now: Instant) -> Option<Action> {
-        let epoch = self.epoch;
-        self.due.extend(self.decisions.try_iter().filter(|(at, _)| *at == epoch).map(|(_, action)| action));
-        if self.next.is_some_and(|next| now < next) {
-            return None;
+    pub fn take(&mut self, now: Duration) -> Option<Action> {
+        for (epoch, action) in self.decisions.try_iter() {
+            self.actions.decided(epoch, action);
         }
-        let action = self.due.pop_front()?;
-        self.next = Some(now + MINIMUM);
-        Some(action)
+        self.actions.take(now)
     }
 }
 
@@ -399,89 +272,66 @@ impl Actions {
 pub mod tests {
     use super::*;
 
-    #[derive(Deserialize)]
-    struct Case {
-        text: String,
-        ids: Vec<i64>,
-        kind: Kind,
-        name: String,
-        score: f32,
-        margin: f32,
-    }
+    /// `text` to the ids `tokenizers` gives it with the model's tokenizer.json.
+    const TOKENS: &[(&str, &[i64])] = &[
+        ("I'm neutral.", &[101, 1045, 1005, 1049, 8699, 1012, 102]),
+        ("I cannot stop giggling at that.", &[101, 1045, 3685, 2644, 21783, 2012, 2008, 1012, 102]),
+        ("I am contemplating a different solution.", &[101, 1045, 2572, 25247, 1037, 2367, 5576, 1012, 102]),
+        ("Café naïveté, señor — 42%?", &[101, 7668, 15743, 2618, 1010, 12411, 2953, 1517, 4413, 1003, 1029, 102]),
+        ("你好, friend.", &[101, 100, 100, 1010, 2767, 1012, 102]),
+    ];
 
-    #[derive(Deserialize)]
-    struct Applied {
-        sentence: String,
-    }
-
-    #[derive(Deserialize)]
-    pub struct Replay {
-        pub events: Vec<String>,
-        actions: Vec<Applied>,
-    }
-
-    #[derive(Deserialize)]
-    struct Golden {
-        cases: Vec<Case>,
-        replays: Vec<Replay>,
-    }
-
-    fn golden() -> Golden {
-        serde_json::from_str(PAGE).unwrap()
-    }
-
-    pub fn replays() -> Vec<Replay> {
-        golden().replays
-    }
-
-    pub fn classifier() -> &'static Classifier {
-        static LOADED: OnceLock<Classifier> = OnceLock::new();
-        LOADED.get_or_init(|| Classifier::load(&model_directory().unwrap()).unwrap())
+    #[test]
+    fn the_tokenizer_gives_the_models_ids() {
+        let tokenizer = Tokenizer::parse(&std::fs::read(model_directory().unwrap().join("tokenizer.json")).unwrap()).unwrap();
+        for (text, ids) in TOKENS {
+            assert_eq!(tokenizer.ids(text), *ids, "{text}");
+        }
     }
 
     #[test]
-    fn the_tokenizer_matches_the_pages() {
-        let directory = model_directory().unwrap();
-        let tokenizer = Tokenizer::parse(&std::fs::read(directory.join("tokenizer.json")).unwrap()).unwrap();
-        for case in golden().cases {
-            assert_eq!(tokenizer.ids(&case.text), case.ids, "{}", case.text);
+    fn short_sentences_reach_their_actions() {
+        let classifier = Classifier::load(&model_directory().unwrap()).unwrap();
+        for (sentence, kind, name) in [
+            ("Yes.", Kind::Gesture, "nod"), ("No idea.", Kind::Gesture, "shrug"), ("Hmm.", Kind::Mood, "thinking"), ("Happy.", Kind::Mood, "pleased"), ("Sad.", Kind::Mood, "sad"),
+            ("Angry.", Kind::Mood, "angry"), ("Relaxed.", Kind::Mood, "relaxed"), ("Surprised.", Kind::Mood, "surprised"), ("I'm neutral.", Kind::Mood, "neutral"), ("Let me sit down.", Kind::None, "neutral"),
+        ] {
+            let action = classifier.decide(sentence).unwrap();
+            assert_eq!((action.kind, action.name), (kind, name), "{sentence}");
         }
-    }
-
-    /// The overlay's kernels and onnxruntime's round the quantized model differently, moving a score by up to about 0.012;
-    /// a sentence the page itself decided by less than twice that may fall either way.
-    const DRIFT: f32 = 0.015;
-
-    fn agrees(case: &Case, kind: Kind, name: &str, score: f32) -> bool {
-        (score - case.score).abs() < DRIFT && ((kind, name) == (case.kind, case.name.as_str()) || case.margin < 2.0 * DRIFT)
     }
 
     #[test]
-    fn the_classifier_decides_as_the_page_on_the_same_model() {
-        let cases = golden().cases;
-        let mut flipped = Vec::new();
-        for case in &cases {
-            let (kind, name, score) = classifier().classify(&case.text).unwrap();
-            assert!(agrees(case, kind, name, score), "{}: {kind:?} {name} {score} where the page decided {:?} {} {}", case.text, case.kind, case.name, case.score);
-            if (kind, name) != (case.kind, case.name.as_str()) {
-                flipped.push(&case.text);
-            }
+    fn every_action_is_reached_by_one_of_its_sentences_and_most_sentences_reach_theirs() {
+        let sentences: Vec<(String, String, String)> = serde_json::from_str(include_str!("../../test/fixtures/action-sentences.json")).unwrap();
+        let classifier = Classifier::load(&model_directory().unwrap()).unwrap();
+        let mut reached: HashMap<(&str, &str), usize> = HashMap::new();
+        for (kind, name, sentence) in &sentences {
+            let action = classifier.decide(sentence).unwrap();
+            let hit = serde_json::to_value(action.kind).unwrap() == kind.as_str() && action.name == name;
+            *reached.entry((kind, name)).or_default() += hit as usize;
         }
-        assert!(flipped.len() * 20 <= cases.len(), "near-ties only, and few: {flipped:?}");
+        assert!(reached.values().all(|&hits| hits > 0), "{reached:?}");
+        assert!(reached.values().sum::<usize>() * 4 >= sentences.len() * 3, "{reached:?}");
     }
 
-    /// Runs a recorded transcript through the overlay's actions; every decision is returned in order.
-    pub fn replay(replay: &Replay) -> Vec<Action> {
-        let mut actions = Actions::with(|| Classifier::load(&model_directory()?));
-        let mut decided = Vec::new();
-        let mut now = Instant::now();
-        for delta in &replay.events {
-            actions.spoke(delta);
+    /// Live's words as the overlay received them, asked for a little wave.
+    pub const WAVE: &[&str] = &[" Sure,", " asking.", " Hi there", "!", " Here's", " a little", " wave", " for you", "."];
+
+    /// The actions decided on, in order.
+    pub fn replay(deltas: &[&str]) -> Vec<Action> {
+        let mut actions = Actions::start();
+        let mut sentences = voice_core::action::Actions::default();
+        let mut expected = 0;
+        for delta in deltas {
+            let cue = Cue::Word { word: delta.to_string(), first: true };
+            expected += sentences.cue(&cue).len();
+            actions.cue(&cue);
         }
+        let (mut decided, mut now) = (Vec::new(), Duration::ZERO);
         let deadline = Instant::now() + Duration::from_secs(120);
-        let expected = replay.actions.len();
         while decided.len() < expected && Instant::now() < deadline {
-            now += MINIMUM;
+            now += Duration::from_secs(1);
             match actions.take(now) {
                 Some(action) => decided.push(action),
                 None => std::thread::sleep(Duration::from_millis(5)),
@@ -491,45 +341,9 @@ pub mod tests {
     }
 
     #[test]
-    fn recorded_transcripts_act_as_the_page_acted_on_them() {
-        for replay in golden().replays {
-            let decided = super::tests::replay(&replay);
-            let cases = golden().cases;
-            assert_eq!(decided.len(), replay.actions.len(), "{decided:?}");
-            for (action, applied) in decided.iter().zip(&replay.actions) {
-                assert_eq!(action.sentence, applied.sentence);
-                assert!(agrees(cases.iter().find(|case| case.text == applied.sentence).unwrap(), action.kind, &action.name, action.score), "{action:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn decisions_are_spaced_by_the_pages_minimum_and_a_reset_drops_them() {
-        let directory = model_directory().unwrap();
-        let mut actions = Actions::with(move || Classifier::load(&directory));
-        let decided = |actions: &mut Actions, now: Instant| {
-            let deadline = Instant::now() + Duration::from_secs(120);
-            while Instant::now() < deadline {
-                if let Some(action) = actions.take(now) {
-                    return Some(action.sentence);
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            None
-        };
-        actions.spoke("Yes. No idea. Hm");
-        let start = Instant::now() + Duration::from_secs(1);
-        assert_eq!(decided(&mut actions, start), Some("Yes.".into()));
-        assert_eq!(actions.take(start + MINIMUM / 2), None);
-        assert_eq!(decided(&mut actions, start + MINIMUM), Some("No idea.".into()));
-        actions.spoke("m.");
-        actions.reset();
-        actions.spoke("Okay.");
-        assert_eq!(decided(&mut actions, start + MINIMUM * 3), Some("Okay.".into()), "a reset drops a decision still in flight");
-    }
-
-    #[test]
-    fn the_page_reaches_a_wave_and_every_gesture_has_a_name() {
-        assert!(gestures().any(|name| name == "wave"));
+    fn each_sentence_of_a_recorded_transcript_is_decided_in_order() {
+        let decided = replay(WAVE);
+        assert_eq!(decided.iter().map(|action| action.sentence.as_str()).collect::<Vec<_>>(), ["Sure, asking.", "Hi there!", "Here's a little wave for you."]);
+        assert_eq!(decided[1].name, "wave");
     }
 }

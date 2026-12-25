@@ -3,6 +3,7 @@ android/build/
 smoke-artifacts/
 docs/figure-worker.js
 docs/figure.wasm
+docs/core.wasm
 docs/puppet.js
 docs/lib/
 __pycache__/

@@ -1,8 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use pulseaudio::protocol;
+use voice_core::playback::PlaybackBuffer;
 
 pub struct AudioGap {
     layer: &'static str,
@@ -37,7 +38,6 @@ impl Drop for AudioGap {
 }
 
 pub const RATE: u32 = 48_000;
-const SILENT: f32 = 0.001;
 /// Keep enough speech queued for viseme lookahead during streaming.
 const DELAY: usize = (RATE as usize * 15) / 100;
 /// The page's easing of the mouth toward its target, per frame at 60 fps.
@@ -47,96 +47,59 @@ const WINDOW: usize = 256;
 /// Server-side buffering: small, so the mouth moves with what is heard.
 const LATENCY_MS: u32 = 40;
 
-pub struct PlaybackBuffer {
-    samples: VecDeque<f32>,
-    silent_run: usize,
-    since_push: usize,
+/// The reply's speech on its way out: what the core queues, with the level and viseme the mouth follows.
+pub struct Playback {
+    buffer: PlaybackBuffer,
     level: f32,
-    paused: usize,
-    since_sound: usize,
-    energy: f32,
-    loudest: f32,
     visemes: crate::viseme::Visemes,
     /// How many queued samples, from the next to play, the visemes have already been given.
     heard_ahead: usize,
 }
 
-impl Default for PlaybackBuffer {
+impl Default for Playback {
     fn default() -> Self {
-        PlaybackBuffer { samples: VecDeque::new(), silent_run: 0, since_push: 0, level: 0.0, paused: 0, since_sound: usize::MAX, energy: 0.0, loudest: 0.0, visemes: Default::default(), heard_ahead: 0 }
+        Playback { buffer: PlaybackBuffer::new(RATE, DELAY), level: 0.0, visemes: Default::default(), heard_ahead: 0 }
     }
 }
 
-/// `Duration` as samples of output.
-fn samples(duration: std::time::Duration) -> f32 {
-    duration.as_secs_f32() * RATE as f32
-}
-
-impl PlaybackBuffer {
+impl Playback {
     pub fn push(&mut self, input: &[f32]) {
-        for &sample in input {
-            self.samples.push_back(sample);
-            self.silent_run = if sample.abs() > SILENT { 0 } else { self.silent_run + 1 };
-        }
-        self.since_push = 0;
+        self.buffer.push(input);
     }
 
     pub fn clear(&mut self) {
-        self.samples.clear();
+        self.buffer.clear();
         self.level = 0.0;
-        self.paused = 0;
         self.visemes = Default::default();
         self.heard_ahead = 0;
     }
 
-    /// The page's `pause`: true if it paused.
+    /// True if it paused.
     pub fn pause(&mut self, level: f32) -> bool {
-        use crate::turn::{echo, over, pause};
-        if self.paused > 0 || level < echo() * self.loudest.sqrt() || (self.since_sound as f32 > samples(over()) && self.samples.iter().all(|sample| sample.abs() <= SILENT)) {
-            return false;
-        }
-        self.paused = samples(pause()) as usize;
-        true
+        self.buffer.pause(level)
     }
 
-    /// True once `samples` of silence have run and nothing louder is still queued.
-    pub fn quiet(&self, samples: usize) -> bool {
-        self.silent_run >= samples.max(self.samples.len())
+    pub fn quiet(&self, duration: Duration) -> bool {
+        self.buffer.quiet(duration)
     }
 
-    /// Restarts the silence count, as the page does when it starts waiting for quiet.
     pub fn listen_for_quiet(&mut self) {
-        self.silent_run = 0;
+        self.buffer.listen_for_quiet();
     }
 
     pub fn pull(&mut self, output: &mut [f32]) {
-        output.fill(0.0);
-        if self.paused > 0 {
-            self.paused = self.paused.saturating_sub(output.len());
+        let paused = self.buffer.paused();
+        let written = self.buffer.pull(output);
+        if paused {
             self.level = 0.0;
             self.visemes.hush();
-            if self.paused == 0 {
+            if !self.buffer.paused() {
                 tracing::info!("barge-resume: no transcript came, playing on");
             }
             return;
         }
-        let delay = if self.since_push >= DELAY { 0 } else { DELAY };
-        let mut written = 0;
-        while written < output.len() && self.samples.len() > delay {
-            output[written] = self.samples.pop_front().unwrap();
-            written += 1;
-        }
-        if self.samples.is_empty() {
-            self.silent_run += output.len() - written;
-        }
         self.hear(output, written);
-        self.since_sound = if output[..written].iter().any(|sample| sample.abs() > SILENT) { 0 } else { self.since_sound.saturating_add(output.len()) };
-        let kept = (-(output.len() as f32) / samples(crate::turn::onset_window())).exp();
-        self.energy = kept * self.energy + (1.0 - kept) * output.iter().map(|sample| sample * sample).sum::<f32>() / output.len().max(1) as f32;
-        self.loudest = self.energy.max(self.loudest * (-(output.len() as f32) / samples(crate::turn::over())).exp());
-        self.since_push += output.len();
-        let window = &output[output.len().saturating_sub(WINDOW)..];
-        self.level = level(window);
+        self.level = voice_core::level(&output[output.len().saturating_sub(WINDOW)..]);
     }
 
     /// Gives the visemes what plays, then the queue up to `AHEAD` past it: `output` was just pulled, its first
@@ -144,11 +107,12 @@ impl PlaybackBuffer {
     fn hear(&mut self, output: &[f32], written: usize) {
         let heard = self.heard_ahead.min(written);
         self.heard_ahead -= heard;
-        let unheard = if self.samples.is_empty() { &output[heard..] } else { &output[heard..written] };
+        let queue = self.buffer.queued();
+        let unheard = if queue.len() == 0 { &output[heard..] } else { &output[heard..written] };
         self.visemes.push(unheard);
-        let ahead = crate::viseme::AHEAD.min(self.samples.len());
+        let ahead = crate::viseme::AHEAD.min(queue.len());
         if ahead > self.heard_ahead {
-            let queued: Vec<f32> = self.samples.range(self.heard_ahead..ahead).copied().collect();
+            let queued: Vec<f32> = queue.take(ahead).skip(self.heard_ahead).copied().collect();
             self.visemes.push(&queued);
             self.heard_ahead = ahead;
         }
@@ -156,7 +120,7 @@ impl PlaybackBuffer {
 
     /// How many samples wait to play.
     pub fn queued(&self) -> usize {
-        self.samples.len()
+        self.buffer.queued().len()
     }
 
     pub fn viseme(&self) -> usize {
@@ -169,9 +133,27 @@ impl PlaybackBuffer {
     }
 }
 
-/// The root-mean-square of `window`, the output energy the mouth follows.
-pub fn level(window: &[f32]) -> f32 {
-    (window.iter().map(|sample| sample * sample).sum::<f32>() / window.len().max(1) as f32).sqrt()
+/// The overlay's output as the hub plays into it.
+#[derive(Clone, Default)]
+pub struct Speaker(pub Arc<Mutex<Playback>>);
+
+impl voice_core::hub::Player for Speaker {
+    const RATE: u32 = RATE;
+
+    fn play(&mut self, samples: &[f32]) {
+        self.0.lock().unwrap().push(samples);
+    }
+
+    fn queued(&self) -> usize {
+        self.0.lock().unwrap().queued()
+    }
+
+    fn stop(&mut self) -> usize {
+        let mut playback = self.0.lock().unwrap();
+        let queued = playback.queued();
+        playback.clear();
+        queued
+    }
 }
 
 /// The mouth one frame on from `mouth`, eased toward the opening `energy` asks for.
@@ -207,7 +189,7 @@ pub struct Audio {
 }
 
 impl Audio {
-    pub fn open(played: Arc<Mutex<PlaybackBuffer>>, ring: crate::audio_link::Ring) -> Result<Audio, String> {
+    pub fn open(played: Arc<Mutex<Playback>>, ring: crate::audio_link::Ring) -> Result<Audio, String> {
         let client = pulseaudio::Client::from_env(c"voice-vr").map_err(|error| format!("sound server: {error}"))?;
         let source = played;
         let (echo, device) = crate::echo::Echo::new();
@@ -280,148 +262,9 @@ impl Drop for Audio {
 mod tests {
     use super::*;
 
-    fn tone(length: usize) -> Vec<f32> {
-        (0..length).map(|i| 0.3 * (i as f32 * 0.05).sin() + 0.01).collect()
-    }
-
-    #[test]
-    fn playback_waits_for_the_jitter_delay_while_packets_keep_coming() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(DELAY));
-        let mut output = vec![1.0; 128];
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.0));
-        buffer.push(&tone(960));
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample != 0.0));
-    }
-
-    #[test]
-    fn the_delay_returns_after_the_tail_has_played_out() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(DELAY + 128));
-        let mut output = vec![0.0; 128];
-        for _ in 0..(3 * DELAY / 128) {
-            buffer.pull(&mut output);
-        }
-        buffer.push(&tone(DELAY));
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.0));
-    }
-
-    #[test]
-    fn the_tail_plays_once_exactly_the_delay_has_passed_without_packets() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(DELAY));
-        buffer.pull(&mut vec![0.0; DELAY]);
-        let mut output = vec![0.0; 128];
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample != 0.0));
-    }
-
-    #[test]
-    fn the_tail_plays_out_once_packets_stop() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(DELAY + 128));
-        let mut played = 0;
-        for _ in 0..(3 * DELAY / 128) {
-            let mut output = vec![0.0; 128];
-            buffer.pull(&mut output);
-            played += output.iter().filter(|&&sample| sample != 0.0).count();
-        }
-        assert_eq!(played, DELAY + 128);
-    }
-
-    #[test]
-    fn silence_is_part_of_the_word_clock() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&vec![0.0; 4 * DELAY]);
-        buffer.push(&tone(DELAY + 256));
-        let mut output = [1.0; 128];
-        buffer.pull(&mut output);
-        assert_eq!(output, [0.0; 128]);
-        assert_eq!(buffer.queued(), 5 * DELAY + 128);
-    }
-
-    #[test]
-    fn a_pause_stops_speech_now_playing_keeps_what_arrives_and_plays_it_on_unless_cleared() {
-        let mut buffer = PlaybackBuffer::default();
-        assert!(!buffer.pause(1.0), "nothing plays, so nothing is paused");
-        buffer.push(&tone(DELAY + 256));
-        let mut output = vec![0.0; 128];
-        buffer.pull(&mut output);
-        assert!(!buffer.pause(0.001), "speech far quieter than what plays is its echo");
-        assert!(buffer.pause(1.0));
-        assert!(!buffer.pause(1.0), "a running pause is not extended");
-        buffer.push(&tone(128));
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample == 0.0));
-        while buffer.paused > 0 {
-            buffer.pull(&mut output);
-        }
-        buffer.push(&tone(DELAY));
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample != 0.0), "a pause that ran out plays on from where it stopped");
-        assert!(buffer.pause(1.0));
-        buffer.clear();
-        buffer.push(&tone(DELAY + 128));
-        buffer.pull(&mut output);
-        assert!(output.iter().all(|&sample| sample != 0.0), "a clear ends the pause");
-    }
-
-    #[test]
-    fn quiet_comes_a_run_after_the_last_sound_plays() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(960));
-        buffer.listen_for_quiet();
-        let mut output = vec![0.0; 480];
-        let mut pulled = 0;
-        while !buffer.quiet(RATE as usize) {
-            buffer.pull(&mut output);
-            pulled += output.len();
-            assert!(pulled < 3 * RATE as usize);
-        }
-        assert!((DELAY + 960 + RATE as usize..DELAY + 960 + RATE as usize + 2 * 480).contains(&pulled), "{pulled}");
-        buffer.push(&[0.5]);
-        assert!(!buffer.quiet(RATE as usize));
-    }
-
-    #[test]
-    fn queued_sound_keeps_it_from_being_quiet() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(960));
-        buffer.push(&vec![0.0; RATE as usize]);
-        assert!(!buffer.quiet(RATE as usize));
-    }
-
-    #[test]
-    fn listening_for_quiet_restarts_the_run() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.pull(&mut vec![0.0; RATE as usize + 1]);
-        assert!(buffer.quiet(RATE as usize));
-        buffer.listen_for_quiet();
-        assert!(!buffer.quiet(RATE as usize));
-    }
-
-    #[test]
-    fn silence_held_by_the_delay_counts_once() {
-        let mut buffer = PlaybackBuffer::default();
-        buffer.push(&tone(960));
-        buffer.listen_for_quiet();
-        let mut output = vec![0.0; 480];
-        let mut pulled = 0;
-        while !buffer.quiet(RATE as usize) {
-            buffer.push(&[0.0; 480]);
-            buffer.pull(&mut output);
-            pulled += output.len();
-            assert!(pulled < 3 * RATE as usize);
-        }
-        assert!(pulled >= RATE as usize, "silent packets still arriving: {pulled}");
-    }
-
     #[test]
     fn the_level_follows_the_latest_output() {
-        let mut buffer = PlaybackBuffer::default();
+        let mut buffer = Playback::default();
         buffer.push(&vec![0.5; DELAY + 1024]);
         let mut output = vec![0.0; 512];
         buffer.pull(&mut output);

@@ -1,4 +1,4 @@
-"""Writes docs/turn/sava.onnx: SAVA's 40 ms streaming step, its weights read from the widened published file (`widen` in docs/turn.js).
+"""Writes docs/turn/sava.onnx: SAVA's 40 ms streaming step, its weights read from the widened published file (`widen` in docs/turn-model.js).
 
 Run with the vendor's package importable (github.com/inworld-ai/sava): python3 scripts/turn-graph.py <sava.safetensors> docs/turn/sava.onnx
 """

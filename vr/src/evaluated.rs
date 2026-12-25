@@ -694,6 +694,13 @@ mod tests {
         let mut board = menu_board(&model);
         press_button(&mut board, &mut reset, crate::board::Press::Defaults);
         assert_eq!(drawn(&mut reset), before, "the defaults return to the file's values");
+        let mut every = fresh();
+        for (name, value) in every.defaults.clone() {
+            crate::vrm::expressions::Parameters::set(&mut every, &name, if value == 0.0 { 1.0 } else { 0.0 });
+        }
+        assert!(every.parameters().ne(fresh().parameters()));
+        crate::vrm::expressions::Parameters::reset(&mut every);
+        assert!(every.parameters().eq(fresh().parameters()), "each of them");
     }
 
     fn slot_colours(avatar: &avatar_core::Avatar, model: &Model, shown: &Shown, node: u32) -> Vec<[f32; 4]> {

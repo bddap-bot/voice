@@ -458,7 +458,7 @@ test('the paintOff pose cancels a queued standing gesture before the stand compl
 test('model reload drops clip and queued gestures and resumes idle rotation', async (t) => {
   const runtime = gestureRuntime();
   const replacement = gestureRuntime();
-  t.mock.method(Figure, 'load', async () => ({ bones: [], standing: [], hips: null, faces: [], own: [], row: () => [], step() {} }));
+  t.mock.method(Figure, 'load', async () => ({ bones: [], standing: [], hips: null, faces: [], own: [], row: () => [], step() {}, menu: () => null }));
   for (const queued of [false, true]) {
     runtime.poseName = queued ? 'sit' : 'stand';
     runtime.playIdle(0);
@@ -545,7 +545,7 @@ test('the puppet draws at most 60 frames a second, and 15 while it rests asleep 
   const sit = new THREE.AnimationClip('sit', 1, []);
   let draws = 0;
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
-    sleeping: false, drawn: -Infinity, clips: new Map([['sit', sit], ['sit-idle', idle]]), idleClip: 'sit-idle',
+    sleeping: false, acts: [], drawn: -Infinity, clips: new Map([['sit', sit], ['sit-idle', idle]]), idleClip: 'sit-idle',
     clipAction: { getClip: () => idle },
     animate() { draws++; },
   });

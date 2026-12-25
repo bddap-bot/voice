@@ -174,6 +174,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_row_names_each_act() {
+        let acts = Row::ACTS.map(|name| {
+            let mut row = vec![0.0; Row::width(0)];
+            let number = Row::ACTS.iter().position(|&act| act == name).unwrap() + 1;
+            row[Row::ACT..Row::ROTATIONS].copy_from_slice(&[number as f32, 3.0, 0.25, 0.75]);
+            Row(&row).act().expect(name)
+        });
+        assert_eq!(acts, [Act::Open(true), Act::Open(false), Act::Back, Act::Defaults, Act::Press(3, [0.25, 0.75]), Act::Slide([0.25, 0.75]), Act::LetGo]);
+        assert_eq!(Row(&vec![0.0; Row::width(0)]).act(), None);
+    }
+
+    #[test]
     fn a_rows_viseme_opens_a_blendshape_of_its_own_by_its_mouth() {
         let (model, core) = Model::worn(&crate::vrm::tests::unity_fixture()).unwrap();
         let mut mover = Mover::new(model, core.unwrap(), crate::drawing::PAGE_HEIGHT).unwrap();

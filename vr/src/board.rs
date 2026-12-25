@@ -1369,6 +1369,12 @@ mod tests {
         values.set("Hue", 0.1);
         menu.work(None, &mut values);
         assert_eq!(values.get("Hue"), 0.1);
+        let mut menu = menu::Menu::new(vec![Control { name: "Outfits".to_owned(), kind: Kind::Submenu, parameter: "In".to_owned(), value: 1.0, axes: Vec::new(), controls: Vec::new(), icon: None }]);
+        for act in [Some(Act::Open(true)), Some(Act::Press(0, [0.5; 2])), None] {
+            values.set("In", 0.0);
+            menu.work(act, &mut values);
+        }
+        assert_eq!(values.get("In"), 1.0, "and so does an open submenu");
     }
 
     #[test]
@@ -1420,6 +1426,46 @@ mod tests {
         assert_eq!(work(Act::Back), [1.0, 0.0]);
         assert_eq!(work(Act::Press(1, [0.5; 2])), [1.0, 0.0], "a submenu with no parameter sets none");
         assert_eq!(work(Act::Open(false)), [0.0, 0.0], "closing the menu closes its submenus");
+    }
+
+    #[test]
+    fn a_control_stands_where_it_was_touched() {
+        let control = |kind: Kind, axes: &[&str]| Control { name: String::new(), kind, parameter: String::new(), value: 1.0, axes: axes.iter().map(|&axis| axis.to_owned()).collect(), controls: Vec::new(), icon: None };
+        for (control, at) in [(control(Kind::Radial, &["Hue"]), [0.75, 0.5]), (control(Kind::TwoAxis, &["X", "Y"]), [0.75, 0.125]), (control(Kind::FourAxis, &["Up", "Right", "Down", "Left"]), [0.75, 0.125]), (control(Kind::FourAxis, &["Up", "Right", "Down", "Left"]), [0.25, 0.875])] {
+            let mut values = Values::default();
+            menu::operate(&mut values, &control, at);
+            assert_eq!(menu::standing(&control, |name| values.get(name)).1, at, "{:?}", control.kind);
+        }
+    }
+
+    #[test]
+    fn the_menu_button_opens_and_closes_it_and_a_hold_ends_with_it() {
+        let (mut board, mut values) = (Board::new(1, 0), Values::default());
+        let outfits = Control { name: "Outfits".to_owned(), kind: Kind::Submenu, parameter: "In".to_owned(), value: 1.0, axes: Vec::new(), controls: menu(), icon: None };
+        board.wear(Some((vec![outfits], Vec::new(), HashMap::new())), HashMap::new());
+        board.reveal(Instant::now());
+        let mut poke = |board: &mut Board, press: Press| {
+            let [x, y] = centre(board, press);
+            for depth in [0.05, 0.0] {
+                worked(board, &mut values, Some([x, y, depth]));
+            }
+            (Some([x, y, -0.01]), [values.get("In"), values.get("Hue")])
+        };
+        poke(&mut board, Press::Menu);
+        assert!(board.menu_open().is_some() && !board.library(), "the menu takes the library's place");
+        poke(&mut board, Press::Menu);
+        assert!(board.menu_open().is_none());
+        poke(&mut board, Press::Menu);
+        board.take_image();
+        assert_eq!(poke(&mut board, Press::Control(0)).1, [1.0, 0.0]);
+        assert!(board.take_image().is_some(), "the submenu's page is drawn");
+        assert_eq!(board.momentary(), ["In"]);
+        let (tip, stood) = poke(&mut board, Press::Control(1));
+        assert_eq!(stood, [1.0, 0.5]);
+        board.reset();
+        values.set("Hue", 0.1);
+        assert_eq!(worked(&mut board, &mut values, tip).act, Some(Act::LetGo));
+        assert_eq!([values.get("In"), values.get("Hue")], [0.0, 0.1]);
     }
 
     #[test]

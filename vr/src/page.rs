@@ -29,6 +29,8 @@ use webgl::{Screen, Shown};
 struct Page {
     mover: Mover,
     menu: Menu,
+    /// How each control of the page its open menu shows stood once the last step had worked it, before the animator ran.
+    standing: Vec<(bool, [f32; 2])>,
     parameters: Vec<f32>,
     faces: Vec<String>,
     /// What JavaScript writes before a step, as a `Row`.
@@ -120,7 +122,7 @@ fn loaded(bytes: Box<[u8]>) -> Result<Page, String> {
     let menu = Menu::new(mover.model.controls.as_ref().map_or_else(Vec::new, |controls| controls.menu.clone()));
     let faces = mover.model.faces();
     let input = vec![0.0; Row::width(faces.len())];
-    Ok(Page { mover, menu, parameters: Vec::new(), faces, input, worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
+    Ok(Page { mover, menu, standing: Vec::new(), parameters: Vec::new(), faces, input, worlds: Vec::new(), body: Mat4::IDENTITY, placed: Vec::new(), screen, view: Mat4::IDENTITY })
 }
 
 /// Reads the file `reserve` made room for as the figure shown, handing the page what its picture is made from. Zero, or
@@ -192,6 +194,8 @@ pub extern "C" fn step() {
         let scene = &mut page.screen.scene;
         let row = Row(&page.input);
         page.menu.work(row.act(), &mut page.mover.core);
+        let shown = if page.menu.is_open() { page.menu.page() } else { &[] };
+        page.standing = shown.iter().map(|control| menu::standing(control, |name| page.mover.core.get(name))).collect();
         (page.worlds, page.body) = row.step(&mut page.mover, &page.faces, &mut scene.hidden);
         scene.seconds += page.input[0] as f64;
     })
@@ -207,16 +211,14 @@ pub extern "C" fn worlds() -> *const f32 {
 }
 
 /// How the figure's menu stands, null for a figure without one: whether it is open, the submenus on the way to the page
-/// shown, and for each control there whether it is on, and how far across and up it.
+/// shown, and while open, for each control there, whether it is on, and how far across and up it.
 #[no_mangle]
 pub extern "C" fn menu() -> usize {
     say(with(|page| {
         if page.mover.model.controls.is_none() {
             return "null".to_owned();
         }
-        let core = &page.mover.core;
-        let standing: Vec<_> = page.menu.page().iter().map(|control| menu::standing(control, |name| core.get(name))).collect();
-        serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "standing": standing }).to_string()
+        serde_json::json!({ "open": page.menu.is_open(), "path": page.menu.path(), "standing": page.standing }).to_string()
     }))
 }
 

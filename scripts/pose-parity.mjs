@@ -47,6 +47,9 @@ function* worked(figure, moved, driven) {
         for (const at of to) {
           yield { kind: 'slide', at };
           moves ||= changed();
+          const across = figure.menu().standing[index][1][0];
+          // One of a parameter the animator lacks stays at 0.
+          if (kind === 'Radial' && across && Math.abs(across - at[0]) > 1e-6) throw new Error(`a radial held at ${at[0]} shows ${across}`);
           yield* wait();
         }
         yield { kind: 'let-go' };

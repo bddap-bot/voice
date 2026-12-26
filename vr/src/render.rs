@@ -17,7 +17,7 @@ const RING: usize = 3;
 const NEAR: f32 = 0.01;
 const FAR: f32 = 10.0;
 /// Samples per pixel, resolved into the overlay's texture: one sample breaks outlines thinner than a texel into dots.
-const SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
+const SAMPLES: vk::SampleCountFlags = vk::SampleCountFlags::from_raw(crate::drawing::SAMPLES);
 /// Pixels per radian a render with no headset is sized for: 2160 pixels across a 110° field.
 pub const OFF_HEADSET_DENSITY: f32 = 2160.0 / (110.0 * std::f32::consts::PI / 180.0);
 /// The closest a window is seen from: the puppet held up on the hand.
@@ -929,6 +929,12 @@ impl Renderer {
     }
 }
 
+/// The left eye's half of what `Renderer::read` gives, `texels` a side.
+pub fn left_eye(both: &[u8], texels: u32) -> Vec<u8> {
+    let row = 4 * texels as usize;
+    both.chunks_exact(2 * row).flat_map(|line| &line[..row]).copied().collect()
+}
+
 fn blend_factor(factor: avatar_core::model::BlendFactor) -> vk::BlendFactor {
     use avatar_core::model::BlendFactor::*;
     match factor {
@@ -1162,8 +1168,8 @@ mod tests {
         let mut skinned = model.skinned().unwrap();
         let changed = skinned.morph(&pose.weights);
         let fit = crate::vrm::Fit::new(model, &skinned, height);
-        let worlds = model.worlds(pose);
-        let placement = Mat4::from_translation(shift) * fit.placement(model, &worlds, floor);
+        let (worlds, body) = fit.stand(model, &mut pose.clone(), floor);
+        let placement = Mat4::from_translation(shift) * body;
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), eye, height / PAGE_HEIGHT).unwrap();
         let mut appearance = renderer.appearance(model, &skinned).unwrap();
         appearance.update(&skinned, &worlds, placement, &changed);
@@ -1208,8 +1214,7 @@ mod tests {
         let mut skinned = model.skinned().unwrap();
         let changed = skinned.morph(&pose.weights);
         let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
-        let worlds = model.worlds(&pose);
-        let placement = fit.placement(&model, &worlds, crate::FLOOR);
+        let (worlds, placement) = fit.stand(&model, &mut model.rest(), crate::FLOOR);
         let gpu = Rc::new(Gpu::new(None).unwrap());
         let drawn = |frames: &[Mat4]| {
             let mut renderer = Renderer::new(gpu.clone(), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
@@ -1232,8 +1237,7 @@ mod tests {
         let mut skinned = model.skinned().unwrap();
         let pose = model.rest();
         let changed = skinned.morph(&pose.weights);
-        let worlds = model.worlds(&pose);
-        let placement = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).placement(&model, &worlds, crate::FLOOR);
+        let (worlds, placement) = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).stand(&model, &mut model.rest(), crate::FLOOR);
         let eyes = [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)].map(|eye| eye_projection(eye, 0.2, 0.2));
         let gpu = Rc::new(Gpu::new(None).unwrap());
         let made = 32;
@@ -1415,7 +1419,7 @@ mod tests {
         let worlds = model.worlds(&model.rest());
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-        appearance.update(&skinned, &worlds, fit.placement(&model, &worlds, crate::FLOOR), &changed);
+        appearance.update(&skinned, &worlds, fit.stand(&model, &mut model.rest(), crate::FLOOR).1, &changed);
         let eyes = [-0.032, 0.032].map(|x| eye_projection(Vec3::new(x, 0.0, 0.4), 0.2, 0.2));
         renderer.render(&appearance, eyes, Mat4::IDENTITY, 64).unwrap();
         let full = renderer.read().unwrap();
@@ -2666,7 +2670,7 @@ mod tests {
             let skinned = model.skinned().unwrap();
             let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
             let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-            let placement = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).placement(&model, &model.worlds(&model.rest()), crate::FLOOR);
+            let (_, placement) = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).stand(&model, &mut model.rest(), crate::FLOOR);
             let mut render = |appearance: &mut Appearance| {
                 appearance.update(&skinned, &model.worlds(&model.rest()), placement, &[]);
                 renderer.render(appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 64).unwrap();
@@ -2980,10 +2984,10 @@ mod tests {
         let mut centre = |model: &Model, appearance: &mut Option<Appearance>| {
             let skinned = model.skinned().unwrap();
             let fit = crate::vrm::Fit::new(model, &skinned, crate::HEIGHT);
-            let worlds = model.worlds(&model.rest());
+            let (worlds, placement) = fit.stand(model, &mut model.rest(), crate::FLOOR);
             let loaded = renderer.appearance(model, &skinned).unwrap();
             let shown = appearance.insert(loaded);
-            shown.update(&skinned, &worlds, fit.placement(model, &worlds, crate::FLOOR), &[]);
+            shown.update(&skinned, &worlds, placement, &[]);
             renderer.render(shown, eyes, Mat4::IDENTITY, 32).unwrap();
             pixel(&renderer.read().unwrap(), 64, 16, 16)
         };
@@ -3028,8 +3032,7 @@ mod tests {
         model.express(&mut pose, "blink", 1.0);
         let eyes = [eye_projection(Vec3::from(golden.eye), golden.quad / 2.0, golden.quad / 2.0), None];
         let pixels = draw_at(model, &pose, [golden.size; 2], eyes, Vec3::ZERO, golden.height, golden.floor);
-        let row = (golden.size * 8) as usize;
-        pixels.chunks_exact(row).flat_map(|line| &line[..row / 2]).copied().collect()
+        left_eye(&pixels, golden.size)
     }
 
     /// A recorded transcript, through the overlay's driver and the real classifier, to the figure on screen.
@@ -3064,8 +3067,7 @@ mod tests {
             let humanoid = animator.humanoid(&standing, model.rest_hips());
             let pose = model.pose(&humanoid);
             let pixels = draw_at(&model, &pose, [golden.size; 2], eyes, Vec3::ZERO, golden.height, golden.floor);
-            let row = (golden.size * 8) as usize;
-            (humanoid.rotations.get("rightUpperArm"), pixels.chunks_exact(row).flat_map(|line| &line[..row / 2]).copied().collect::<Vec<u8>>())
+            (humanoid.rotations.get("rightUpperArm"), left_eye(&pixels, golden.size))
         };
         let (arm, waving) = frame(true, 1.0);
         let (_, idle) = frame(false, 1.0);

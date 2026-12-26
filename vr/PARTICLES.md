@@ -110,7 +110,7 @@ speed limit included but without the velocity curves and noise, so a death burst
 takes its slots before new births do. Last, each running system owes the births of its
 rate over time, of its rate over the distance its emitter moved and of the bursts its
 cycle reached, a wrapping loop first firing what its old cycle left; what it owes is
-capped at its `max`. Births, those at a parent particle's death aside, take at most 500 µs of the step for the whole avatar, and
+capped at its `max`. Births, those at a parent particle's death aside, are at most 1000 a step for the whole avatar, and
 those past it wait for the next step. A birth takes the first free slot of the 16 past
 the last one taken; where none is free the system's remaining births that step are
 dropped, as a full system's are. A death burst gives at most its child's `max`. Each
@@ -135,7 +135,7 @@ billboard. The frame budget's density scaling counts them with the figure.
 Synthetic tests cover the parser's defaults, clamps, refusals, colour conversion,
 sub-emitter cycles and slot and index caps; burst, rate and distance emission counts,
 a negative rate owing nothing, and huge values staying finite; births waiting on the
-time budget; a loop's wrap; birth and death sub-emitters, a death burst held to its
+step's share; a loop's wrap; birth and death sub-emitters, a death burst held to its
 child's `max`, and a followed parent's speed limit; an emitter scaled to nothing; a
 system's clock starting again under a steady emitter; the core's evaluator setting and
 switching systems; the life-curve rows; and an offscreen render of an opaque billboard, an additive billboard, a cutout

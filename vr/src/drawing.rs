@@ -13,6 +13,8 @@ use crate::vrm::{Alpha, Cull, Material, Model, OutlineWidth, Skinned};
 pub const PAGE_HEIGHT: f32 = 2.7;
 /// The widest anisotropic filtering the avatar's textures take: on the Frame 16x cost about 0.3 ms a frame more than 4x.
 pub const ANISOTROPY: f32 = 4.0;
+/// Samples a pixel.
+pub const SAMPLES: u32 = 4;
 
 /// A WGSL shader parsed and validated once, compiled for each set of override constants it is used with.
 pub struct Shader {

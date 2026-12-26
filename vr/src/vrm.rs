@@ -1498,6 +1498,11 @@ impl Model {
         Some([self.humanoid.get("leftFoot")?, self.humanoid.get("rightFoot")?].map(|node| worlds[node].w_axis.truncate()))
     }
 
+    /// The place between the feet, as high as the lower one.
+    fn between_feet(&self, worlds: &[Mat4]) -> Option<Vec3> {
+        self.feet(worlds).map(|[left, right]| ((left + right) / 2.0).with_y(left.y.min(right.y)))
+    }
+
     /// Where each named humanoid bone of the file stands at `worlds`, in its name's order.
     pub fn humanoid_points(&self, worlds: &[Mat4], names: &[&'static str]) -> Vec<(&'static str, Vec3)> {
         names.iter().filter_map(|&name| Some((name, worlds[self.humanoid.get(name)?].w_axis.truncate()))).collect()
@@ -1720,7 +1725,8 @@ fn skin(vertex: &Vertex, palette: &[Mat4]) -> Vec3 {
 
 pub struct Fit {
     pub scale: f32,
-    pub ankle: f32,
+    /// Between the feet at rest, as high as the lower one, in model space.
+    feet: Vec3,
 }
 
 impl Fit {
@@ -1730,21 +1736,20 @@ impl Fit {
         let worlds = model.worlds(&pose);
         let points = skinned.positions(&skinned.palette(&worlds, Mat4::IDENTITY), &hidden);
         let (_, high) = bounds(&points);
-        let feet = model.feet(&worlds).map_or(0.0, |feet| feet[0].y.min(feet[1].y));
         // The model's origin is where it stands, as VRChat and VRM both put it; what hangs below, such as a heel or hoof, sinks into the floor.
-        Fit { scale: if high.y > 0.0 { height / high.y } else { 1.0 }, ankle: feet }
+        Fit { scale: if high.y > 0.0 { height / high.y } else { 1.0 }, feet: model.between_feet(&worlds).unwrap_or_default() }
     }
 
-    pub fn placement(&self, model: &Model, worlds: &[Mat4], floor: f32) -> Mat4 {
-        let scale = Mat4::from_scale(Vec3::splat(self.scale));
-        let shift = match model.feet(worlds) {
-            Some(feet) => {
-                let [left, right] = feet.map(|foot| scale.transform_point3(foot));
-                Vec3::new(-(left.x + right.x) / 2.0, floor + self.ankle * self.scale - left.y.min(right.y), -(left.z + right.z) / 2.0)
-            }
-            None => Vec3::new(0.0, floor, 0.0),
-        };
-        Mat4::from_translation(shift) * scale
+    /// Moves the hips of `pose` so that the feet stand where the rest pose stood them: what the figure's root carries stays
+    /// about the feet, as in VRChat, however the pose sways. Returns its nodes' transforms and the body's, which stands it on a
+    /// floor at height `floor`, its feet about the origin.
+    pub fn stand(&self, model: &Model, pose: &mut Pose, floor: f32) -> (Vec<Mat4>, Mat4) {
+        let body = Mat4::from_translation(Vec3::new(-self.feet.x * self.scale, floor, -self.feet.z * self.scale)) * Mat4::from_scale(Vec3::splat(self.scale));
+        let worlds = model.worlds(pose);
+        let (Some(hips), Some(feet)) = (model.humanoid.at(Bone::HIPS), model.between_feet(&worlds)) else { return (worlds, body) };
+        let parent = model.nodes[hips].parent.map_or(Mat4::IDENTITY, |parent| worlds[parent]);
+        pose.translations[hips] += parent.inverse().transform_vector3(self.feet - feet);
+        (model.worlds(pose), body)
     }
 }
 
@@ -2175,8 +2180,7 @@ pub mod tests {
             let model = Model::parse(&figure(version)).unwrap();
             let skinned = model.skinned().unwrap();
             let fit = Fit::new(&model, &skinned, 0.3);
-            let worlds = model.worlds(&model.rest());
-            let placement = fit.placement(&model, &worlds, -0.17);
+            let (worlds, placement) = fit.stand(&model, &mut model.rest(), -0.17);
             let (low, high) = bounds(&skinned.positions(&skinned.palette(&worlds, placement), &HashSet::new()));
             assert!((low.y + 0.17).abs() < 1e-5 && (high.y - 0.13).abs() < 1e-5, "{low} {high}");
             let vertex = &skinned.vertices[0];
@@ -2194,26 +2198,28 @@ pub mod tests {
         let model = Model::parse(&builder.glb()).unwrap();
         let fit = Fit::new(&model, &model.skinned().unwrap(), 0.3);
         assert!((fit.scale - 0.2).abs() < 1e-6, "sized from the floor to the top: {}", fit.scale);
-        let placement = fit.placement(&model, &model.worlds(&model.rest()), -0.17);
+        let (_, placement) = fit.stand(&model, &mut model.rest(), -0.17);
         assert!((placement.transform_point3(Vec3::ZERO).y + 0.17).abs() < 1e-6, "the origin is on the floor");
     }
 
     #[test]
     fn feet_are_planted_where_the_rest_pose_stood_them() {
-        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "hips": { "node": 1 }, "leftFoot": { "node": 2 }, "rightFoot": { "node": 3 } } } } }));
+        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "hips": { "node": 2 }, "leftFoot": { "node": 3 }, "rightFoot": { "node": 4 } } } } }));
         let position = builder.accessor("VEC3", &[-0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.0]);
-        builder.set("nodes", serde_json::json!([{ "children": [1], "mesh": 0 }, { "translation": [0.0, 0.5, 0.0], "children": [2, 3] }, { "translation": [-0.1, -0.4, 0.0] }, { "translation": [0.1, -0.4, 0.0] }]));
+        builder.set("nodes", serde_json::json!([{ "children": [1], "mesh": 0 }, { "translation": [0.05, 0.0, 0.1], "rotation": [0.0, 0.6, 0.0, 0.8], "children": [2] }, { "translation": [0.0, 0.5, 0.0], "children": [3, 4] }, { "translation": [-0.1, -0.4, 0.06] }, { "translation": [0.1, -0.4, 0.0] }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
         let model = Model::parse(&builder.glb()).unwrap();
         let skinned = model.skinned().unwrap();
-        let fit = Fit::new(&model, &skinned, 1.0);
-        assert!((fit.ankle - 0.1).abs() < 1e-6);
+        let fit = Fit::new(&model, &skinned, 2.0);
+        assert!((fit.feet.y - 0.1).abs() < 1e-6);
         let mut lifted = model.pose(&Humanoid { rotations: Bones::default(), hips: Some(Vec3::new(0.3, 0.8, 0.2)) });
-        lifted.rotations[1] = Quat::from_rotation_z(0.2);
-        let worlds = model.worlds(&lifted);
-        let feet = model.feet(&worlds).unwrap().map(|foot| fit.placement(&model, &worlds, -0.5).transform_point3(foot));
+        lifted.rotations[2] = Quat::from_rotation_z(0.2);
+        let (worlds, body) = fit.stand(&model, &mut lifted, -0.5);
+        assert_eq!(worlds[0], Mat4::IDENTITY, "the root stays");
+        assert_eq!(worlds, model.worlds(&lifted), "the pose is the one that stands");
+        let feet = model.feet(&worlds).unwrap().map(|foot| body.transform_point3(foot));
         assert!(((feet[0].x + feet[1].x) / 2.0).abs() < 1e-5 && ((feet[0].z + feet[1].z) / 2.0).abs() < 1e-5, "the feet are centred: {feet:?}");
-        assert!((feet[0].y.min(feet[1].y) - (-0.5 + 0.1)).abs() < 1e-5, "the lower foot stands at its ankle height: {feet:?}");
+        assert!((feet[0].y.min(feet[1].y) - (-0.5 + 0.2)).abs() < 1e-5, "the lower foot stands at its ankle height: {feet:?}");
     }
 
     #[test]

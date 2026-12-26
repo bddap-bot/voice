@@ -185,10 +185,10 @@ fn film(renderer: &mut Renderer, path: &str, clip: &Clip, at: f32, angle: f32, o
     let mut panels = Vec::new();
     for (view, window, centre) in VIEWS {
         for spread in [0.0, angle] {
-            let pose = model.pose_spread(&humanoid, spread);
+            let mut pose = model.pose_spread(&humanoid, spread);
             let changed = skinned.morph(&pose.weights);
-            let worlds = model.worlds(&pose);
-            let placed = Mat4::from_translation(Vec3::new(0.0, -centre, 0.0)) * Mat4::from_quat(Quat::from_rotation_y(view)) * fit.placement(&model, &worlds, 0.0);
+            let (worlds, body) = fit.stand(&model, &mut pose, 0.0);
+            let placed = Mat4::from_translation(Vec3::new(0.0, -centre, 0.0)) * Mat4::from_quat(Quat::from_rotation_y(view)) * body;
             appearance.update(&skinned, &worlds, placed, &changed);
             renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), window / 2.0, window / 2.0), None], Mat4::IDENTITY, renderer.eye[0])?;
             panels.push(crate::wear::eye(&renderer.read()?, TEXELS));

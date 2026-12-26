@@ -917,7 +917,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
 
 fn mixed(color: vec3<f32>, coverage: f32) -> vec4<f32> {
     let alpha = select(1.0, coverage, materials[drawn()].blend > 0.5);
-    return vec4<f32>(displayed(color) * select(1.0, alpha, looks[drawn()].premultiplied != 0u), alpha);
+    return vec4<f32>(color * select(1.0, alpha, looks[drawn()].premultiplied != 0u), alpha);
 }
 
 // An outline's `color` as its hue, saturation, value and gamma settings leave it.

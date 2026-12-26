@@ -16,6 +16,3 @@ fn drawn_eye() -> u32 { return draw.eye; }
 fn joint(at: u32) -> mat4x4<f32> { return palette[at]; }
 fn audio_link_sent() -> bool { return audio_link.sent != 0u; }
 fn audio_link_texel(at: u32) -> f32 { return audio_link.texels[at]; }
-
-// The image drawn to encodes what it is given.
-fn displayed(color: vec3<f32>) -> vec3<f32> { return color; }

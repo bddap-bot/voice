@@ -24,23 +24,6 @@ pub const FINGERTIP: &str = "right fingertip";
 /// rest.
 pub const MAX_STEP: f32 = 0.1;
 
-/// The time since some moment that stays the same.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn clock() -> std::time::Duration {
-    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
-    START.elapsed()
-}
-
-#[cfg(target_arch = "wasm32")]
-pub fn clock() -> std::time::Duration {
-    #[link(wasm_import_module = "page")]
-    extern "C" {
-        /// Milliseconds.
-        fn now() -> f64;
-    }
-    std::time::Duration::from_secs_f64(unsafe { now() } / 1e3)
-}
-
 pub struct Mover {
     pub model: Model,
     pub skinned: Skinned,
@@ -148,8 +131,7 @@ impl Mover {
     pub fn step(&mut self, elapsed: f32, acting: &Acting, place: impl FnOnce(Option<[Vec3; 2]>) -> Mat4, head: Vec3, hands: &[Hand], aim: impl FnOnce(&Model, &mut Pose, Mat4) -> Option<Aimed>, hidden: &mut HashSet<usize>) -> (Vec<Mat4>, Mat4) {
         let delta = elapsed.min(MAX_STEP);
         let mut pose = self.model.pose(&acting.humanoid);
-        let mut worlds = self.model.worlds(&pose);
-        let fitted = self.fit.placement(&self.model, &worlds, 0.0);
+        let (mut worlds, fitted) = self.fit.stand(&self.model, &mut pose, 0.0);
         let feet = self.model.feet(&worlds).map(|feet| feet.map(|foot| fitted.transform_point3(foot)));
         let body = place(feet) * fitted;
         let to_model = body.inverse();

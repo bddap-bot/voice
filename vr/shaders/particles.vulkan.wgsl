@@ -4,6 +4,3 @@ var<push_constant> draw: Draw;
 
 fn drawn_system() -> System { return systems[draw.system]; }
 fn curve(at: u32) -> vec4<f32> { return curves[at]; }
-
-// The image drawn to encodes what it is given.
-fn displayed(color: vec3<f32>) -> vec3<f32> { return color; }

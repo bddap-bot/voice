@@ -1,0 +1,183 @@
+// Checks that the page draws a figure as the overlay does: both step it by the same frames and draw the last one, seen from
+// where the page's camera stands.
+//
+// usage: picture-parity.mjs [--out DIRECTORY] [FIGURE...]
+//
+// Without FIGURE it takes the golden figure, stood on a slab its root carries, and avatar-core's fixtures. The page is the one
+// `npm run build` left in docs/; the overlay is the binary $VOICE_VR names, else the one vr/default.nix builds. DIRECTORY
+// takes both drawings of each figure, premultiplied RGBA with the top row first.
+//
+// For each figure it prints how far the two drawings part, as `apart` counts, and for the slab how many pixels to the side of
+// the feet each draws it.
+import { execFileSync } from 'node:child_process';
+import { createReadStream } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { build } from 'esbuild';
+import { SWIFTSHADER, launchChromium, openPage } from './chromium.mjs';
+import { built, fixture, overlay } from '../test/avatar-core.js';
+
+const SIZE = 512;
+// The idle sways the hips furthest to the side here, which is where ground hung from a moved root lies furthest aside.
+const FRAMES = 60;
+const SEED = 0.4;
+// The most a figure's drawings may part by, as `apart` counts, and how many pixels to a side the ground may lie.
+const [MEAN, FAR, ASIDE] = [0.5, 0.01, 2];
+const args = process.argv.slice(2);
+const out = args[0] === '--out' ? args.splice(0, 2)[1] : null;
+const here = (name) => new URL(`../${name}`, import.meta.url).pathname;
+const voice = overlay();
+// The rasteriser Chromium draws with too, so that what parts is the renderers and not two drivers' coverage and filtering.
+const swiftshader = `${built('<nixpkgs>', '-A', 'swiftshader')}/share/vulkan/icd.d/vk_swiftshader_icd.json`;
+const idle = await readFile(here('vr/golden/idle.json'), 'utf8');
+const scratch = await mkdtemp(path.join(tmpdir(), 'picture-parity-'));
+const grounded = path.join(scratch, 'grounded.vrm');
+await writeFile(grounded, ground(await readFile(here('vr/golden/figure.vrm'))));
+const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic'].map(fixture)];
+
+// `figure`, a VRM file, with a green slab laid on the floor about its root, the file's first node.
+function ground(figure) {
+  const length = figure.readUInt32LE(12);
+  const json = JSON.parse(figure.toString('utf8', 20, 20 + length));
+  const binary = figure.subarray(28 + length);
+  const [half, up] = [[0.5, 0.01, 0.3], [0, 1, 0]];
+  const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, z]) => [x * half[0], half[1], -z * half[2]]);
+  const added = Buffer.concat([new Float32Array([...corners, ...corners.map(() => up)].flat()), new Uint32Array([0, 1, 2, 0, 2, 3])].map(({ buffer }) => Buffer.from(buffer)));
+  const buffer = json.buffers[0];
+  const start = binary.length;
+  const view = json.bufferViews.push(...[[0, 48], [48, 48], [96, 24]].map(([from, byteLength]) => ({ buffer: 0, byteOffset: start + from, byteLength }))) - 3;
+  const [low, high] = [[-half[0], half[1], -half[2]], half];
+  const accessor = json.accessors.push({ bufferView: view, componentType: 5126, count: 4, type: 'VEC3', min: low, max: high }, { bufferView: view + 1, componentType: 5126, count: 4, type: 'VEC3' }, { bufferView: view + 2, componentType: 5125, count: 6, type: 'SCALAR' }) - 3;
+  const green = [0, 1, 0];
+  const material = json.materials.push({ name: 'ground', pbrMetallicRoughness: { baseColorFactor: [...green, 1] }, extensions: { VRMC_materials_mtoon: { specVersion: '1.0', shadeColorFactor: green } } }) - 1;
+  const mesh = json.meshes.push({ primitives: [{ attributes: { POSITION: accessor, NORMAL: accessor + 1 }, indices: accessor + 2, material }] }) - 1;
+  json.nodes[0].children.push(json.nodes.push({ name: 'Ground', mesh }) - 1);
+  buffer.byteLength = start + added.length;
+  const text = Buffer.from(JSON.stringify(json));
+  const words = Buffer.concat([text, Buffer.alloc((4 - text.length % 4) % 4, 0x20)]);
+  const chunk = (kind, bytes) => { const head = Buffer.alloc(8); head.writeUInt32LE(bytes.length); head.write(kind, 4, 'latin1'); return [head, bytes]; };
+  const body = Buffer.concat([...chunk('JSON', words), ...chunk('BIN\0', Buffer.concat([binary, added]))]);
+  const head = Buffer.from(figure.subarray(0, 12));
+  head.writeUInt32LE(12 + body.length, 8);
+  return Buffer.concat([head, body]);
+}
+
+// How many pixels to the right of the figure's feet, which the camera faces, the middle of the slab is drawn.
+function slabAside(pixels) {
+  let [left, right] = [SIZE, 0];
+  for (let at = 0; at < pixels.length; at += 4) {
+    if (pixels[at + 1] < 2 * Math.max(pixels[at], pixels[at + 2], 40)) continue;
+    const x = at / 4 % SIZE;
+    left = Math.min(left, x);
+    right = Math.max(right, x + 1);
+  }
+  if (left > right) throw new Error('no ground is drawn');
+  return (left + right - SIZE) / 2;
+}
+
+const { outputFiles: [{ contents: script }] } = await build({
+  stdin: {
+    resolveDir: here('scripts'),
+    contents: `
+      import { Figure } from '../src/figure.js';
+      import { Picture } from '../src/picture.js';
+      import { viewFrom } from '../src/puppet.js';
+      const words = (bytes) => { let text = ''; for (let at = 0; at < bytes.length; at += 32768) text += String.fromCharCode(...bytes.subarray(at, at + 32768)); return btoa(text); };
+      export const drawn = async (index, size, frames, seed, idle) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = size;
+        const module = await WebAssembly.compileStreaming(fetch('/figure.wasm'));
+        const figure = await Figure.load(module, await (await fetch('/figures/' + index)).arrayBuffer());
+        const picture = new Picture(canvas);
+        picture.dress(figure);
+        figure.learn([{ action: 'idle', bytes: new TextEncoder().encode(idle) }], seed);
+        const top = 0.05 * Math.tan(14 * Math.PI / 180);
+        const view = viewFrom([0, 1.25, 6.4], { left: -top, right: top, bottom: -top, top }, 0.05, 30);
+        const row = figure.row({ elapsed: 1 / 60, look: [0, 1.25, 6.4] });
+        const { gl } = picture;
+        // Each frame uploads only what moved, so all are drawn, and only the last needs its pixels.
+        gl.enable(gl.RASTERIZER_DISCARD);
+        for (let frame = 1; frame <= frames; frame++) {
+          figure.step(row);
+          if (frame === frames) gl.disable(gl.RASTERIZER_DISCARD);
+          picture.draw(view);
+        }
+        const pixels = new Uint8Array(size * size * 4);
+        gl.readPixels(0, 0, size, size, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+        return { view, row: [...row], pixels: words(pixels), error: gl.getError() };
+      };`,
+  },
+  bundle: true, format: 'esm', write: false, logLevel: 'error',
+});
+
+const server = createServer((request, response) => {
+  const figure = request.url.match(/^\/figures\/(\d+)$/);
+  const type = { '.js': 'text/javascript', '.wasm': 'application/wasm' }[path.extname(request.url)] ?? 'text/html';
+  response.setHeader('content-type', figure ? 'application/octet-stream' : type);
+  if (request.url === '/') response.end('<!doctype html>');
+  else if (request.url === '/parity.js') response.end(script);
+  else if (figure) createReadStream(files[figure[1]]).pipe(response);
+  else if (['/figure.wasm', '/figure-worker.js'].includes(request.url)) createReadStream(here(`docs${request.url}`)).pipe(response);
+  else response.writeHead(404).end();
+});
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+// How far the page's drawing is from the overlay's over the pixels either covers: `mean`, a channel's difference of 255, and
+// `far`, the share of the pixels a channel of which differs by more than 16. A pixel is held to the nearest its channel comes
+// within one pixel around it, since a rounding decides which samples an edge covers.
+function apart(page, native) {
+  let [covered, sum, far] = [0, 0, 0];
+  for (let y = 1; y < SIZE - 1; y++) for (let x = 1; x < SIZE - 1; x++) {
+    const at = 4 * (y * SIZE + x);
+    if (!native[at + 3] && !page[at + 3]) continue;
+    covered++;
+    let most = 0;
+    for (let channel = at; channel < at + 4; channel++) {
+      let [low, high] = [255, 0];
+      for (const row of [-4 * SIZE, 0, 4 * SIZE]) for (const column of [-4, 0, 4]) {
+        const value = native[channel + row + column];
+        low = Math.min(low, value);
+        high = Math.max(high, value);
+      }
+      const off = Math.max(low - page[channel], page[channel] - high, 0);
+      sum += off / 4;
+      most = Math.max(most, off);
+    }
+    far += most > 16;
+  }
+  if (!covered) throw new Error('nothing is drawn');
+  return { covered, mean: sum / covered, far: far / covered };
+}
+
+const flipped = (pixels) => Buffer.concat(Array.from({ length: SIZE }, (_, row) => pixels.subarray((SIZE - 1 - row) * SIZE * 4, (SIZE - row) * SIZE * 4)));
+if (out) await mkdir(out, { recursive: true });
+const chrome = await launchChromium({ args: ['--headless=new', '--no-sandbox', ...SWIFTSHADER] });
+let failed = false;
+try {
+  for (const [index, file] of files.entries()) {
+    const { evaluate, call } = await openPage(chrome.devtools.call);
+    await call('Page.navigate', { url: `http://127.0.0.1:${server.address().port}/` });
+    const { view, row, pixels, error } = await evaluate(`import('/parity.js').then(({ drawn }) => drawn(${index}, ${SIZE}, ${FRAMES}, ${SEED}, ${JSON.stringify(idle)}))`);
+    await call('Page.close');
+    if (error) throw new Error(`${index}: WebGL error ${error}`);
+    const page = flipped(Buffer.from(pixels, 'base64'));
+    const at = path.join(scratch, String(index));
+    await writeFile(`${at}.rows`, Buffer.concat(Array(FRAMES).fill(Buffer.from(new Float32Array(row).buffer))));
+    await writeFile(`${at}.json`, JSON.stringify({ clips: { idle: JSON.parse(idle) }, seed: SEED, cues: [], picture: { size: SIZE, view, path: `${at}.rgba` } }));
+    execFileSync(voice, ['poses', file, `${at}.rows`, `${at}.json`, `${at}.poses`], { stdio: 'pipe', env: { ...process.env, VK_ICD_FILENAMES: swiftshader } });
+    const native = await readFile(`${at}.rgba`);
+    const { covered, mean, far } = apart(page, native);
+    const parted = mean > MEAN || far > FAR;
+    const aside = file === grounded ? [page, native].map(slabAside) : undefined;
+    failed ||= parted || aside?.some((pixels) => Math.abs(pixels) > ASIDE);
+    console.log(JSON.stringify({ figure: index + 1, covered, mean: Number(mean.toFixed(3)), far: Number(far.toFixed(4)), aside }));
+    if (out) for (const [name, image] of [['page', page], ['overlay', native]]) await writeFile(path.join(out, `${index + 1}-${name}.rgba`), image);
+  }
+} finally {
+  await chrome.close();
+  server.close();
+  await rm(scratch, { recursive: true });
+}
+if (failed) { console.error('the page and the overlay draw a figure apart, or the ground from under its feet'); process.exit(1); }

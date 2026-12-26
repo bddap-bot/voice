@@ -546,7 +546,7 @@ test('a figure replaced, refused halfway or cleared leaves nothing of itself on 
 import { PuppetRuntime } from '/puppet.js';
 const { prototype } = WebGL2RenderingContext;
 const live = new Set();
-for (const kind of ['Texture', 'Buffer', 'VertexArray', 'Program', 'Shader', 'Sampler']) {
+for (const kind of ['Texture', 'Buffer', 'VertexArray', 'Program', 'Shader', 'Sampler', 'Framebuffer', 'Renderbuffer']) {
   const [create, remove] = [prototype['create' + kind], prototype['delete' + kind]];
   prototype['create' + kind] = function (...given) { const made = create.apply(this, given); live.add(made); return made; };
   prototype['delete' + kind] = function (made) { live.delete(made); return remove.call(this, made); };

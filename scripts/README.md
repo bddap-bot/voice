@@ -19,7 +19,7 @@
 - `layout --private` shows a deployed server's figures, with a credential from `voice-web token`, the server's own command. `dismissals` reads real conversations. Keep the files of both outside the repository.
 - `dismissals --recorded` takes a list of `{ name, standing, turns: [{ say, reply, at }], dismissal: { say, reply, at } }`, `at` in milliseconds from the start and `standing` the instructions sent with each reply.
 
-`node scripts/pose-parity.mjs` fails if the page and the overlay pose a figure differently. `node test/action-evaluation.js` scores the choice of gestures and moods.
+`node scripts/pose-parity.mjs` fails if the page and the overlay pose a figure differently, and `node scripts/picture-parity.mjs` if they draw it differently. `node test/action-evaluation.js` scores the choice of gestures and moods.
 
 `jq -rn -f scripts/avatar-load.jq otlp-voice.jsonl*` prints how long each stage of loading a figure took, by kind of device, from the OTLP JSON a collector wrote.
 

@@ -12,11 +12,22 @@ const PARTICLE_IMAGE = 2;
 // Where each block is bound.
 const SLOTS = { [FRAME]: 0, [DRAW]: 1, [MATERIAL]: 2, [LOOK]: 3, [SYSTEM]: 2 };
 const ALIGNED = 256;
+// The figure is blended and resolved in linear light in an image of its own, as the overlay's is, since a canvas blends the
+// sRGB it holds.
+const SHOW = [`#version 300 es
+void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }`, `#version 300 es
+precision highp float;
+uniform highp sampler2D image;
+out vec4 shown;
+void main() {
+  vec4 light = texelFetch(image, ivec2(gl_FragCoord.xy), 0);
+  shown = vec4(mix(1.055 * pow(light.rgb, vec3(1.0 / 2.4)) - 0.055, light.rgb * 12.92, lessThanEqual(light.rgb, vec3(0.0031308))), light.a);
+}`];
 
 export class Picture {
   held = [];
   constructor(canvas) {
-    const gl = canvas.getContext('webgl2', { alpha: true, antialias: true, depth: true, stencil: false });
+    const gl = canvas.getContext('webgl2', { alpha: true, antialias: false, depth: false, stencil: false });
     if (!gl) throw new Error('WebGL 2 is unavailable');
     this.gl = gl;
     canvas.addEventListener('webglcontextlost', (event) => {
@@ -32,16 +43,55 @@ export class Picture {
   }
   begin() {
     const { gl } = this;
-    const sampler = (wrap) => {
-      const made = gl.createSampler();
-      for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, wrap], [gl.TEXTURE_WRAP_T, wrap]]) gl.samplerParameteri(made, name, value);
-      return made;
-    };
-    this.repeat = sampler(gl.REPEAT);
-    this.edge = sampler(gl.CLAMP_TO_EDGE);
     // Which face of the hull a draw is: the figure's own, then its outline's.
     this.draws = this.uniforms(new Uint32Array(2 * ALIGNED / 4).fill(1, ALIGNED / 4 + 1, ALIGNED / 4 + 2));
+    this.showing = this.program(...SHOW);
+    this.images = null;
     this.held = [];
+  }
+  // What the figure is drawn in, as large as the canvas: `drawn` with `samples` a pixel, and `resolved` of one.
+  targets(samples) {
+    const { gl } = this;
+    const [width, height] = [gl.drawingBufferWidth, gl.drawingBufferHeight];
+    if (this.images?.width === width && this.images.height === height) return this.images;
+    this.freeTargets();
+    const held = [];
+    this.images = { width, height, held };
+    const drawn = this.hold('Framebuffer', held);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
+    for (const [attachment, format] of [[gl.COLOR_ATTACHMENT0, gl.SRGB8_ALPHA8], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT32F]]) {
+      const buffer = this.hold('Renderbuffer', held);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+      gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, attachment, gl.RENDERBUFFER, buffer);
+    }
+    const image = this.hold('Texture', held);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, image);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.SRGB8_ALPHA8, width, height);
+    const resolved = this.hold('Framebuffer', held);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, resolved);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image, 0);
+    return Object.assign(this.images, { drawn, resolved, image });
+  }
+  freeTargets() {
+    this.free(this.images?.held ?? []);
+    this.images = null;
+  }
+  present({ width, height, drawn, resolved, image }) {
+    const { gl } = this;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, resolved);
+    gl.colorMask(true, true, true, true);
+    gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (const each of [gl.DEPTH_TEST, gl.CULL_FACE, gl.BLEND]) gl.disable(each);
+    gl.useProgram(this.showing);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, image);
+    gl.bindSampler(0, null);
+    gl.bindVertexArray(null);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
   buffer(target, data, usage) {
     const { gl } = this;
@@ -103,6 +153,14 @@ export class Picture {
     else gl.generateMipmap(target);
     return { target, made };
   }
+  sampler(wrap, anisotropy) {
+    const { gl } = this;
+    const made = this.hold('Sampler');
+    for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, wrap], [gl.TEXTURE_WRAP_T, wrap]]) gl.samplerParameteri(made, name, value);
+    const filter = gl.getExtension('EXT_texture_filter_anisotropic');
+    if (filter) gl.samplerParameterf(made, filter.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(anisotropy, gl.getParameter(filter.MAX_TEXTURE_MAX_ANISOTROPY_EXT)));
+    return made;
+  }
   // A texture of whole floats read texel by texel.
   floats(width) {
     const { gl } = this;
@@ -149,6 +207,9 @@ export class Picture {
       uniforms: this.uniforms(made.materials),
       frame: this.uniforms(ALIGNED),
       palette: this.floats(made.palette_width),
+      samples: made.samples,
+      repeat: this.sampler(gl.REPEAT, made.anisotropy),
+      edge: this.sampler(gl.CLAMP_TO_EDGE, made.anisotropy),
     };
     dressed.shape = this.hold('VertexArray');
     gl.bindVertexArray(dressed.shape);
@@ -188,13 +249,14 @@ export class Picture {
     const { gl } = this;
     this.dressed = null;
     this.free(this.held.splice(0));
+    this.freeTargets();
     gl.colorMask(true, true, true, true);
     gl.clear(gl.COLOR_BUFFER_BIT);
   }
   // What the figure drawn holds on the GPU, so that it can all be let go.
-  hold(kind) {
+  hold(kind, held = this.held) {
     const made = this.gl[`create${kind}`]();
-    this.held.push([kind, made]);
+    held.push([kind, made]);
     return made;
   }
   free(held) {
@@ -214,12 +276,12 @@ export class Picture {
     if (pipeline.blend) gl.blendFuncSeparate(...pipeline.blend);
   }
   read(units, textures) {
-    const { gl } = this;
+    const { gl, dressed } = this;
     units.forEach(({ binding, edge }, unit) => {
       const { target, made, width } = textures(binding);
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(target, made);
-      gl.bindSampler(unit, width ? null : edge ? this.edge : this.repeat);
+      gl.bindSampler(unit, width ? null : edge ? dressed.edge : dressed.repeat);
     });
   }
   // Draws the figure as its last step left it, seen by `view` as `Figure.shown` takes it.
@@ -238,7 +300,9 @@ export class Picture {
       gl.bufferSubData(gl.ARRAY_BUFFER, shown.verticesFrom, shown.vertices);
     }
 
-    gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+    const images = this.targets(dressed.samples);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, images.drawn);
+    gl.viewport(0, 0, images.width, images.height);
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.colorMask(true, true, true, true);
@@ -262,6 +326,7 @@ export class Picture {
       worn = material;
     }
     if (dressed.particles) this.drawParticles(dressed, shown, before);
+    this.present(images);
   }
   drawParticles({ particles, pipelines, pictures }, shown, before) {
     const { gl } = this;

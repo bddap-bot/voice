@@ -1057,11 +1057,11 @@ mod tests {
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let mut skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, HEIGHT);
-        let pose = model.pose(&model.standing());
+        let mut pose = model.pose(&model.standing());
         let changed = skinned.morph(&pose.weights);
-        let worlds = model.worlds(&pose);
+        let (worlds, fitted) = fit.stand(&model, &mut pose, 0.0);
         let size = tall / HEIGHT;
-        let body = glam::Mat4::from_scale(glam::Vec3::splat(size)) * fit.placement(&model, &worlds, 0.0);
+        let body = glam::Mat4::from_scale(glam::Vec3::splat(size)) * fitted;
         let eye = head.apply([-0.032, 0.0, 0.0]);
         let field = Pose { t: head.apply([0.0, 0.0, -1.0]), ..head };
         let draw = |window: &Pose, half: f32, texels: u32| {
@@ -1133,8 +1133,8 @@ mod tests {
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, HEIGHT);
-        let worlds = model.worlds(&model.pose(&model.standing()));
-        let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fit.placement(&model, &worlds, 0.0);
+        let (worlds, fitted) = fit.stand(&model, &mut model.pose(&model.standing()), 0.0);
+        let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fitted;
         let at = [0.3, 1.6, 2.0];
         let figure = facing([0.0, -FLOOR * 1.7 / HEIGHT, 0.0], at);
         let drawn = |yaw: f32, pitch: f32| {
@@ -1160,8 +1160,8 @@ mod tests {
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
         let skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, HEIGHT);
-        let worlds = model.worlds(&model.pose(&model.standing()));
-        let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fit.placement(&model, &worlds, 0.0);
+        let (worlds, fitted) = fit.stand(&model, &mut model.pose(&model.standing()), 0.0);
+        let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fitted;
         let head = pitched([0.0, 1.6, 3.0], 0.0);
         let eyes = [-0.032, 0.032].map(|x| head.apply([x, 0.0, 0.0]));
         let (quad, half) = grown_window(&skinned, &HashSet::new(), &worlds, body, &head, &eyes, FIELD);

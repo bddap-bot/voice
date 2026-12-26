@@ -21,7 +21,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { Figure } from '../src/figure.js';
-import { fixture } from '../test/avatar-core.js';
+import { fixture, overlay } from '../test/avatar-core.js';
 
 const FRAMES = 1500;
 const SEED = 0.4;
@@ -36,7 +36,7 @@ const CUES = [
   [600, { mood: 'pleased' }],
   [1300, { sit: true }], [1320, { sit: false }], [1330, { gesture: 'wave' }], [1340, { sit: true }],
 ];
-const overlay = process.env.VOICE_VR ?? `${execFileSync('nix-build', [new URL('../vr/default.nix', import.meta.url).pathname, '--no-out-link'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] }).trim()}/bin/voice-vr`;
+const voice = overlay();
 const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic'].map(fixture)];
 const scratch = await mkdtemp(path.join(tmpdir(), 'pose-parity-'));
 
@@ -167,7 +167,7 @@ for (const [index, file] of files.entries()) {
   const overlaid = async (steps, clips) => {
     await writeFile(`${at}.rows`, Buffer.concat(steps.map((row) => Buffer.from(row.buffer))));
     await writeFile(`${at}.json`, JSON.stringify({ clips, seed: SEED, cues: CUES }));
-    execFileSync(overlay, ['poses', file, `${at}.rows`, `${at}.json`, `${at}.poses`], { stdio: 'pipe' });
+    execFileSync(voice, ['poses', file, `${at}.rows`, `${at}.json`, `${at}.poses`], { stdio: 'pipe' });
     const bytes = await readFile(`${at}.poses`);
     const poses = new Float32Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length));
     if (poses.length !== rows.length * width) throw new Error(`${index}: the overlay wrote ${poses.length} values, the page ${rows.length * width}`);

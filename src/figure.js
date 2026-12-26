@@ -20,7 +20,7 @@ export class Figure {
   static async instance(module) {
     const figure = new Figure();
     const made = (at, length) => { figure.look = copied(figure.words(at, length), (from, size) => figure.bytes(from, size)); };
-    const { exports } = await WebAssembly.instantiate(module, { page: { made, now: () => performance.now() } });
+    const { exports } = await WebAssembly.instantiate(module, { page: { made } });
     figure.exports = exports;
     return figure;
   }

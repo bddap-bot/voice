@@ -39,8 +39,8 @@ const GRAVITY: Vec3 = Vec3::new(0.0, -9.81, 0.0);
 pub const UNBORN: f32 = -1e9;
 /// Unity's limit dampens speed past it by its share each thirtieth of a second.
 const DAMPEN_RATE: f32 = 30.0;
-/// The main thread's time each step gives an avatar's births; those past it wait for the next step, except those at a parent particle's death.
-const BIRTHS: std::time::Duration = std::time::Duration::from_micros(500);
+/// The births an avatar may have each step, which bound the main thread's time; those past them wait for the next step, except those at a parent particle's death.
+const BIRTHS: usize = 1000;
 /// The draw between a speed limit's two ends the shader and `Particles::position` both take, so they agree.
 const LIMIT_DRAW: f32 = 0.5;
 /// How many slots past a living one a birth looks for a free one, before it is dropped as a full system's is.
@@ -860,9 +860,9 @@ pub struct Particles {
     random: fastrand::Rng,
     /// The map from this world into the avatar's model space at the last step.
     to_model: Mat4,
-    /// The time a step's births may take, and when this step's first began: births alone spend it.
-    births: std::time::Duration,
-    births_from: Option<std::time::Duration>,
+    /// The births a step may have, and those this step has left.
+    births: usize,
+    births_left: usize,
     /// The system that births first this step.
     first: usize,
 }
@@ -892,7 +892,7 @@ impl Particles {
         for (run, &(on, enabled)) in systems.iter_mut().zip(&definition.bindings.rest) {
             (run.on, run.enabled) = (on, enabled);
         }
-        Particles { systems, bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_from: None, first: 0 }
+        Particles { systems, bindings: definition.bindings.clone(), random: fastrand::Rng::with_seed(0x5eed), to_model: Mat4::IDENTITY, births: BIRTHS, births_left: 0, first: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -942,7 +942,7 @@ impl Particles {
 
     /// Runs a step of `delta` seconds with the avatar's nodes at `worlds`, placed in the tracking space by `body`.
     pub fn step(&mut self, worlds: &[Mat4], body: Mat4, delta: f32) {
-        self.births_from = None;
+        self.births_left = self.births;
         let scale = body.x_axis.truncate().length();
         let into = Mat4::from_scale(Vec3::splat(1.0 / scale)) * body;
         self.to_model = into.inverse();
@@ -1016,18 +1016,16 @@ impl Particles {
         run.pending = left(run.pending, made);
     }
 
-    /// Calls `emit` up to `count` times while this step's births have time left: how many it made, or none where a
+    /// Calls `emit` up to `count` times while this step has births left: how many it made, or none where a
     /// full system refused one.
     fn emit_up_to(&mut self, count: usize, mut emit: impl FnMut(&mut Particles) -> bool) -> Option<usize> {
         let mut made = 0;
-        if count > 0 && self.births_from.is_none() {
-            self.births_from = Some(crate::mover::clock());
-        }
-        while made < count && self.births_from.is_some_and(|from| crate::mover::clock() - from < self.births) {
+        while made < count && self.births_left > 0 {
             if !emit(self) {
                 return None;
             }
             made += 1;
+            self.births_left -= 1;
         }
         Some(made)
     }
@@ -1329,7 +1327,7 @@ mod tests {
     fn running(systems: Vec<Value>) -> Particles {
         let definition = read(json!({"systems": systems})).unwrap();
         let mut particles = Particles::new(&definition);
-        particles.births = std::time::Duration::MAX;
+        particles.births = usize::MAX;
         particles
     }
 
@@ -1426,7 +1424,7 @@ mod tests {
         let [low, high, ..] = definition.systems[0].speed_ranges();
         assert!(high > low, "a range has width where its ends meet: {low} {high}");
         let mut particles = Particles::new(&definition);
-        particles.births = std::time::Duration::MAX;
+        particles.births = usize::MAX;
         particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         particles.step(&worlds(), Mat4::from_translation(Vec3::new(1e9, 0.0, 0.0)), 0.05);
         assert_eq!(particles.alive(0), 5, "a burst gives at most its system's max");
@@ -1511,15 +1509,41 @@ mod tests {
     }
 
     #[test]
-    fn births_past_the_steps_time_wait_for_the_next_and_a_full_ring_drops_them() {
-        let mut particles = running(vec![system(json!({"bursts": burst(30.0), "max": 20}))]);
-        particles.births = std::time::Duration::ZERO;
-        particles.step(&worlds(), Mat4::IDENTITY, 0.05);
-        assert_eq!(particles.alive(0), 0);
-        particles.births = std::time::Duration::MAX;
-        particles.step(&worlds(), Mat4::IDENTITY, 0.05);
+    fn births_past_the_steps_share_wait_for_the_next_and_a_full_ring_drops_them() {
+        let mut particles = running(vec![system(json!({"bursts": burst(30.0), "max": 20})), system(json!({"bursts": burst(5.0)}))]);
+        particles.births = 6;
+        let born = [(); 5].map(|()| {
+            particles.step(&worlds(), Mat4::IDENTITY, 0.05);
+            particles.alive(0) + particles.alive(1)
+        });
+        assert_eq!(born, [6, 12, 18, 24, 25], "the systems share each step's births");
         assert_eq!(particles.alive(0), 20, "the burst waited, as much of it as the system holds");
         assert_eq!(particles.systems[0].pending, 0.0);
+    }
+
+    #[test]
+    fn systems_share_a_steps_births_and_take_turns_at_going_first() {
+        let late = json!([{"time": 0.15, "count": {"min": [1], "max": [1], "scale": [5, 5]}}]);
+        let mut particles = running(vec![system(json!({"bursts": late})), system(json!({"bursts": late}))]);
+        particles.births = 4;
+        let alive = [(); 4].map(|()| {
+            particles.step(&worlds(), Mat4::IDENTITY, 0.1);
+            (particles.alive(0), particles.alive(1))
+        });
+        assert_eq!(alive, [(0, 0), (4, 0), (4, 4), (5, 5)]);
+    }
+
+    #[test]
+    fn births_put_off_are_given_when_their_parent_dies() {
+        let parent = system(json!({"bursts": burst(1.0), "subEmitters": [{"system": 1, "on": "birth"}], "lifetime": {"min": [1], "max": [1], "scale": [0.1, 0.1]}}));
+        let mut particles = running(vec![parent, system(json!({"bursts": burst(2.0)}))]);
+        particles.step(&worlds(), Mat4::IDENTITY, 0.04);
+        particles.births = 0;
+        particles.step(&worlds(), Mat4::IDENTITY, 0.04);
+        assert_eq!(particles.alive(1), 0);
+        particles.step(&worlds(), Mat4::IDENTITY, 0.04);
+        particles.step(&worlds(), Mat4::IDENTITY, 0.04);
+        assert_eq!((particles.alive(0), particles.alive(1)), (0, 2));
     }
 
     #[test]
@@ -1600,6 +1624,7 @@ mod tests {
             particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         }
         assert_eq!(particles.alive(1), 0, "nothing until the parents die");
+        particles.births = 0;
         for _ in 0..3 {
             particles.step(&worlds(), Mat4::IDENTITY, 0.05);
         }
@@ -1643,7 +1668,7 @@ mod tests {
         assert_eq!(definition.bindings.properties[&node][tint].materials, vec![0], "a declared tint is animated on the material declaring it");
         assert_eq!(definition.systems[0].renderer.materials[0].color.w, 1.0, "a legacy shader doubles its tint");
         let mut particles = Particles::new(definition);
-        particles.births = std::time::Duration::MAX;
+        particles.births = usize::MAX;
         let worlds = model.worlds(&model.rest());
         particles.apply_evaluated(&[(node, rate.to_owned(), 40.0)], &[(node, tint.to_owned(), 0.25)], &[], |_| true, |_| true);
         assert_eq!(particles.system(0).rate.scale, [40.0 * by; 2]);
@@ -1691,11 +1716,11 @@ mod tests {
         let node = s.node as u32;
         assert_eq!(definition.bindings.properties[&node]["EmissionModule.rateOverTime.scalar"].by, 2.0, "a rate runs at the simulation speed");
         let mut particles = Particles::new(definition);
-        particles.births = std::time::Duration::MAX;
+        particles.births = usize::MAX;
         particles.apply_evaluated(&[(node, "EmissionModule.rateOverTime.scalar".to_owned(), 40.0)], &[], &[], |_| true, |_| false);
         assert_eq!(particles.system(0).rate.scale, [80.0; 2]);
         let mut rest = Particles::new(definition);
-        rest.births = std::time::Duration::MAX;
+        rest.births = usize::MAX;
         let worlds = model.worlds(&model.rest());
         for _ in 0..30 {
             rest.step(&worlds, Mat4::IDENTITY, 1.0 / 30.0);

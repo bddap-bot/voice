@@ -31,12 +31,13 @@
         "node scripts/turn-reference.mjs",
         "node test/action-evaluation.js",
         "node scripts/pose-parity.mjs",
+        "node scripts/picture-parity.mjs",
         "bash vr/check-catalog.sh",
         "nix-build vr/default.nix -A bundle --no-out-link",
         "nix-build vr/default.nix -A simulatedController --no-out-link",
         "nix-build vr/default.nix -A harness --no-out-link"
       ],
-      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it; the page's figure and its conversation are built from the same modules, so the page's tests run them, and the figure's pose is held beside the overlay's on the golden figure and avatar-core's fixture; the turn judge must still give its published verdicts and the action classifier its scores"
+      "why": "the overlay host's build runs its unit tests and offscreen-render tests on a software Vulkan device, and wraps the runtime libraries SteamVR's client needs; the headset bundle's build checks its architecture, loader, libraries and glibc floor; the simulated controller driver builds; every live catalog figure must still load through the overlay host this tree builds, or the deploy would refuse it; the page's figure and its conversation are built from the same modules, so the page's tests run them, and the figure's pose and drawing are held beside the overlay's on the golden figure and avatar-core's fixtures; the turn judge must still give its published verdicts and the action classifier its scores"
     },
     {
       "paths": [
@@ -223,6 +224,21 @@
         "nix-build vr/default.nix --no-out-link"
       ],
       "why": "the recorded delegated-reply sessions are replayed against the native client by the overlay host's build"
+    },
+    {
+      "paths": [
+        "src/picture.js",
+        "src/figure.js",
+        "scripts/picture-parity.mjs"
+      ],
+      "tests": [
+        "npm run build",
+        "node --test --test-name-pattern='display pipe tables' test/page.test.js",
+        "npm test",
+        "npm run smoke:ci",
+        "node scripts/picture-parity.mjs"
+      ],
+      "why": "the page's drawing of a figure is held beside the overlay's on the golden figure and avatar-core's fixtures"
     },
     {
       "paths": [

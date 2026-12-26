@@ -7,13 +7,12 @@ use avatar_core::model::BlendFactor;
 use glam::Mat4;
 use serde::Serialize;
 
-use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, SystemData, SystemDraw, Texels};
+use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, SystemData, SystemDraw, Texels, ANISOTROPY, SAMPLES};
 use crate::mover::Mover;
 use crate::vrm::look::{Look, Map, MaterialData};
 use crate::vrm::particles::Instance;
 use crate::vrm::{Cull, Vertex};
 
-const CANVAS: &str = include_str!("../shaders/canvas.webgl.wgsl");
 /// Joints across a row of the palette's texture, four texels each.
 const PALETTE_JOINTS: usize = 256;
 /// Texels across a row of the particle curves' texture.
@@ -61,7 +60,7 @@ fn glsl(shader: &Shader, stage: naga::ShaderStage, entry: &str, constants: &naga
 }
 
 fn avatar_shader() -> Shader {
-    Lights::PAGE.shader(&(format!("const PALETTE_JOINTS = {PALETTE_JOINTS}u;\n") + CANVAS + include_str!("../shaders/avatar.webgl.wgsl")))
+    Lights::PAGE.shader(&(format!("const PALETTE_JOINTS = {PALETTE_JOINTS}u;\n") + include_str!("../shaders/avatar.webgl.wgsl")))
 }
 
 /// WebGL's number for a blend factor.
@@ -123,6 +122,8 @@ struct Made {
     indices: Span,
     materials: Span,
     palette_width: usize,
+    anisotropy: f32,
+    samples: u32,
     particles: Option<MadeParticles>,
 }
 
@@ -260,7 +261,7 @@ impl Screen {
         });
         let mut particles = None;
         if meshes.is_some() {
-            let shader = particle_shader(&(format!("const CURVE_TEXELS = {CURVE_TEXELS}u;\n") + CANVAS + include_str!("../shaders/particles.webgl.wgsl")));
+            let shader = particle_shader(&(format!("const CURVE_TEXELS = {CURVE_TEXELS}u;\n") + include_str!("../shaders/particles.webgl.wgsl")));
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Fragment, "fragment")] {
                 shaders.push(glsl(&shader, stage, entry, &Default::default())?);
             }
@@ -290,6 +291,8 @@ impl Screen {
             indices: span(&skinned.indices),
             materials: span(&materials),
             palette_width: 4 * PALETTE_JOINTS,
+            anisotropy: ANISOTROPY,
+            samples: SAMPLES,
             particles: meshes.as_ref().map(|meshes| MadeParticles {
                 vertices: span(&meshes.vertices),
                 indices: span(&meshes.indices),

@@ -226,7 +226,7 @@ fn fragment(input: Varying) -> @location(0) vec4<f32> {
     let texel = textureSample(image, image_sampler, vec2<f32>(unity.x, 1.0 - unity.y));
     let particle = select(input.color, vec4<f32>(1.0), has(system.flags, UNTINTED));
     let lit = particle * system.tint * texel;
-    let c = vec4<f32>(displayed(lit.rgb + system.emission), lit.a);
+    let c = vec4<f32>(lit.rgb + system.emission, lit.a);
     switch system.blend {
         case 0u: { return vec4<f32>(c.rgb, 1.0); }
         case 1u: {

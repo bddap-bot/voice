@@ -610,8 +610,7 @@ mod tests {
             let mut floor = Floor::new(turned(0.0, [0.0; 3]));
             let mut previous = None;
             for frame in 0..rate * 10 {
-                let worlds = model.worlds(&model.pose(&clip.sample((frame as f32 / rate as f32) % clip.duration())));
-                let fitted = fit.placement(&model, &worlds, 0.0);
+                let (worlds, fitted) = fit.stand(&model, &mut model.pose(&clip.sample((frame as f32 / rate as f32) % clip.duration())), 0.0);
                 let feet = model.feet(&worlds).unwrap().map(|foot| fitted.transform_point3(foot).to_array());
                 let stand = floor.step(Some(feet), &beckoning(&turned(0.0, [0.0; 3])), 0.0);
                 let hips = (stand.mat4() * fitted * worlds[1]).w_axis.z;
@@ -650,8 +649,7 @@ mod tests {
         let clip = Clip::parse(include_bytes!("../motions/walk.json"), model.rest_hips()).unwrap();
         let mut floor = Floor::new(turned(0.0, [0.0; 3]));
         let placed: Vec<[Vec3; 2]> = (0..90 * 10).map(|frame| {
-            let worlds = model.worlds(&model.pose(&clip.sample((frame as f32 / 90.0) % clip.duration())));
-            let fitted = fit.placement(&model, &worlds, 0.0);
+            let (worlds, fitted) = fit.stand(&model, &mut model.pose(&clip.sample((frame as f32 / 90.0) % clip.duration())), 0.0);
             let feet = model.feet(&worlds).unwrap().map(|foot| fitted.transform_point3(foot).to_array());
             let stand = floor.step(Some(feet), &beckoning(&turned(0.0, [0.0; 3])), 0.0);
             feet.map(|foot| stand.apply(foot))

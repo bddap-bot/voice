@@ -8,7 +8,7 @@ const ANDROID_PHONE = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.
 const ANDROID_TABLET = 'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36';
 const DESKTOP = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36';
 
-test('the README query prints per-stage p50 and p90 by device class from completed avatar loads', async () => {
+test('the avatar load query prints per-stage p50 and p90 by device class from completed avatar loads', async () => {
   let clock = 1_790_000_000_000;
   const spans = [];
   const load = (userAgent, bytesMs, parseMs, failure) => traceStages((span) => spans.push(span), 'avatar-load', { 'avatar.file': 'a.vrm', 'user_agent.original': userAgent }, async (stage) => {

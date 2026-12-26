@@ -4,6 +4,18 @@ The history of a codebase should not be encoded in or inferrable from the codeba
 
 Delete code comments; keep only a why the code cannot show.
 
+## Where to look
+
+README.md is for people and stays on one screen. Facts only a contributor needs go in:
+
+- [vr/PROTOCOL.md](vr/PROTOCOL.md): the frames between client and server, the rules of a Live call, and what is private. Read it before touching either side of the conversation.
+- [vr/OVERLAY.md](vr/OVERLAY.md): the overlay's files, and its commands that need no headset.
+- [scripts/README.md](scripts/README.md): the rig, wake phrase training, and installing figures.
+- [DESIGN.md](DESIGN.md): the page's layout.
+- `test-map.json`: which tests to run when a path changes.
+
+Put measurements in the commit message, not in these files.
+
 ## Boundaries
 
 Keep this project independent. Reference other projects only as declared, versioned

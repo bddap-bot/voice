@@ -1,5 +1,4 @@
-//! VRChat's built-in parameters as the overlay's inputs set them; the README lists each with its source or the value it
-//! keeps.
+//! VRChat's built-in parameters as the overlay's inputs set them.
 
 use glam::{Quat, Vec3};
 

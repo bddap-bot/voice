@@ -257,6 +257,7 @@
     {
       "paths": [
         "README.md",
+        "scripts/README.md",
         ".gitignore"
       ],
       "tests": [],

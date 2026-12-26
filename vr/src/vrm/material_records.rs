@@ -65,7 +65,7 @@ pub fn part_shared(avatar: &mut avatar_core::Avatar) {
             if parted.contains_key(&(node, shared)) {
                 continue;
             }
-            let moves: Vec<_> = moves.iter().filter(|(_, property, _, _)| component(&mut record, property).is_some()).cloned().collect();
+            let moves: Vec<_> = moves.iter().filter(|(_, property, _, _)| live_component(&mut record, property).is_some()).cloned().collect();
             let holders = held.entry(shared).or_default();
             let own = match holders.iter().find(|(others, _)| *others == moves) {
                 Some((_, own)) => *own,
@@ -93,8 +93,7 @@ pub fn part_shared(avatar: &mut avatar_core::Avatar) {
     }
 }
 
-/// The component of `record`'s property a clip names as `bound`, as its shader declares it: a locked shader holds what
-/// it does not declare as a constant, which no animated value reaches.
+/// The component of `record`'s property a clip names as `bound`, as its shader declares it.
 enum Component<'a> {
     Float(&'a mut f32),
     Int(&'a mut i32),
@@ -117,9 +116,14 @@ fn component<'a>(record: &'a mut Record, bound: &str) -> Option<Component<'a>> {
     }
 }
 
-/// Sets the component of `record`'s property a clip names; says whether that changed it.
+/// `component`, where the shader reads the property from the material: no animated value reaches a locked shader's constant.
+fn live_component<'a>(record: &'a mut Record, bound: &str) -> Option<Component<'a>> {
+    record.reads(material_channel(bound).0).then(|| component(record, bound))?
+}
+
+/// Sets the component of `record`'s property a clip names; says whether that changed what its shader reads.
 fn set(record: &mut Record, bound: &str, value: f32) -> bool {
-    match component(record, bound) {
+    match live_component(record, bound) {
         Some(Component::Float(held)) => std::mem::replace(held, value) != value,
         Some(Component::Int(held)) => {
             let value = value.round() as i32;
@@ -258,11 +262,11 @@ impl Style {
 
     /// Whether a clip moves what it draws by the property named `bound`.
     pub fn takes(&mut self, bound: &str) -> bool {
-        component(&mut self.record, bound).is_some()
+        live_component(&mut self.record, bound).is_some()
     }
 
     pub fn holds(&mut self, bound: &str, value: f32) -> bool {
-        match component(&mut self.record, bound) {
+        match live_component(&mut self.record, bound) {
             Some(Component::Float(held)) => (*held - value).abs() < 1e-4,
             Some(Component::Int(held)) => *held == value.round() as i32,
             None => false,
@@ -388,8 +392,7 @@ impl<'a> Properties<'a> {
     /// As `Record::resolve`, whose search for a renamed property is `renamed`'s once.
     fn property(&self, name: &str) -> Option<MaterialProperty> {
         let read = || {
-            let declared = &self.record.declared;
-            declared.get(name).or_else(|| declared.get(self.renamed.get(name)?)).or_else(|| self.record.properties.get(name)).cloned()
+            self.record.declared.get(self.read_under(name)).or_else(|| self.record.properties.get(name)).cloned()
         };
         let Some(known) = self.known else { return read() };
         if let Some(property) = known.borrow().get(name) {
@@ -398,6 +401,10 @@ impl<'a> Properties<'a> {
         let property = read();
         known.borrow_mut().insert(name.to_owned(), property.clone());
         property
+    }
+
+    fn read_under<'n>(&'n self, name: &'n str) -> &'n str {
+        self.renamed.get(name).map_or(name, String::as_str)
     }
 
     fn declares(&self, name: &str) -> bool {
@@ -434,7 +441,7 @@ impl<'a> Properties<'a> {
     /// A colour property as the shader reads it, in a linear-light project.
     fn color(&self, name: &str, otherwise: [f32; 4]) -> [f32; 4] {
         let [r, g, b, a] = self.vector(name, otherwise);
-        if self.poiyomi() && UNCONVERTED.contains(&name) && self.record.shader_name.starts_with("Hidden/Locked/") && !self.declares(name) {
+        if self.poiyomi() && UNCONVERTED.contains(&name) && !self.record.reads(self.read_under(name)) {
             return [r, g, b, a];
         }
         [srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a]
@@ -1016,11 +1023,11 @@ impl<'a> Properties<'a> {
     /// The AudioLink terms of the emission and matcaps `look` draws.
     fn heard(&self, look: &Look) -> Option<Heard> {
         let mut terms = avatar_core::audio_link::poiyomi::terms(self.record)?;
-        terms.emission = terms.emission.filter(|_| look.emissions[0].on != 0);
+        terms.emissions[0] = terms.emissions[0].take().filter(|_| look.emissions[0].on != 0);
         for (terms, matcap) in terms.matcaps.iter_mut().zip(&look.matcaps) {
             *terms = terms.take().filter(|_| matcap.on != 0);
         }
-        Some(heard(&terms, self.on("_AudioLinkBandOverridesEnabled").then(|| self.vector("_AudioLinkBandOverrideSliders", [0.0; 4]))))
+        Some(heard(&terms))
     }
 
     fn lil_normal(&self) -> bool {
@@ -1192,7 +1199,7 @@ impl<'a> Properties<'a> {
             let old = |release: &str| release.split('.').next().and_then(|major| major.parse::<u32>().ok()).is_some_and(|major| major < 9);
             self.record.version.as_deref().map_or_else(|| name.split('/').any(|part| old(part.trim_start_matches("Poiyomi "))), old)
         };
-        // A locked shader declares only what a clip moves of what its material saved.
+        // A locked shader need not declare all that its material saved.
         name.contains("Outline") || self.declares("_EnableOutlines") || name.starts_with("Hidden/Locked/") && !old() && self.property("_EnableOutlines").is_some()
     }
 
@@ -1550,17 +1557,17 @@ fn byte(share: f32) -> u8 {
     (share.clamp(0.0, 1.0) * 255.0).round() as u8
 }
 
-pub fn heard(terms: &avatar_core::audio_link::poiyomi::Terms, overrides: Option<[f32; 4]>) -> Heard {
+pub fn heard(terms: &avatar_core::audio_link::poiyomi::Terms) -> Heard {
     use avatar_core::audio_link::poiyomi::{Band, Matcap, Term as Heeded};
     let term = |term: Option<&Heeded>| term.map_or_else(Term::default, |term| Term { range: term.range, band: term.band as u32, present: 1 });
     let matcaps = |part: fn(&Matcap) -> Option<&Heeded>| std::array::from_fn(|slot| term(terms.matcaps[slot].as_ref().and_then(part)));
-    let emission = terms.emission.as_ref();
+    let emission = terms.emissions[0].as_ref();
     Heard {
-        bands: [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble].map(|band| level_texel(band, terms.smoothing[band as usize])),
-        overrides: overrides.unwrap_or_default(),
-        volume: level_texel(Band::Volume, 0.0),
+        bands: std::array::from_fn(|band| terms.texels[band] as u32),
+        overrides: terms.overrides.unwrap_or_default(),
+        volume: terms.texels[Band::Volume as usize] as u32,
         toggle: terms.anim_toggle,
-        overridden: overrides.is_some() as u32,
+        overridden: terms.overrides.is_some() as u32,
         pad: 0,
         add: term(emission.and_then(|emission| emission.add.as_ref())),
         multiply: term(emission.and_then(|emission| emission.multiply.as_ref())),
@@ -1569,17 +1576,6 @@ pub fn heard(terms: &avatar_core::audio_link::poiyomi::Terms, overrides: Option<
         matcap_emission: matcaps(|matcap| matcap.emission_add.as_ref()),
         matcap_intensity: matcaps(|matcap| matcap.intensity_add.as_ref()),
     }
-}
-
-/// The texel `poiyomi::level` reads `band` at through `smoothing`.
-fn level_texel(band: avatar_core::audio_link::poiyomi::Band, smoothing: f32) -> u32 {
-    use avatar_core::audio_link::{poiyomi::Band, FILTERED, VU, WIDTH};
-    let (column, row) = match band {
-        Band::Volume => VU,
-        _ if smoothing == 0.0 => (0, band as usize),
-        _ => ((((1.0 - smoothing) * 15.95) as usize).min(15), FILTERED.1 + band as usize),
-    };
-    (row * WIDTH + column) as u32
 }
 
 /// Poiyomi's `maskBlend`: replace, subtract, multiply, divide, min, max, average or add, as `kind` counts from 0.
@@ -1831,6 +1827,9 @@ mod tests {
         let Property::Texture(TextureProperty { tiling, offset, .. }) = record.declared["_Map"] else { panic!("a texture") };
         assert_eq!((tiling, offset), ([2.0, 1.0], [0.0, 0.5]));
         assert!(["_Saved", "_Level.x", "_Tint", "_Other"].into_iter().all(|bound| !set(&mut record, bound, 9.0)), "one the shader does not declare as named reaches nothing");
+        record.live = Some(["_Mode", "_Map"].map(str::to_owned).into());
+        assert!(["_Level", "_Tint.b", "_Map_ST.x"].into_iter().all(|bound| !set(&mut record, bound, 9.0)), "nor does one a locked shader holds as a constant, a tiling among them");
+        assert!(set(&mut record, "_Mode", 9.0));
     }
 
     /// The fixture's Poiyomi record, holding `declared` alone.
@@ -1867,11 +1866,33 @@ mod tests {
             assert!(m.features().post);
         });
         let mut locked = poiyomi(&[("_PostProcess", Float(1.0))]);
-        locked.shader_name = "Hidden/Locked/.poiyomi/Poiyomi Toon/8a".into();
+        locked.live = Some(Default::default());
         locked.properties = [("_PPTint".to_owned(), Color([0.5; 4]))].into_iter().collect();
         read(&locked, |m| assert_eq!(m.look().post.tint[0], 0.5, "a locked shader holds its tint unconverted"));
         read(&poiyomi(&[("_PostProcess", Float(1.0)), ("_PPHueShiftColorSpace", Float(0.0))]), |m| assert!(!m.features().post, "nor does one that changes nothing"));
         read(&poiyomi(&[("_PostProcess", Float(1.0)), ("_PPHue", Float(0.5))]), |m| assert_eq!(m.look().post.hue.space, 1.0, "Poiyomi 8 turns its hues in HSV"));
+    }
+
+    #[test]
+    fn a_locked_shaders_constant_keeps_its_saved_colour_and_a_live_one_is_linear() {
+        use MaterialProperty::{Color, Float};
+        let glow = |live: &[&str], names: &[&str]| {
+            let mut record = poiyomi(&[("_EnableEmission", Float(1.0)), ("_EmissionStrength", Float(1.0))]);
+            record.declared.extend(names.iter().map(|name| ((*name).to_owned(), Color([0.5, 0.0, 0.0, 1.0]))));
+            record.live = Some(live.iter().map(|name| (*name).to_owned()).collect());
+            record
+        };
+        let red = |record: &Record| read(record, |m| m.color("_EmissionColor", [1.0; 4])[0]);
+        let held = glow(&[], &["_EmissionColor"]);
+        assert_eq!(red(&held), 0.5, "declared, but written into its code");
+        let kept = glow(&["_EmissionColor"], &["_EmissionColor"]);
+        assert_eq!(red(&kept), srgb_to_linear(0.5));
+        let mirrored = glow(&["_EmissionColor_ab1"], &["_EmissionColor", "_EmissionColor_ab1"]);
+        assert_eq!(red(&mirrored), srgb_to_linear(0.5), "read under the name the lock copied it to");
+        for (mut record, bound, moves) in [(held, "_EmissionColor.r", false), (kept, "_EmissionColor.r", true), (mirrored.clone(), "_EmissionColor.r", false), (mirrored, "_EmissionColor_ab1.r", true)] {
+            let before = red(&record);
+            assert_eq!((set(&mut record, bound, 1.0), red(&record) != before), (moves, moves), "{bound}");
+        }
     }
 
     #[test]
@@ -1956,17 +1977,6 @@ mod tests {
         textures.poiyomi_masks(&Properties { record: &record, renamed: &record.renamed(), known: None }, Features { emissions: 0b11, ..Features::default() }, &mut maps);
         let packed = &textures.looks.images[maps[Map::EmissionMasks as usize].unwrap()].image;
         assert_eq!((packed.width, packed.height, &packed.rgba[..]), (2, 1, &[0, 128, 255, 255, 255, 0, 255, 255][..]), "the first emission under the mask's green, the second its own mask times the red");
-    }
-
-    #[test]
-    fn each_band_is_read_at_the_texel_avatar_cores_level_reads() {
-        use avatar_core::audio_link::poiyomi::{level, Band};
-        let texture: Box<[f32; avatar_core::audio_link::TEXELS]> = (0..avatar_core::audio_link::TEXELS).map(|at| at as f32).collect::<Vec<_>>().try_into().unwrap();
-        for band in [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble, Band::Volume] {
-            for smoothing in (0..=40).map(|step| step as f32 / 40.0).chain([1e-6, 0.999_9]) {
-                assert_eq!(texture[level_texel(band, smoothing) as usize], level(&texture, band, smoothing), "{band:?} at smoothing {smoothing}");
-            }
-        }
     }
 
     #[test]

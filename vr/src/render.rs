@@ -1968,11 +1968,12 @@ mod tests {
     }
 
     mod heard_test {
-        use avatar_core::audio_link::poiyomi::{Band, CenterOut, Emission, Matcap, Term, Terms};
+        use avatar_core::audio_link::poiyomi::{texel, Band, CenterOut, Emission, Matcap, Term, Terms};
         use avatar_core::audio_link::{FILTERED, TEXELS, VU, WIDTH};
 
         pub fn terms(emission: Option<Emission>, matcaps: [Option<Matcap>; 4]) -> Terms {
-            Terms { anim_toggle: 1.0, anim_toggle_property: "_AudioLinkAnimToggle".into(), smoothing: [0.0, 0.5, 0.0, 0.25], emission, matcaps }
+            let smoothing = [0.0, 0.5, 0.0, 0.25];
+            Terms { anim_toggle: 1.0, anim_toggle_property: "_AudioLinkAnimToggle".into(), smoothing, texels: [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble, Band::Volume].map(|band| texel(band, smoothing.get(band as usize).copied().unwrap_or(0.0))), overrides: None, emissions: [emission, None, None, None], matcaps }
         }
 
         pub fn term(band: Band, range: [f32; 2]) -> Option<Term> {
@@ -2000,9 +2001,9 @@ mod tests {
     }
 
     /// What `alter`'s part of a black surface glows, white, while a world sends AudioLink's texture `sent`, or none.
-    fn glowed(terms: &avatar_core::audio_link::poiyomi::Terms, overrides: Option<[f32; 4]>, sent: Option<&[f32; avatar_core::audio_link::TEXELS]>, alter: impl FnOnce(&mut Surface)) -> f32 {
+    fn glowed(terms: &avatar_core::audio_link::poiyomi::Terms, sent: Option<&[f32; avatar_core::audio_link::TEXELS]>, alter: impl FnOnce(&mut Surface)) -> f32 {
         let surface = Surface::flat([0; 3]).with(|surface| {
-            (surface.features.audio_link, surface.look.heard) = (true, crate::vrm::material_records::heard(terms, overrides));
+            (surface.features.audio_link, surface.look.heard) = (true, crate::vrm::material_records::heard(terms));
             alter(surface);
         });
         linear(surface.seen(&View { heard: sent, ..View::default() })[0][0])
@@ -2018,26 +2019,19 @@ mod tests {
     #[test]
     fn audio_link_moves_the_first_emissions_strength_as_avatar_core_computes_it() {
         use avatar_core::audio_link::poiyomi::{Emission, Terms};
-        use avatar_core::audio_link::{TEXELS, WIDTH};
         let texture = heard_test::texture();
         let strength = 0.2;
         let terms = heard_test::terms(Some(heard_test::emission()), Default::default());
-        let drawn = |terms: &Terms, overrides: Option<[f32; 4]>, sent: bool| glowed(terms, overrides, sent.then_some(&*texture), glow_at(strength));
+        let drawn = |terms: &Terms, sent: bool| glowed(terms, sent.then_some(&*texture), glow_at(strength));
         let near = |drawn: f32, expected: f32, why: &str| assert!((drawn - expected).abs() < 0.01, "{why}: drawn {drawn}, expected {expected}");
-        let expected = terms.emission_strength(&texture, 1.0, strength, 1.0);
+        let expected = terms.emission_strength(0, Some(&texture), 1.0, strength, 1.0);
         assert!((expected - strength).abs() > 0.2, "the texture moves the strength: {expected}");
-        near(drawn(&terms, None, true), expected, "heard");
-        near(drawn(&Terms { anim_toggle: 0.0, ..terms.clone() }, None, true), strength, "the anim toggle off keeps the saved strength");
-        near(drawn(&terms, None, false), strength, "as does no world sending AudioLink");
-        let overrides = [0.3, 0.9, 0.0, 0.0];
-        let plain = heard_test::terms(Some(Emission { center_out: None, ..heard_test::emission() }), Default::default());
-        let mut levels = Box::new([0.0; TEXELS]);
-        for (band, level) in overrides.into_iter().enumerate() {
-            levels[band * WIDTH] = level;
-        }
-        let expected = Terms { smoothing: [0.0; 4], ..plain.clone() }.emission_strength(&levels, 1.0, strength, 1.0);
-        near(drawn(&plain, Some(overrides), false), expected, "with no world sending AudioLink the overrides are the levels, the volume silent");
-        near(drawn(&plain, Some(overrides), true), plain.emission_strength(&texture, 1.0, strength, 1.0), "a world sending AudioLink overrides the overrides");
+        near(drawn(&terms, true), expected, "heard");
+        near(drawn(&Terms { anim_toggle: 0.0, ..terms.clone() }, true), strength, "the anim toggle off keeps the saved strength");
+        near(drawn(&terms, false), strength, "as does no world sending AudioLink");
+        let overridden = Terms { overrides: Some([0.3, 0.9, 0.0, 0.0]), ..heard_test::terms(Some(Emission { center_out: None, ..heard_test::emission() }), Default::default()) };
+        near(drawn(&overridden, false), overridden.emission_strength(0, None, 1.0, strength, 1.0), "with no world sending AudioLink the overrides are the levels, the volume silent");
+        near(drawn(&overridden, true), overridden.emission_strength(0, Some(&texture), 1.0, strength, 1.0), "a world sending AudioLink overrides the overrides");
     }
 
     /// The centre-out reads its band's row of history at the column its duration lays at the surface's angle to the
@@ -2053,7 +2047,7 @@ mod tests {
         }
         let drawn = |duration: f32| {
             let center_out = Some(CenterOut { band: Band::LowMid, range: [0.0, 1.0], size: 0.0, duration });
-            glowed(&heard_test::terms(Some(Emission { add: None, multiply: None, center_out }), Default::default()), None, Some(&texture), glow_at(0.0))
+            glowed(&heard_test::terms(Some(Emission { add: None, multiply: None, center_out }), Default::default()), Some(&texture), glow_at(0.0))
         };
         let (newest, middle) = (drawn(0.5), drawn(-1.0));
         assert!((ramp(0) - 0.01..ramp(3) + 0.01).contains(&newest), "the newest columns: {newest}");
@@ -2068,13 +2062,13 @@ mod tests {
         let texture = heard_test::texture();
         let (intensity, emission, alpha) = (1.0, 0.0, 0.5);
         let drawn = |terms: &Terms| {
-            glowed(terms, None, Some(&texture), |surface| {
+            glowed(terms, Some(&texture), |surface| {
                 surface.features.matcaps = 0b100;
                 surface.look.matcaps[2] = look::Matcap { on: 1, color: [1.0, 1.0, 1.0, alpha], intensity, emission, ..surface.look.matcaps[2] };
             })
         };
         let expected = |terms: &Terms| {
-            let levels = terms.levels(&texture, terms.anim_toggle).unwrap_or_default();
+            let levels = terms.levels(Some(&texture), terms.anim_toggle).unwrap_or_default();
             let matcap = terms.matcaps[2].as_ref().unwrap();
             let add = |term: &Option<Term>| term.as_ref().map_or(0.0, |term| term.value(&levels));
             (intensity + add(&matcap.intensity_add)).max(0.0) * (emission + add(&matcap.emission_add)) * (alpha + add(&matcap.alpha_add)).clamp(0.0, 1.0)

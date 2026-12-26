@@ -303,7 +303,7 @@ impl Evaluated {
             senders.push(sender.clone());
         }
         let Inputs { mouth, viseme, blink, gestures, elapsed } = inputs;
-        self.evaluator.set_eyes(blink, 0.0);
+        self.evaluator.set_eyes(blink, 0.0, 0.0);
         let speaking = mouth > 0.0 && self.lips;
         let ([x, y, z], turning) = self.motion.step(translation, rotation, scale.x, elapsed.unwrap_or(delta));
         let [(left, left_weight), (right, right_weight)] = gestures;

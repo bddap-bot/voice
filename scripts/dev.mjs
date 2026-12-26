@@ -21,19 +21,20 @@ function ensureBuilt() {
   execFileSync(process.execPath, ['scripts/build.mjs'], { cwd: path.dirname(root), stdio: ['ignore', 'inherit', 'inherit'] });
 }
 
-export async function serveDevelopment({ config, port = 5173 } = {}) {
-  config ??= developmentConfig();
+// Serves the page of this checkout, with `config` in place of its own and `files` (path to body) over or beside its files.
+export async function servePage({ config, files = {}, port }) {
   ensureBuilt();
   const server = http.createServer(async (request, response) => {
     const host = request.headers.host;
     if (host !== `127.0.0.1:${server.address().port}` && host !== `localhost:${server.address().port}`) return response.writeHead(403).end();
     response.setHeader('Cache-Control', 'no-store');
     const url = new URL(request.url, 'http://localhost');
-    if (url.pathname === '/config.js') {
+    if (Object.hasOwn(files, url.pathname)) return response.writeHead(200, { 'Content-Type': types[path.extname(url.pathname)] ?? 'application/octet-stream' }).end(files[url.pathname]);
+    if (config && url.pathname === '/config.js') {
       const source = await readFile(path.join(root, 'config.js'), 'utf8');
       return response.writeHead(200, { 'Content-Type': 'text/javascript' }).end(source.replace(/^export default .*;/m, `export default ${JSON.stringify(config)};`));
     }
-    if (url.pathname === '/sw.js') return response.writeHead(404).end();
+    if (config?.serviceWorker === false && url.pathname === '/sw.js') return response.writeHead(404).end();
     const relative = decodeURIComponent(url.pathname === '/' ? '/index.html' : url.pathname);
     const file = path.resolve(root, `.${relative}`);
     if (!file.startsWith(`${root}${path.sep}`)) return response.writeHead(403).end();
@@ -43,11 +44,11 @@ export async function serveDevelopment({ config, port = 5173 } = {}) {
     } catch { response.writeHead(404).end(); }
   });
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(port, '127.0.0.1', resolve); });
-  return { url: `http://127.0.0.1:${server.address().port}/`, token: config.token, close: () => new Promise((resolve) => server.close(resolve)) };
+  return { url: `http://127.0.0.1:${server.address().port}/`, close: () => new Promise((resolve) => server.close(resolve)) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const server = await serveDevelopment();
+  const server = await servePage({ config: developmentConfig(), port: 5173 });
   console.log(`Development page: ${server.url}`);
   for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, async () => { await server.close(); });
 }

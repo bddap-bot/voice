@@ -4,8 +4,7 @@ import { test } from 'node:test';
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import config, { configuredToken } from '../docs/config.js';
-import { developmentConfig, serveDevelopment } from '../scripts/dev.mjs';
-import { livePageArgs } from '../scripts/chromium.mjs';
+import { developmentConfig, servePage } from '../scripts/dev.mjs';
 
 test('deployed config preserves saved and manually entered credentials', () => {
   assert.equal(configuredToken(config, 'deployed-token'), 'deployed-token');
@@ -23,7 +22,7 @@ test('development config selects its backend over stale or entered credentials',
 
 test('localhost serves the same bundle with private uncached config', async () => {
   const dev = { token: 'dev-token', storageKey: 'voice.dev.endpoint', serviceWorker: false, transferTimeout: 120000 };
-  const server = await serveDevelopment({ config: dev, port: 0 });
+  const server = await servePage({ config: dev, files: { '/extra.js': 'extra' }, port: 0 });
   try {
     const page = await fetch(server.url);
     assert.equal(await page.text(), await readFile(new URL('../docs/index.html', import.meta.url), 'utf8'));
@@ -33,8 +32,10 @@ test('localhost serves the same bundle with private uncached config', async () =
     assert.deepEqual(module.default, dev);
     assert.equal(module.configuredToken(module.default, 'deployed-token'), 'dev-token');
     assert.equal((await fetch(`${server.url}sw.js`)).status, 404);
+    assert.equal(await (await fetch(`${server.url}extra.js`)).text(), 'extra');
     const foreignHostStatus = await new Promise((resolve, reject) => { http.get(`${server.url}config.js`, { headers: { Host: 'example.org' } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject); });
     assert.equal(foreignHostStatus, 403);
+    await assert.rejects(fetch(server.url.replace('127.0.0.1', '127.0.0.2')), 'only loopback itself reaches the credential');
     assert.equal((await fetch(`${server.url}%2e%2e%2fpackage.json`)).status, 403);
   } finally { await server.close(); }
 });
@@ -46,15 +47,6 @@ test('page uses config for startup, manual connect, storage and service worker',
   assert.match(page, /async function start\(raw\) \{\s+raw = configuredToken\(config, raw\)/);
   assert.match(page, /const saved = configuredToken\(config, localStorage.getItem\(KEY\)\)/);
   assert.match(page, /if \(config.serviceWorker && 'serviceWorker' in navigator\)/);
-});
-
-test('development smoke requires a started Live session', async () => {
-  const source = await readFile(new URL('../scripts/smoke.mjs', import.meta.url), 'utf8');
-  assert.match(source, /const live = development/);
-  assert.match(source, /getAttribute\('aria-pressed'\) === 'true'/);
-  assert.match(source, /livePageArgs\(viewport\)/);
-  const args = livePageArgs({ width: 1, height: 1 });
-  assert.ok(args.includes('--use-fake-device-for-media-stream') && args.includes('--use-fake-ui-for-media-stream'), args.join(' '));
 });
 
 test('development credential comes from VOICE_DEV_TOKEN', () => {

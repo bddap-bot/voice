@@ -77,6 +77,10 @@ test('a model with missing or mismatched weights is refused', () => {
 });
 
 test('the wake phrase fires through the page spotter\'s worklet, worker and model', async () => {
-  const { stdout } = await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../scripts/idle-cost.mjs', import.meta.url)), '--phrase', '--offline']);
-  assert.ok(JSON.parse(stdout).phrase.wake >= 0.999, stdout);
+  const output = await mkdtemp(path.join(os.tmpdir(), 'idle-'));
+  try {
+    await promisify(execFile)(process.execPath, [fileURLToPath(new URL('../scripts/rig.mjs', import.meta.url)), 'idle', output, '--phrase', '--offline']);
+    const result = await readFile(path.join(output, 'idle.jsonl'), 'utf8');
+    assert.ok(JSON.parse(result).phrase.wake >= 0.999, result);
+  } finally { await rm(output, { recursive: true, force: true }); }
 });

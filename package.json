@@ -3,19 +3,13 @@
   "type": "module",
   "scripts": {
     "build": "node scripts/build.mjs",
-    "presmoke": "npm run build",
-    "smoke": "node scripts/smoke.mjs",
+    "prerig": "npm run build",
+    "rig": "node scripts/rig.mjs",
     "pretest": "npm run build",
     "test": "node --test test/*.test.js",
-    "smoke:ci": "npm run smoke -- --output smoke-artifacts --baseline test/smoke-baseline.json",
+    "smoke:ci": "npm run rig -- layout smoke-artifacts --baseline test/smoke-baseline.json",
     "predev": "npm run build",
-    "dev": "node scripts/dev.mjs",
-    "preidle-cost": "npm run build",
-    "idle-cost": "node scripts/idle-cost.mjs",
-    "presmoke:dismissals": "npm run build",
-    "smoke:dismissals": "node scripts/dismissal-smoke.mjs",
-    "prelatency": "npm run build",
-    "latency": "node scripts/latency-rig.mjs"
+    "dev": "node scripts/dev.mjs"
   },
   "dependencies": {
     "chart.js": "4.5.1",

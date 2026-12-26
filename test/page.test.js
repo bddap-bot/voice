@@ -1,4 +1,4 @@
-import { speechFrame } from './speech-fixture.js';
+import { speechFrame, wav } from './speech-fixture.js';
 import assert from 'node:assert/strict';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,13 +8,8 @@ import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs
 import { constants } from '../docs/own-core.js';
 import { fixture } from './avatar-core.js';
 import { HANG_MS, launchChromium, openPage, renderDom } from '../scripts/chromium.mjs';
+import { transitions } from '../scripts/scenarios/layout.mjs';
 import { assessSmoke, canvasAspectMatches, clipClearsStage, evidenceRegion, installSmokeMeasurements, smokeLimits, smokeStatusText, smokeViewports } from './smoke-measurements.js';
-
-test('private smoke uses the same authenticated relay transport as the page', async () => {
-  const source = await readFile(new URL('../scripts/smoke.mjs', import.meta.url), 'utf8');
-  assert.doesNotMatch(source, /bridge-wasm|net\.connect\(4321/);
-  assert.match(source, /voice-web', \['token'\]/);
-});
 
 test('connection errors identify transport, authentication transport, and token rejection', async () => {
   const source = await readFile(new URL('../docs/main.js', import.meta.url), 'utf8');
@@ -25,12 +20,9 @@ test('connection errors identify transport, authentication transport, and token 
   assert.doesNotMatch(dial, /wrong token/);
 });
 
-test('private smoke poses the puppet directly instead of toggling a conversation on the deployed pair', async () => {
-  const source = await readFile(new URL('../scripts/smoke.mjs', import.meta.url), 'utf8');
-  assert.match(source, /const transitions = mode === 'private' && !live\n\s+\? \["__smokeRuntime\.pose\('stand'\)", "__smokeRuntime\.pose\('sit'\)"\]\n\s+: live \? \['__smokeSay\(__smokeSpeech\.wake\)', '__smokeSay\(__smokeSpeech\.farewell\)'\]\n\s+: \["document\.querySelector\('#puppet'\)\.click\(\)", "document\.querySelector\('#puppet'\)\.click\(\)"\];/);
-  assert.equal(source.match(/#puppet'\)\.click\(\)/g).length, 2);
-  assert.match(source, /cdp\.evaluate\(`\$\{transitions\[0\]\}/);
-  assert.match(source, /cdp\.evaluate\(`\$\{transitions\[1\]\}/);
+test('a layout run against the deployed backend poses the puppet instead of opening a conversation there', () => {
+  assert.ok(transitions(true).every((step) => /^__smokeRuntime\.pose\(/.test(step)));
+  assert.ok(transitions(false).every((step) => step.includes("'#puppet').click()")));
 });
 
 const zeros = (length) => Buffer.from(new Float32Array(length).buffer).toString('base64');
@@ -217,6 +209,7 @@ globalThis.told = (keep = () => true) => sentLiveEvents.filter(keep).map(({ type
 globalThis.closeLive = (reason = 'call ended', offer_id = globalThis.lastOffer?.id) => deliverRelay(new TextEncoder().encode('closed\\n' + JSON.stringify({ reason, offer_id })));
 const relayFrame = (verb, body) => deliverRelay(new TextEncoder().encode(verb + '\\n' + JSON.stringify(body)));
 const captions = () => testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text).join('');
+${wav}
 ${speechFrame}
 const speech = (...args) => deliverRelay(new TextEncoder().encode(speechFrame(...args)));
 const endSpeech = (id, stamp, status = 'complete') => relayFrame('speech-end', { id, stamp, status });

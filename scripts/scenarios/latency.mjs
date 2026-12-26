@@ -78,7 +78,7 @@ async function measure({ output, sessions, from, force }) {
     async function report(ch, key, text) {
       await answer(text);
       const since = await utter(ch, key, 'hub', 'piper', SPOKEN[key]);
-      const reading = () => framesOf(capture, 'hub-end').findLast(({ at }) => at >= since);
+      const reading = () => framesOf(capture, 'reply').findLast(({ at }) => at >= since);
       await within(60000, () => reading() && capture.levels.some(({ at, rms }) => at > reading().at && rms > AUDIBLE));
       await answer(SHORT_REPLY);
     }

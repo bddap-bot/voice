@@ -5,7 +5,7 @@ export default relay.default;
 export const { init } = relay;
 const CATALOGS = { puppets: { active: null, avatars: [] }, clips: { clips: [] } };
 const RIGS = ['draft', 'delegate', 'ended', 'hub-ack', 'hub-heard', 'speech-cancel'];
-const KEPT = ['delegate', 'offer', 'renew', 'cancel', 'telemetry', 'hub-ack', 'hub-heard', 'speech-cancel', 'answer', 'offer-error', 'hub-end', 'hub-error', 'error'];
+const KEPT = ['delegate', 'offer', 'renew', 'cancel', 'telemetry', 'hub-ack', 'hub-heard', 'speech-cancel', 'answer', 'offer-error', 'reply', 'hub-error', 'error'];
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const frames = globalThis.__frames = [];
@@ -55,7 +55,7 @@ const hub = globalThis.__hub = {
     if (!hub.speech[text]) throw new Error(`no speech for the reply ${JSON.stringify(text)}`);
     const stamp = crypto.randomUUID();
     saying.set(stamp, text);
-    deliver(frame('hub-end', { id: request?.id ?? stamp, commentary: [text], instructions, timing_ms: 0, stamp }));
+    deliver(frame('reply', { id: request?.id ?? stamp, commentary: [text], instructions, timing_ms: 0, stamp }));
   },
 };
 export async function send_only(bytes) {

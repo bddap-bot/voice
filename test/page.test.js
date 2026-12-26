@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFile, stat } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import test from 'node:test';
+import { createHash } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import { CLOSING, IDENTITY, INACTIVITY_MS, SIGN_OFF, WAKE_PHRASE } from '../docs/identity.js';
 import { constants } from '../docs/own-core.js';
@@ -28,15 +29,20 @@ test('a layout run against the deployed backend poses the puppet instead of open
 const zeros = (length) => Buffer.from(new Float32Array(length).buffer).toString('base64');
 const { WINDOW, WIDTH } = { WINDOW: constants.wake.window, WIDTH: constants.wake.width };
 const testWakeModel = { phrase: WAKE_PHRASE, threshold: 0.5, b2: 0, mean: zeros(WINDOW * WIDTH), scale: zeros(WINDOW * WIDTH), w1: zeros(WINDOW * WIDTH), b1: zeros(1), w2: zeros(1) };
-const gzipped = (bytes) => [...gzipSync(Uint8Array.from(bytes))];
+const ASSETS = Object.fromEntries([
+  ...['42', '43', '44'].map((id) => [id, Buffer.from([1, 2, Number(id) - 39])]),
+  ...['sit.fbx', 'idle.fbx'].map((name) => [name, Buffer.from(JSON.stringify({ clip: name }))]),
+].map(([name, bytes]) => [createHash('sha256').update(bytes).digest('hex'), { name, encoding: 'gzip', originalSize: bytes.length, sent: [...gzipSync(bytes)] }]));
+const hashOf = (name) => Object.keys(ASSETS).find((hash) => ASSETS[hash].name === name);
 const mockWasm = `
-const gzippedMotions = ${JSON.stringify(Object.fromEntries(['sit.fbx', 'idle.fbx'].map((id) => { const motion = Buffer.from(JSON.stringify({ clip: id })); return [id, { bytes: gzipped(motion), originalSize: motion.length }]; })))};
-const gzippedPuppets = ${JSON.stringify(Object.fromEntries(['42', '43', '44'].map((id) => [id, gzipped([1, 2, Number(id) - 39])])))};
+const assets = ${JSON.stringify(ASSETS)};
 const testWakeModel = ${JSON.stringify(testWakeModel)};
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const queued = [];
 const waiting = [];
+globalThis.testAssets = assets;
+const hashOf = (name) => Object.keys(assets).find((hash) => assets[hash].name === name);
 globalThis.puppetRequests = [];
 globalThis.transferOrder = [];
 globalThis.telemetryBatches = [];
@@ -109,41 +115,25 @@ export async function send_only(bytes) {
     deliver(enc.encode('audio-ack\\n' + JSON.stringify({ session_id: chunk.session_id, side: chunk.side, seq: chunk.seq })));
   }
   else if (frame === 'puppets') {
-    const sendCatalog = () => deliver(enc.encode('puppets\\n' + JSON.stringify({ active: '42', avatars: ['42', '43', '44'].map((id) => ({ id, file: 'model-' + id + '.vrm', size: 3, contentHash: 'hash-' + id, creditLine: '', licenseFlags: { creditRequired: false } })) })));
+    const sendCatalog = () => deliver(enc.encode('puppets\\n' + JSON.stringify({ active: '42', avatars: ['42', '43', '44'].map((id) => ({ id, file: 'model-' + id + '.vrm', size: 3, contentHash: hashOf(id), creditLine: '', licenseFlags: { creditRequired: false } })) })));
     if (globalThis.holdPuppetCatalog) globalThis.releasePuppetCatalog = sendCatalog;
     else sendCatalog();
   }
-  else if (frame === 'clips') deliver(enc.encode('clips\\n' + JSON.stringify({ clips: [{ action: 'sit', name: 'sit.fbx', format: 'fbx', contentHash: 'sit-hash' }, { action: 'idle', name: 'idle.fbx', format: 'fbx', contentHash: 'idle-hash' }] })));
-  else if (frame.startsWith('motion\\n')) {
-    const request = JSON.parse(frame.slice(frame.indexOf('\\n') + 1));
-    const id = request.id;
-    globalThis.transferOrder.push(id);
-    const hash = request.clipHash;
-    const compressed = Uint8Array.from(gzippedMotions[id].bytes);
-    deliver(enc.encode('motion-start\\n' + JSON.stringify({ id, size: compressed.length, originalSize: gzippedMotions[id].originalSize, contentHash: hash, encoding: 'gzip' })));
-    const prefix = enc.encode('motion-chunk\\n' + id + '\\n');
-    const chunk = new Uint8Array(prefix.length + compressed.length);
-    chunk.set(prefix);
-    chunk.set(compressed, prefix.length);
-    deliver(chunk);
-    deliver(enc.encode('motion-end\\n' + id));
-  }
-  else if (frame.startsWith('puppet\\n')) {
-    const id = JSON.parse(frame.slice(frame.indexOf('\\n') + 1)).id;
-    globalThis.puppetRequests.push(id);
-    globalThis.transferOrder.push(id);
-    const sendPuppet = () => {
-      const compressed = Uint8Array.from(gzippedPuppets[id]);
-      deliver(enc.encode('puppet-start\\n' + JSON.stringify({ id, size: compressed.length, originalSize: 3, contentHash: 'hash-' + id, encoding: 'gzip' })));
-      const prefix = enc.encode('puppet-chunk\\n' + id + '\\n');
-      const chunk = new Uint8Array(prefix.length + compressed.length);
-      chunk.set(prefix);
-      chunk.set(compressed, prefix.length);
-      deliver(chunk);
-      deliver(enc.encode('puppet-end\\n' + id));
+  else if (frame === 'clips') deliver(enc.encode('clips\\n' + JSON.stringify({ clips: ['sit', 'idle'].map((action) => ({ action, name: action + '.fbx', format: 'fbx', contentHash: action, motion: { contentHash: hashOf(action + '.fbx') } })) })));
+  else if (frame.startsWith('asset\\n')) {
+    const { contentHash } = JSON.parse(frame.slice(6));
+    const asset = assets[contentHash];
+    if (!asset) return deliver(enc.encode('asset-error\\n' + JSON.stringify({ contentHash, message: 'no such asset' })));
+    if (/^\\d+$/.test(asset.name)) globalThis.puppetRequests.push(asset.name);
+    globalThis.transferOrder.push(asset.name);
+    const sendAsset = () => {
+      const { encoding, originalSize, sent } = asset;
+      deliver(enc.encode('asset-start\\n' + JSON.stringify({ contentHash, size: sent.length, originalSize, encoding })));
+      for (const part of [sent.slice(0, 20), sent.slice(20)]) deliver(Uint8Array.from([...enc.encode('asset-chunk\\n' + contentHash + '\\n'), ...part]));
+      deliver(enc.encode('asset-end\\n' + contentHash));
     };
-    if (globalThis.holdPuppet === id) globalThis.releasePuppet = sendPuppet;
-    else sendPuppet();
+    if (globalThis.holdPuppet === asset.name) globalThis.releasePuppet = sendAsset;
+    else sendAsset();
   } else if (frame.startsWith('puppet-select\\n')) {
     const id = JSON.parse(frame.slice(frame.indexOf('\\n') + 1)).id;
     deliver(enc.encode('puppet-selected\\n' + JSON.stringify({ id })));
@@ -219,9 +209,11 @@ const playReply = async (id, stamp, text) => {
   endSpeech(id, stamp);
   await until(() => globalThis.heardFrames?.some(frame => frame.stamp === stamp));
 };
-globalThis.replyFromHub = (id, stamp, commentary = [], timing_ms = 5, extra = {}, image) => {
-  if (image) deliverRelay(new Uint8Array([...new TextEncoder().encode('hub-chunk\\n'), ...image]));
-  relayFrame('hub-end', { id, commentary, instructions: [], timing_ms, stamp, ...extra });
+globalThis.replyFromHub = (id, stamp, commentary = [], timing_ms = 5, extra = {}) => relayFrame('reply', { id, commentary, instructions: [], timing_ms, stamp, ...extra });
+globalThis.testPicture = async (sent) => {
+  const contentHash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', sent))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  testAssets[contentHash] = { name: 'picture', encoding: 'identity', originalSize: sent.length, sent: [...sent] };
+  return { mime: 'image/png', contentHash };
 };
 window.addEventListener('error', (event) => { document.body.dataset.browserError = event.message; });
 window.addEventListener('unhandledrejection', (event) => { document.body.dataset.browserError = String(event.reason?.stack || event.reason); });
@@ -1109,7 +1101,7 @@ for (const [width, height] of [[1440, 900], [390, 844]]) test(`a full display pa
   const result = await driveLifecycle(`window.addEventListener('test-ready', () => { document.body.dataset.ready = 'yes'; });`, async ({ page, evaluate, until }) => {
     await page('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 1, mobile: false });
     await until(`document.body?.dataset.ready === 'yes'`);
-    await evaluate(`replyFromHub('unknown', 'display', [], 1, { display: { markdown: 'Pick these words\\n\\n| a | b |\\n|---|---|\\n| one | two |', image: { mime: 'image/png' } } }, Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGM4kGAARww4OQA6Fg/BwfqvjwAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0)))`);
+    await evaluate(`testPicture(Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGM4kGAARww4OQA6Fg/BwfqvjwAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0))).then((image) => replyFromHub('unknown', 'display', [], 1, { display: { markdown: 'Pick these words\\n\\n| a | b |\\n|---|---|\\n| one | two |', image } }))`);
     await until(`document.querySelector('#display img')?.naturalWidth === 4`);
     await until(`document.querySelector('.grip').getAttribute('aria-orientation') === '${width < 720 ? 'horizontal' : 'vertical'}'`);
     await evaluate(`globalThis.popstates = 0; addEventListener('popstate', () => popstates++); 0`);
@@ -1385,7 +1377,7 @@ window.addEventListener('test-ready', async () => {
   document.body.dataset.result = JSON.stringify({ requests: puppetRequests, cacheKeys: [...puppetCache.keys()].map((url) => new URL(url).pathname.split('/').at(-1)), clipMovement, firstVisible: { ...firstVisible, order: firstVisible.order.slice(0, 1) } });
 });
 `);
-  assert.deepEqual(result, { requests: ['42'], cacheKeys: ['hash-42.vrm', 'sit-hash.motion', 'idle-hash.motion'], clipMovement: { before: 0, after: 2, loaded: [['sit', { clip: 'sit.fbx' }], ['idle', { clip: 'idle.fbx' }]] }, firstVisible: { playable: 'Standing', order: ['42'] } }, stderr);
+  assert.deepEqual(result, { requests: ['42'], cacheKeys: ['42', 'sit.fbx', 'idle.fbx'].map(hashOf), clipMovement: { before: 0, after: 2, loaded: [['sit', { clip: 'sit.fbx' }], ['idle', { clip: 'idle.fbx' }]] }, firstVisible: { playable: 'Standing', order: ['42'] } }, stderr);
 });
 
 test('a first switch to an unseen puppet sits right after its first render, with no relay traffic between, and the selector stays live', async () => {
@@ -1532,8 +1524,9 @@ window.addEventListener('test-ready', () => {
 
 test('a display payload appears newest first without changing the puppet gesture while a plain hub reply adds nothing', async () => {
   const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', () => {
-  replyFromHub('unknown', 'display_1', [], 1, { display: { markdown: '**Result** details', link: 'https://example.test/result', image: { mime: 'image/png' } } }, Uint8Array.from([137,80,78,71,13,10,26,10]));
+window.addEventListener('test-ready', async () => {
+  const image = await testPicture(Uint8Array.from([137,80,78,71,13,10,26,10]));
+  replyFromHub('unknown', 'display_1', [], 1, { display: { markdown: '**Result** details', link: 'https://example.test/result', image } });
   replyFromHub('unknown', 'display_2', [], 1, { display: { markdown: 'Newest' } });
   replyFromHub('unknown', 'plain', ['plain'], 1);
   until(() => globalThis.hubAcks?.length === 3 && document.querySelectorAll('.display-item').length === 2).then(() => {
@@ -1544,24 +1537,28 @@ window.addEventListener('test-ready', () => {
   assert.deepEqual(result, { count: 2, first: 'Newest', link: 'https://example.test/result', image: true, gestured: false }, stderr);
 });
 
-test('a display image in hub-chunk frames shows whole once its hub-end arrives, and a bare hub-end is a reply without one', async () => {
+test('a spoken reply asks for its picture only as its words start, and one that cannot be had says so beside the words', async () => {
   const { result, stderr } = await runPage(`
-window.addEventListener('test-ready', () => {
-  const enc = new TextEncoder();
-  const join = (...parts) => { const out = new Uint8Array(parts.reduce((n, part) => n + part.length, 0)); parts.reduce((at, part) => { out.set(part, at); return at + part.length; }, 0); return out; };
+window.addEventListener('test-ready', async () => {
   const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGM4kGAARww4OQA6Fg/BwfqvjwAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0));
-  deliverRelay(join(enc.encode('hub-chunk\\n'), png.subarray(0, 20)));
-  deliverRelay(join(enc.encode('hub-chunk\\n'), png.subarray(20)));
-  deliverRelay(enc.encode('hub-end\\n' + JSON.stringify({ id: 'unknown', commentary: [], instructions: [], timing_ms: 1, stamp: 'chunked', display: { markdown: 'Chunked', image: { mime: 'image/png' } } })));
-  deliverRelay(enc.encode('hub-end\\n' + JSON.stringify({ id: 'unknown', commentary: [], instructions: [], timing_ms: 1, stamp: 'bare', display: { markdown: 'Bare' } })));
-  until(() => globalThis.hubAcks?.includes('bare') && document.querySelectorAll('.display-item').length === 2).then(async () => {
-    const image = document.querySelector('.display-item:last-child img');
-    const bytes = new Uint8Array(await (await fetch(image.src)).arrayBuffer());
-    document.body.dataset.result = JSON.stringify({ acks: globalThis.hubAcks, items: [...document.querySelectorAll('.display-item')].map((item) => item.textContent), whole: bytes.length === png.length && bytes.every((byte, index) => byte === png[index]), bareImage: Boolean(document.querySelector('.display-item:first-child img')) });
-  });
+  const image = await testPicture(png);
+  const asked = () => sentVerbs.filter((verb) => verb === 'asset').length;
+  await until(() => transferOrder.includes('idle.fbx'));
+  const before = asked();
+  replyFromHub('unknown', 'spoken', ['Here it is.'], 1, { display: { markdown: 'Shown', image } });
+  await until(() => globalThis.hubAcks?.includes('spoken'));
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const early = asked() - before;
+  speech('unknown', 'spoken', 'Here it is.');
+  endSpeech('unknown', 'spoken');
+  await until(() => document.querySelector('.display-item img')?.naturalWidth === 4);
+  const bytes = new Uint8Array(await (await fetch(document.querySelector('.display-item img').src)).arrayBuffer());
+  replyFromHub('unknown', 'lost', [], 1, { display: { markdown: 'Without', image: { mime: 'image/png', contentHash: 'f'.repeat(64) } } });
+  await until(() => /unavailable/.test(document.querySelector('.display-item')?.textContent));
+  document.body.dataset.result = JSON.stringify({ early, asked: asked() - before, items: [...document.querySelectorAll('.display-item')].map((item) => item.textContent), whole: bytes.length === png.length && bytes.every((byte, index) => byte === png[index]) });
 });
 `);
-  assert.deepEqual(result, { acks: ['chunked', 'bare'], items: ['Bare', 'Chunked'], whole: true, bareImage: false }, stderr);
+  assert.deepEqual(result, { early: 0, asked: 2, items: ['WithoutPicture unavailable: no such asset', 'Shown'], whole: true }, stderr);
 });
 
 for (const size of ['720,1280', '1440,900']) test(`the delegation log keeps its newest entry in view at ${size}`, async () => {
@@ -2908,6 +2905,25 @@ test('a relay lost mid-call is reported as a page error once the relay is back',
   assert.deepEqual(result, { fleetLines: ['fleet-error: voice/page — Error: Live session closed: connection lost'] });
 });
 
+test('a picture cut short by a lost relay is asked for again once the relay is back', async () => {
+  const result = await runWakePage(`
+    const image = await testPicture(Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAQAAAADCAIAAAA7ljmRAAAAEElEQVR4nGM4kGAARww4OQA6Fg/BwfqvjwAAAABJRU5ErkJggg=='), (c) => c.charCodeAt(0)));
+    globalThis.holdPuppet = 'picture';
+    replyFromHub('unknown', 'cut', [], 1, { display: { markdown: 'Shown', image } });
+    await until(() => globalThis.releasePuppet);
+    loseRelay(new Error('relay closed'));
+    await until(() => document.querySelector('#status').textContent.includes('connection lost'));
+    globalThis.holdPuppet = null;
+    const between = document.querySelector('.display-item').textContent;
+    document.querySelector('#puppet').click();
+    await until(() => globalThis.answerAuth);
+    answerAuth(true);
+    await until(() => document.querySelector('.display-item img')?.naturalWidth === 4);
+    return { between, after: document.querySelector('.display-item').textContent };
+  `);
+  assert.deepEqual(result, { between: 'Shown', after: 'Shown' });
+});
+
 test('a relay lost while the page was hidden ends the call without a page error', async () => {
   const result = await runWakePage(`
     Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
@@ -3526,7 +3542,7 @@ for (const [screenWidth, screenHeight] of [[390, 844], [844, 390]]) for (const [
       const context = canvas.getContext('2d');
       context.fillStyle = '#3060e0'; context.fillRect(0, 0, ${width}, ${height});
       const bytes = new Uint8Array(await (await new Promise((resolve) => canvas.toBlob(resolve))).arrayBuffer());
-      replyFromHub('unknown', 'display', [], 1, { display: { image: { mime: 'image/png' } } }, bytes);
+      replyFromHub('unknown', 'display', [], 1, { display: { image: await testPicture(bytes) } });
       return 0;
     })()`);
     await until(`document.querySelector('#display img')?.naturalWidth === ${width}`);
@@ -3555,7 +3571,7 @@ for (const [screenWidth, screenHeight] of [[390, 844], [844, 390]]) for (const [
 test("a figure's saved choice in the page's menu survives a reload, another figure and a lost context, and an unsaved one does not; Defaults and forgetting the token clear it", async () => {
   const setup = `
 globalThis.skipTap = true;
-puppetCache.get = (url) => ({ clone: () => fetch(url.endsWith('.vrm') ? '/figure.glb' : '/clip.json') });
+puppetCache.get = (url) => ({ clone: () => fetch(/^\\d+$/.test(testAssets[url.split('/').at(-1)].name) ? '/figure.glb' : '/clip.json') });
 Element.prototype.setPointerCapture = () => {};
 globalThis.at = (selector) => document.querySelector(selector);
 globalThis.standing = () => at('.menu-toggle') && [at('.menu-toggle').getAttribute('aria-pressed'), at('[aria-label="Hue"]').getAttribute('aria-valuenow')].join();

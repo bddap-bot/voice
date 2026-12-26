@@ -176,7 +176,8 @@ struct Fetched {
 /// Refuses a figure whose arm spread is missing, or was measured on another body or against other clips than the server plays now.
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
-    let (bytes, label) = figure(relay, &avatar)?;
+    let label = format!("{}{}", avatar.id, if avatar.exporter.is_some() { " exporter file" } else { "" });
+    let bytes = relay.figure(&avatar).map_err(|error| format!("{label}: {error}"))?;
     let (model, core) = Model::worn(&bytes).map_err(|error| format!("{label}: {error}"))?;
     drop(bytes);
     if avatar.exporter.is_some() && model.imported {
@@ -198,14 +199,6 @@ fn worn(bytes: &[u8], label: &str, renderer: &mut Renderer) -> Result<Puppet, St
     dressed(Fetched { model, clips: Default::default(), core, exporter: false }, label, renderer, &Default::default())
 }
 
-/// The file appearance `avatar` is worn from: its exporter file where the catalog serves one, else its `.vrm`; with how errors name it.
-fn figure(relay: &mut Relay, avatar: &relay::Avatar) -> Result<(Vec<u8>, String), String> {
-    match avatar.exporter {
-        Some(_) => Ok((relay.exporter(avatar)?, format!("{} exporter file", avatar.id))),
-        None => Ok((relay.puppet(avatar)?, avatar.id.clone())),
-    }
-}
-
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
 fn served(relay: &mut Relay, model: &Model) -> Result<(HashMap<String, Clip>, String, Vec<String>), String> {
     let entries = relay.clips()?;
@@ -218,10 +211,6 @@ fn played_clips(entries: &[relay::ClipEntry], mut read: impl FnMut(&relay::ClipE
     let mut sources = vec![(motion::WALK.to_owned(), vrm::arms::walk_source())];
     let mut unread = Vec::new();
     for entry in entries.iter().filter(|entry| played(&entry.action)) {
-        if !["fbx", "motion"].contains(&entry.format.as_str()) {
-            tracing::info!("{}: {} clips are not played natively", entry.name, entry.format);
-            continue;
-        }
         let reference = clearance::reference(&entry.action);
         if reference {
             sources.push((entry.action.clone(), entry.content_hash.clone()));
@@ -897,17 +886,17 @@ fn session(token: &Token, state: &std::path::Path, args: &[String]) -> Result<()
     Err(format!("dormant {:.1} s after the summon, before the hold ended", summoned.elapsed().as_secs_f64()))
 }
 
-/// A hub display, its JSON and the trailer its image or object travels in, before the headset at the nearest a window is seen from: each card view held `seconds`, an object beside it; to check a display on the device without a session.
+/// A hub display, its JSON and the file of the image or object it names, before the headset at the nearest a window is seen from: each card view held `seconds`, an object beside it; to check a display on the device without a session.
 fn card(args: &[String]) -> Result<(), String> {
-    let usage = "usage: voice-vr card <display.json> [<trailer>] <seconds>";
-    let (file, trailer, seconds) = match args {
+    let usage = "usage: voice-vr card <display.json> [<picture>] <seconds>";
+    let (file, picture, seconds) = match args {
         [file, seconds] => (file, None, seconds),
-        [file, trailer, seconds] => (file, Some(trailer), seconds),
+        [file, picture, seconds] => (file, Some(picture), seconds),
         _ => return Err(usage.into()),
     };
     let hold = Duration::from_secs(seconds.parse().map_err(|_| usage)?);
     let read = |file: &String| std::fs::read(file).map_err(|error| format!("{file}: {error}"));
-    let mut shown = hub::Display::read(&read(file)?, &trailer.map(read).transpose()?.unwrap_or_default())?;
+    let mut shown = hub::Display::read(&read(file)?, picture.map(read).transpose()?)?;
     tracing::info!("display shown: {}", shown.items().join(" "));
     let gpu = Rc::new(vulkan::Gpu::new(Some(Runtime::init()?))?);
     let runtime = gpu.vr.as_ref().expect("the card's device was made for SteamVR");
@@ -1207,14 +1196,9 @@ mod tests {
     }
 
     fn serving(cache: &std::path::Path, figure: &[u8]) -> (String, Relay) {
-        let (hash, frames) = relay::served("puppet", "a", figure, true);
+        let (hash, frames) = relay::served(figure, true);
         let catalog = serde_json::json!({ "avatars": [{ "id": "a", "contentHash": hash }] });
-        (hash, relay::scripted(cache, move |verb, _| match verb {
-            "puppets" => vec![format!("puppets\n{catalog}").into_bytes()],
-            "clips" => vec![b"clips\n{\"clips\":[]}".to_vec()],
-            "puppet" => frames.clone(),
-            _ => Vec::new(),
-        }))
+        (hash.clone(), relay::serving(cache, catalog, [(hash, frames)]))
     }
 
     #[test]
@@ -1245,19 +1229,12 @@ mod tests {
 
     /// A server whose catalog serves `figure` as `.vrm` appearances "a" and "b", and `exporter` as the exporter file of "a" alone, with no clips.
     fn serving_exporter(cache: &std::path::Path, figure: &[u8], exporter: &[u8]) -> Relay {
-        let (figure_hash, puppet) = relay::served("puppet", "b", figure, true);
-        let (exporter_hash, stored) = relay::served("exporter", "a", exporter, false);
+        let (figure, exporter) = (relay::served(figure, true), relay::served(exporter, false));
         let catalog = serde_json::json!({ "avatars": [
-            { "id": "a", "contentHash": figure_hash, "exporter": { "contentHash": exporter_hash } },
-            { "id": "b", "contentHash": figure_hash },
+            { "id": "a", "contentHash": figure.0, "exporter": { "contentHash": exporter.0 } },
+            { "id": "b", "contentHash": figure.0 },
         ] });
-        relay::scripted(cache, move |verb, request| match verb {
-            "puppets" => vec![format!("puppets\n{catalog}").into_bytes()],
-            "clips" => vec![b"clips\n{\"clips\":[]}".to_vec()],
-            "puppet" if request["id"] == "b" => puppet.clone(),
-            "exporter" if request["id"] == "a" => stored.clone(),
-            _ => Vec::new(),
-        })
+        relay::serving(cache, catalog, [figure, exporter])
     }
 
     #[test]

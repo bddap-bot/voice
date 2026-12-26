@@ -264,7 +264,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
-        let glided = glide(&puppet, &puppet.mover.core, &crate::figure(&mut relay, avatar)?.0)?;
+        let glided = glide(&puppet, &puppet.mover.core, &relay.figure(avatar)?)?;
         // Standing still for the stance views, since two files of one appearance draw different idles by here and their windows would not compare.
         puppet.animator = still();
         let mut grounded = Vec::new();

@@ -14,7 +14,10 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-const TRANSFER = /^(puppet|exporter|motion)-(start|chunk|end|error)$/;
+export const CACHE = 'voice-assets';
+const ENCODINGS = ['br', 'gzip'].filter((encoding) => {
+  try { new DecompressionStream(encoding); return true; } catch { return false; }
+});
 
 export class PuppetChannel {
   constructor(send, cache = caches, cacheScope = () => '', transferTimeout = 30000) {
@@ -25,12 +28,9 @@ export class PuppetChannel {
     this.catalogWaiter = null;
     this.clipCatalogWaiter = null;
     this.selectionWaiter = null;
-    this.transfer = null;
+    this.transfers = new Map();
     this.transferTail = Promise.resolve();
     this.epoch = 0;
-  }
-  cacheRequest(kind, name, format) {
-    return new Request(new URL(`.private-${kind === 'motion' ? 'motion' : 'puppets'}/${encodeURIComponent(this.cacheScope())}/${encodeURIComponent(name)}.${format}`, location.href));
   }
   async catalog() {
     if (this.catalogWaiter) return this.catalogWaiter.promise;
@@ -64,58 +64,99 @@ export class PuppetChannel {
       if (this.clipCatalogWaiter === waiter) this.clipCatalogWaiter = null;
     }
   }
-  motionBytes(entry) {
-    return this.transferBytes('motion', entry.name, entry.contentHash, 'motion', { clipHash: entry.contentHash });
+  motionBytes({ motion }) {
+    return this.kept(motion.contentHash);
   }
-  // The file the overlay wears `avatar` from: its exporter file, sent as stored, where the catalog serves one.
-  avatarBytes({ id, contentHash = '', exporter }) {
-    return exporter ? this.transferBytes('exporter', id, exporter.contentHash, 'glb') : this.transferBytes('puppet', id, contentHash, 'vrm');
+  // The file the overlay wears an avatar from: its exporter file where the catalog serves one.
+  avatarBytes({ contentHash, exporter }) {
+    return this.kept(exporter?.contentHash ?? contentHash);
   }
-  transferBytes(kind, id, contentHash, format, fields = {}) {
+  // An asset the device keeps, fetched after those asked for before it.
+  kept(contentHash) {
     const epoch = this.epoch;
-    const operation = this.transferTail.then(() => this.runTransfer(kind, id, contentHash, format, fields, epoch));
+    const operation = this.transferTail.then(async () => {
+      const cache = await this.cacheStorage.open(CACHE);
+      const request = new Request(new URL(`.private-assets/${encodeURIComponent(this.cacheScope())}/${contentHash}`, location.href));
+      const saved = await cache.match(request);
+      if (epoch !== this.epoch) throw new Error('connection replaced');
+      if (saved) return saved.arrayBuffer();
+      const bytes = await this.asset(contentHash);
+      cache.put(request, new Response(bytes)).catch(() => {});
+      return bytes;
+    });
     this.transferTail = operation.catch(() => {});
     return operation;
   }
-  async runTransfer(kind, id, contentHash, format, fields, epoch) {
-    const cache = await this.cacheStorage.open('voice-puppets-v2');
-    const request = this.cacheRequest(kind, contentHash || id, format);
-    const saved = await cache.match(request);
-    if (epoch !== this.epoch) throw new Error('connection replaced');
-    if (saved) return saved.arrayBuffer();
+  async asset(contentHash) {
+    const underway = this.transfers.get(contentHash);
+    if (underway) return underway.waiting.promise;
     const waiting = deferred();
-    const encodings = kind === 'exporter' ? ['identity'] : ['br', 'gzip'].filter((encoding) => {
-      try { new DecompressionStream(encoding); return true; } catch { return false; }
-    });
-    const transfer = { kind, id, encodings, contentHash, size: null, originalSize: null, encoding: null, total: 0, chunks: [], waiting, cache, request, timer: null };
+    const transfer = { contentHash, start: null, total: 0, chunks: [], waiting, timer: null };
     transfer.progress = () => {
       clearTimeout(transfer.timer);
-      transfer.timer = setTimeout(() => waiting.reject(new Error('puppet transfer timed out')), this.transferTimeout);
+      transfer.timer = setTimeout(() => waiting.reject(new Error('asset transfer timed out')), this.transferTimeout);
     };
-    this.transfer = transfer;
+    this.transfers.set(contentHash, transfer);
     transfer.progress();
     try {
-      await this.send(`${kind}\n${JSON.stringify({ id, encodings, ...fields })}`);
+      await this.send(`asset\n${JSON.stringify({ contentHash, encodings: ENCODINGS })}`);
       return await waiting.promise;
+    } catch (error) {
+      waiting.reject(error);
+      throw error;
     } finally {
-      clearTimeout(transfer.timer);
-      if (this.transfer === transfer) this.transfer = null;
+      this.finish(transfer);
     }
   }
-  abandon(transfer, message) {
-    if (this.transfer === transfer) this.transfer = null;
+  finish(transfer) {
     clearTimeout(transfer.timer);
-    transfer.waiting.reject(new Error(message));
-    return true;
+    if (this.transfers.get(transfer.contentHash) === transfer) this.transfers.delete(transfer.contentHash);
   }
-  current(kind, id) {
-    return this.transfer?.kind === kind && this.transfer.id === id ? this.transfer : null;
+  abandon(transfer, message) {
+    this.finish(transfer);
+    transfer.waiting.reject(new Error(message));
+  }
+  receiveAsset(step, bytes, offset) {
+    const [head, body] = line(bytes, offset);
+    const value = step === 'start' || step === 'error' ? JSON.parse(head) : { contentHash: head };
+    const transfer = this.transfers.get(value.contentHash);
+    if (!transfer) return;
+    if (step === 'error') return this.abandon(transfer, value.message);
+    if (step === 'start') {
+      if (transfer.start || ![value.size, value.originalSize].every((size) => Number.isSafeInteger(size) && size > 0) || !['identity', ...ENCODINGS].includes(value.encoding)) return this.abandon(transfer, 'invalid asset transfer');
+      transfer.start = value;
+      return transfer.progress();
+    }
+    // Left from a transfer of the same asset given up here before; the server sends it again after these.
+    if (!transfer.start) return transfer.progress();
+    const { size, originalSize, encoding } = transfer.start;
+    if (step === 'chunk') {
+      const chunk = bytes.slice(body);
+      transfer.total += chunk.length;
+      if (transfer.total > size) return this.abandon(transfer, 'asset exceeds its advertised size');
+      transfer.chunks.push(chunk);
+      return transfer.progress();
+    }
+    if (transfer.total !== size) return this.abandon(transfer, 'incomplete asset transfer');
+    this.finish(transfer);
+    const whole = async () => {
+      const sent = new Blob(transfer.chunks);
+      const decoded = await (encoding === 'identity' ? sent : new Response(sent.stream().pipeThrough(new DecompressionStream(encoding)))).arrayBuffer();
+      const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', decoded)), (byte) => byte.toString(16).padStart(2, '0')).join('');
+      if (decoded.byteLength !== originalSize || hash !== transfer.contentHash) throw new Error('the asset is not the one asked for');
+      return decoded;
+    };
+    transfer.waiting.resolve(whole());
   }
   async receive(raw) {
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
     const [verb, offset] = line(bytes);
-    const [, kind, step] = TRANSFER.exec(verb) ?? [];
-    if (!kind && !verb.startsWith('puppet') && !verb.startsWith('clips')) return false;
+    const step = /^asset-(start|chunk|end|error)$/.exec(verb)?.[1];
+    if (step) {
+      this.receiveAsset(step, bytes, offset);
+      return true;
+    }
+    if (!verb.startsWith('puppet') && !verb.startsWith('clips')) return false;
     if (verb === 'clips') {
       const waiter = this.clipCatalogWaiter;
       this.clipCatalogWaiter = null;
@@ -147,57 +188,6 @@ export class PuppetChannel {
       else this.selectionWaiter?.reject(new Error(value.message));
       return true;
     }
-    if (step === 'start') {
-      const value = JSON.parse(decoder.decode(bytes.subarray(offset)));
-      const transfer = this.current(kind, value.id);
-      if (!transfer) return true;
-      if (transfer.size !== null || !Number.isSafeInteger(value.size) || value.size <= 0 || !Number.isSafeInteger(value.originalSize) || value.originalSize <= 0 || !transfer.encodings.includes(value.encoding) || value.contentHash !== transfer.contentHash) return this.abandon(transfer, 'invalid transfer');
-      transfer.size = value.size;
-      transfer.originalSize = value.originalSize;
-      transfer.encoding = value.encoding;
-      transfer.progress();
-      return true;
-    }
-    if (step === 'chunk') {
-      const [id, body] = line(bytes, offset);
-      const transfer = this.current(kind, id);
-      if (!transfer) return true;
-      if (transfer.size === null) return this.abandon(transfer, 'transfer chunk before start');
-      const chunk = bytes.slice(body);
-      transfer.total += chunk.length;
-      if (transfer.total > transfer.size) return this.abandon(transfer, 'puppet exceeds advertised size');
-      transfer.chunks.push(chunk);
-      transfer.progress();
-      return true;
-    }
-    if (step === 'end') {
-      const transfer = this.current(kind, decoder.decode(bytes.subarray(offset)));
-      if (!transfer) return true;
-      if (transfer.total !== transfer.size) return this.abandon(transfer, 'incomplete puppet transfer');
-      this.transfer = null;
-      clearTimeout(transfer.timer);
-      const complete = new Uint8Array(transfer.total);
-      let at = 0;
-      for (const chunk of transfer.chunks) {
-        complete.set(chunk, at);
-        at += chunk.length;
-      }
-      const decoded = transfer.encoding === 'identity' ? complete.buffer : await new Response(new Response(complete).body.pipeThrough(new DecompressionStream(transfer.encoding))).arrayBuffer();
-      if (decoded.byteLength !== transfer.originalSize) return this.abandon(transfer, 'invalid decompressed puppet size');
-      if (kind === 'exporter') {
-        const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', decoded)), (byte) => byte.toString(16).padStart(2, '0')).join('');
-        if (hash !== transfer.contentHash) return this.abandon(transfer, 'the avatar file is not the one its catalog names');
-      }
-      transfer.waiting.resolve(decoded);
-      transfer.cache.put(transfer.request, new Response(decoded, { headers: { 'content-type': 'model/gltf-binary' } })).catch(() => {});
-      return true;
-    }
-    if (step === 'error') {
-      const value = JSON.parse(decoder.decode(bytes.subarray(offset)));
-      const transfer = this.transfer;
-      if (transfer && value.code !== 'busy' && transfer.kind === kind && (!value.id || value.id === transfer.id)) this.abandon(transfer, value.message);
-      return true;
-    }
     return true;
   }
   fail(error) {
@@ -205,13 +195,13 @@ export class PuppetChannel {
     this.catalogWaiter?.reject(error);
     this.clipCatalogWaiter?.reject(error);
     this.selectionWaiter?.reject(error);
-    this.transfer?.waiting.reject(error);
+    for (const transfer of this.transfers.values()) transfer.waiting.reject(error);
+    this.transfers.clear();
     this.catalogWaiter = null;
     this.clipCatalogWaiter = null;
     this.selectionWaiter = null;
-    this.transfer = null;
   }
   clearCache() {
-    return this.cacheStorage.delete('voice-puppets-v2');
+    return this.cacheStorage.delete(CACHE);
   }
 }

@@ -4,7 +4,7 @@ import { dismissalFailure } from './dismissal-measurements.js';
 import { closedBy, hubReplies, pageErrors, repliesSettled, sessionRecords } from './live-capture.js';
 
 const frame = (at, verb, body) => ({ at, verb, text: `${verb}\n${JSON.stringify(body)}` });
-const reply = (at, stamp, text) => frame(at, 'hub-end', { id: `item_${stamp}`, stamp, commentary: [text] });
+const reply = (at, stamp, text) => frame(at, 'reply', { id: `item_${stamp}`, stamp, commentary: [text] });
 const receipt = (at, stamp, heard, said, reason) => frame(at, 'hub-heard', { id: `item_${stamp}`, stamp, heard, said, reason });
 const records = (id, ...events) => frame(0, 'telemetry', { batch_id: id, events: events.map(([at, name, detail]) => ({ kind: 'session', name, detail, at: at + 50000 })) });
 const playing = (from, to, rms = 0.2) => Array.from({ length: (to - from) / 20 }, (_, index) => ({ at: from + (index + 1) * 20, rms }));

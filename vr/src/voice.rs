@@ -34,6 +34,7 @@ struct Awake {
     activity: Instant,
     mouth: f32,
     hub: Hub,
+    due: hub::Due,
     /// Why the session is not talking yet, or why it never opened, for the board's log.
     notice: Option<String>,
     failed: Option<Instant>,
@@ -175,9 +176,10 @@ impl Voice {
         self.awake.as_ref().is_some_and(|awake| awake.muted)
     }
 
-    /// The newest display a hub reply carried this session, once.
+    /// The next display due this session, once, whole.
     pub fn take_display(&mut self) -> Option<hub::Display> {
-        self.awake.as_mut()?.hub.take_display()
+        let Awake { due, hub, session, .. } = self.awake.as_mut()?;
+        due.take(|| hub.take_display(), |hash| session.send(session::Command::Fetch(hash.to_owned())))
     }
 
     pub fn summon(&mut self) {
@@ -185,7 +187,7 @@ impl Voice {
         self.actions.reset();
         let hub = Hub::new(Speaker::default(), format!("{:016x}", fastrand::u64(..)));
         let session = Session::open(&self.token, &self.cache, self.trace.wake(now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.player.0.clone());
-        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), mouth: 0.0, hub, notice: None, failed: None, _span: tracing::info_span!("session") });
+        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), mouth: 0.0, hub, due: Default::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
     /// Ends the session and releases the microphone; an opened session hands the hub what it never heard and becomes memory for the next.
@@ -291,6 +293,7 @@ impl Voice {
                     Ok((reply, display)) => awake.hub.reply(reply, display, &mut self.trace),
                     Err(error) => tracing::warn!("{error}"),
                 },
+                session::Event::Asset(settled) => awake.due.arrived(settled),
                 session::Event::HubError { id, message } => awake.hub.failed(&id, &message, &mut self.trace),
                 session::Event::AudioSeconds(seconds) => awake.audio_seconds = seconds,
                 session::Event::Closed(reason) if !awake.opened => {
@@ -304,9 +307,11 @@ impl Voice {
                     if std::mem::take(&mut awake.call_opened) && !awake.hub.sleeping() && awake.reopened.is_none_or(|at| at.elapsed() >= REOPEN_EVERY) {
                         tracing::info!("reopening the session with the conversation");
                         awake.hub.connect();
-                        awake.reopened = Some(Instant::now());
+                                                awake.reopened = Some(Instant::now());
                         awake.hub.interrupt(&mut self.trace, "connection closed", now());
                         awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.player.0.clone());
+                        let session = &awake.session;
+                        awake.due.again(|hash| session.send(session::Command::Fetch(hash.to_owned())));
                     } else {
                         ended = Some(format!("session closed: {reason}"));
                     }

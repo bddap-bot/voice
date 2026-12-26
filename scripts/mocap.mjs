@@ -231,7 +231,7 @@ async function main() {
   console.log(`${clips.length} clips written to ${out}`);
 }
 
-const plain = (name) => typeof name === 'string' && /^[^/\\]+\.(fbx|vrma|motion)$/i.test(name);
+const plain = (name) => typeof name === 'string' && /^[^/\\]+\.(fbx|motion)$/i.test(name);
 const digest = (file) => createHash('sha256').update(fs.readFileSync(file)).digest('hex');
 
 export function install(out, catalog, source, clips) {

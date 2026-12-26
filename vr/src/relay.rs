@@ -13,9 +13,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The longest a transfer may wait for its start or its next chunk: a large asset over a slow link takes longer than this in all.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_FRAME: usize = 32 << 20;
-const MAX_ASSET: usize = 256 << 20;
-/// An avatar's exporter file, sent as stored, runs to a gigabyte.
-const MAX_STORED: usize = 2 << 30;
+/// An avatar's exporter file runs to a gigabyte.
+const MAX_ASSET: usize = 2 << 30;
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Deserialize)]
@@ -38,36 +37,14 @@ pub struct Avatar {
     #[serde(rename = "contentHash")]
     pub content_hash: String,
     #[serde(default)]
-    pub exporter: Option<Exporter>,
+    pub exporter: Option<Asset>,
 }
 
-#[derive(Clone, Deserialize)]
-pub struct Exporter {
+/// What names an asset: the hash of its bytes, by which it is asked for.
+#[derive(Clone, Debug, Deserialize)]
+pub struct Asset {
     #[serde(rename = "contentHash")]
     pub content_hash: String,
-}
-
-/// How the server sends a file: gzipped, or as stored, which the hash it names can check.
-#[derive(Clone, Copy, PartialEq)]
-enum Sent {
-    Gzip,
-    AsStored,
-}
-
-impl Sent {
-    fn name(self) -> &'static str {
-        match self {
-            Sent::Gzip => "gzip",
-            Sent::AsStored => "identity",
-        }
-    }
-
-    fn max(self) -> usize {
-        match self {
-            Sent::Gzip => MAX_ASSET,
-            Sent::AsStored => MAX_STORED,
-        }
-    }
 }
 
 #[derive(Deserialize)]
@@ -79,9 +56,11 @@ pub struct Catalog {
 pub struct ClipEntry {
     pub action: String,
     pub name: String,
-    pub format: String,
+    /// The clip as authored, which an arm spread is measured against.
     #[serde(rename = "contentHash")]
     pub content_hash: String,
+    /// The clip as joint motion, where the server has it so.
+    pub motion: Option<Asset>,
 }
 
 #[derive(Deserialize)]
@@ -89,15 +68,87 @@ struct Clips {
     clips: Vec<ClipEntry>,
 }
 
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Encoding {
+    Gzip,
+    Identity,
+}
+
 #[derive(Deserialize)]
 struct Start {
-    id: String,
     size: usize,
     #[serde(rename = "originalSize")]
     original_size: usize,
-    #[serde(rename = "contentHash")]
-    content_hash: String,
-    encoding: String,
+    encoding: Encoding,
+}
+
+/// An asset on its way.
+pub struct Transfer {
+    hash: String,
+    start: Option<Start>,
+    sent: Vec<u8>,
+    deadline: Instant,
+}
+
+impl Transfer {
+    pub fn new(hash: &str) -> Transfer {
+        Transfer { hash: hash.to_owned(), start: None, sent: Vec::new(), deadline: Instant::now() + TRANSFER_TIMEOUT }
+    }
+
+    /// The body of the `asset` request that starts it.
+    pub fn request(&self) -> Value {
+        json!({ "contentHash": self.hash, "encodings": ["gzip"] })
+    }
+
+    /// When it is given up unless another of its frames comes.
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Takes a frame from the server, and returns the asset or why it failed once that is settled; a frame that is not this asset's changes nothing.
+    pub fn frame(&mut self, verb: &str, body: &[u8]) -> Option<Result<Vec<u8>, String>> {
+        let step = verb.strip_prefix("asset-")?;
+        let (head, chunk) = split(body);
+        let value: Value = if matches!(step, "start" | "error") { serde_json::from_str(head).ok()? } else { json!({ "contentHash": head }) };
+        if value["contentHash"] != *self.hash {
+            return None;
+        }
+        self.deadline = Instant::now() + TRANSFER_TIMEOUT;
+        match (step, &self.start) {
+            ("error", _) => Some(Err(message(body))),
+            ("start", None) => match serde_json::from_value::<Start>(value) {
+                Ok(start) if [start.size, start.original_size].iter().all(|size| (1..=MAX_ASSET).contains(size)) => {
+                    self.sent.reserve(start.size);
+                    self.start = Some(start);
+                    None
+                }
+                _ => Some(Err("invalid asset transfer".into())),
+            },
+            ("chunk", Some(start)) => {
+                self.sent.extend_from_slice(chunk);
+                (self.sent.len() > start.size).then(|| Err("exceeds its advertised size".into()))
+            }
+            ("end", Some(start)) if self.sent.len() < start.size => Some(Err("incomplete transfer".into())),
+            ("end", Some(start)) => {
+                let sent = std::mem::take(&mut self.sent);
+                let bytes = match start.encoding {
+                    Encoding::Identity => sent,
+                    Encoding::Gzip => {
+                        let mut bytes = Vec::with_capacity(start.original_size);
+                        if let Err(error) = flate2::read::GzDecoder::new(sent.as_slice()).take(start.original_size as u64 + 1).read_to_end(&mut bytes) {
+                            return Some(Err(error.to_string()));
+                        }
+                        bytes
+                    }
+                };
+                Some(if bytes.len() == start.original_size && sha256(&bytes) == self.hash { Ok(bytes) } else { Err("the asset sent is not the one asked for".into()) })
+            }
+            // Left from a transfer of the same asset given up here before.
+            (_, None) => None,
+            _ => Some(Err(format!("asset {step} out of order"))),
+        }
+    }
 }
 
 pub struct Relay {
@@ -119,7 +170,6 @@ struct Iroh {
     connection: iroh::endpoint::Connection,
     send: Option<iroh::endpoint::SendStream>,
     recv: Option<iroh::endpoint::RecvStream>,
-    join: HubJoin,
 }
 
 async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>, String> {
@@ -132,38 +182,6 @@ async fn read_frame(recv: &mut iroh::endpoint::RecvStream) -> Result<Vec<u8>, St
     let mut frame = vec![0u8; length];
     recv.read_exact(&mut frame).await.map_err(|error| format!("relay read: {error}"))?;
     Ok(frame)
-}
-
-/// A hub reply rides the relay's bulk lane as `hub-chunk` frames ahead of its `hub-end`, so an answer can overtake it.
-#[derive(Default)]
-struct HubJoin(Vec<u8>);
-
-impl HubJoin {
-    fn frame(&mut self, frame: Vec<u8>) -> Result<Option<Vec<u8>>, String> {
-        if let Some(chunk) = frame.strip_prefix(b"hub-chunk\n") {
-            if self.0.len() + chunk.len() > MAX_FRAME {
-                return Err(format!("hub display over {MAX_FRAME} bytes"));
-            }
-            self.0.extend_from_slice(chunk);
-            return Ok(None);
-        }
-        let Some(line) = frame.strip_prefix(b"hub-end\n") else { return Ok(Some(frame)) };
-        let image = std::mem::take(&mut self.0);
-        let mut joined = [b"hub\n", line].concat();
-        if !image.is_empty() {
-            joined.push(b'\n');
-            joined.extend(image);
-        }
-        Ok(Some(joined))
-    }
-}
-
-async fn read_joined(recv: &mut iroh::endpoint::RecvStream, join: &mut HubJoin) -> Result<Vec<u8>, String> {
-    loop {
-        if let Some(frame) = join.frame(read_frame(recv).await?)? {
-            return Ok(frame);
-        }
-    }
 }
 
 pub fn split(frame: &[u8]) -> (&str, &[u8]) {
@@ -184,7 +202,7 @@ fn dial(address: &iroh::EndpointAddr) -> Result<Iroh, String> {
         Ok::<_, String>((connection, send, recv))
     });
     match opened {
-        Ok((connection, send, recv)) => Ok(Iroh { runtime: Arc::new(runtime), endpoint, connection, send: Some(send), recv: Some(recv), join: HubJoin::default() }),
+        Ok((connection, send, recv)) => Ok(Iroh { runtime: Arc::new(runtime), endpoint, connection, send: Some(send), recv: Some(recv) }),
         Err(error) => {
             runtime.block_on(endpoint.close());
             Err(error)
@@ -282,114 +300,44 @@ impl Relay {
         Ok(serde_json::from_slice::<Clips>(&self.request("clips")?).map_err(|error| format!("clip catalog: {error}"))?.clips)
     }
 
-    pub fn puppet(&mut self, avatar: &Avatar) -> Result<Vec<u8>, String> {
-        self.transfer("puppet", &avatar.id, &avatar.content_hash, "vrm", Sent::Gzip, json!({}))
-    }
-
-    pub fn exporter(&mut self, avatar: &Avatar) -> Result<Vec<u8>, String> {
-        let exporter = avatar.exporter.as_ref().ok_or_else(|| format!("exporter {}: the catalog serves no exporter file for it", avatar.id))?;
-        self.transfer("exporter", &avatar.id, &exporter.content_hash, "glb", Sent::AsStored, json!({}))
+    /// The file `avatar` is worn from: its exporter file where the catalog serves one, else its `.vrm`.
+    pub fn figure(&mut self, avatar: &Avatar) -> Result<Vec<u8>, String> {
+        match &avatar.exporter {
+            Some(exporter) => self.asset(&exporter.content_hash, "glb"),
+            None => self.asset(&avatar.content_hash, "vrm"),
+        }
     }
 
     pub fn motion(&mut self, clip: &ClipEntry) -> Result<Vec<u8>, String> {
-        self.transfer("motion", &clip.name, &clip.content_hash, "motion", Sent::Gzip, json!({ "clipHash": clip.content_hash }))
+        self.asset(&clip.motion.as_ref().ok_or("the server has no motion for it")?.content_hash, "motion")
     }
 
-    fn transfer(&mut self, kind: &str, id: &str, content_hash: &str, extension: &str, sent: Sent, mut fields: Value) -> Result<Vec<u8>, String> {
-        if !hex(content_hash) {
-            return Err(format!("{kind} {id}: the catalog's content hash is not hex"));
+    /// The asset with this hash, from the cache or the server; `extension` only names its file in the cache.
+    fn asset(&mut self, hash: &str, extension: &str) -> Result<Vec<u8>, String> {
+        if !hex(hash) {
+            return Err("the catalog's content hash is not hex".into());
         }
-        if let Ok(bytes) = std::fs::read(self.cache.join(format!("{content_hash}.{extension}"))) {
+        let cached = self.cache.join(format!("{hash}.{extension}"));
+        if let Ok(bytes) = std::fs::read(&cached) {
             return Ok(bytes);
         }
-        fields["id"] = id.into();
-        fields["encodings"] = json!([sent.name()]);
-        self.send(format!("{kind}\n{fields}").as_bytes())?;
-        let received = self.receive(kind, id, extension, sent);
-        // The server streams a transfer to its end once started, so a reader that stops early leaves its frames ahead of every later reply.
-        if received.as_ref().is_err_and(|(finished, _)| !finished) {
-            self.broken = true;
-        }
-        received.map_err(|(_, error)| error)
-    }
-
-    /// The transfer of `id` the server answers with, which is the file it holds now: a catalog read before a republish names an older hash.
-    /// Its error says whether the server ended the transfer.
-    fn receive(&mut self, kind: &str, id: &str, extension: &str, sent: Sent) -> Result<Vec<u8>, (bool, String)> {
-        let mut deadline = Instant::now() + TRANSFER_TIMEOUT;
-        let mut start: Option<Start> = None;
-        let mut compressed = Vec::new();
-        loop {
-            let frame = self.recv(deadline).map_err(|error| (false, error))?;
+        let mut transfer = Transfer::new(hash);
+        self.post("asset", Some(&transfer.request()))?;
+        let bytes = loop {
+            let frame = self.recv(transfer.deadline())?;
             let (verb, body) = split(&frame);
-            let Some(step) = verb.strip_prefix(kind).and_then(|rest| rest.strip_prefix('-')) else { continue };
-            match step {
-                "start" => {
-                    let value: Start = serde_json::from_slice(body).map_err(|_| (false, format!("{kind} {id}: invalid transfer start")))?;
-                    if value.id != id {
-                        continue;
-                    }
-                    if start.is_some() || !hex(&value.content_hash) || value.encoding != sent.name() || value.size == 0 || value.original_size == 0 || value.size > sent.max() || value.original_size > sent.max() {
-                        return Err((false, format!("{kind} {id}: invalid transfer")));
-                    }
-                    compressed.reserve(value.size);
-                    start = Some(value);
-                    deadline = Instant::now() + TRANSFER_TIMEOUT;
-                }
-                "chunk" => {
-                    let (chunk_id, chunk) = split(body);
-                    if chunk_id != id {
-                        continue;
-                    }
-                    let size = start.as_ref().ok_or_else(|| (false, format!("{kind} {id}: chunk before start")))?.size;
-                    compressed.extend_from_slice(chunk);
-                    if !chunk.is_empty() {
-                        deadline = Instant::now() + TRANSFER_TIMEOUT;
-                    }
-                    if compressed.len() > size {
-                        return Err((false, format!("{kind} {id}: exceeds its advertised size")));
-                    }
-                }
-                "end" if body == id.as_bytes() => {
-                    let start = start.ok_or_else(|| (true, format!("{kind} {id}: end before start")))?;
-                    if compressed.len() != start.size {
-                        return Err((true, format!("{kind} {id}: incomplete transfer")));
-                    }
-                    let bytes = match sent {
-                        Sent::Gzip => {
-                            let mut bytes = Vec::with_capacity(start.original_size);
-                            flate2::read::GzDecoder::new(compressed.as_slice()).take(start.original_size as u64 + 1).read_to_end(&mut bytes).map_err(|error| (true, format!("{kind} {id}: {error}")))?;
-                            bytes
-                        }
-                        Sent::AsStored => {
-                            let bytes = std::mem::take(&mut compressed);
-                            if sha256(&bytes) != start.content_hash {
-                                return Err((true, format!("{kind} {id}: the file sent does not have the hash its start named")));
-                            }
-                            bytes
-                        }
-                    };
-                    if bytes.len() != start.original_size {
-                        return Err((true, format!("{kind} {id}: invalid decompressed size")));
-                    }
-                    let cached = self.cache.join(format!("{}.{extension}", start.content_hash));
-                    // The preview thread and a picked appearance can fetch the same asset at once.
-                    static WRITES: AtomicU64 = AtomicU64::new(0);
-                    let temporary = cached.with_extension(format!("{extension}.{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
-                    if let Err(error) = std::fs::write(&temporary, &bytes).and_then(|()| std::fs::rename(&temporary, &cached)) {
-                        tracing::warn!("{} not cached: {error}", cached.display());
-                    }
-                    return Ok(bytes);
-                }
-                "error" => {
-                    let value: Value = serde_json::from_slice(body).unwrap_or_default();
-                    if value["code"].as_str() != Some("busy") && value["id"].as_str().is_none_or(|other| other == id) {
-                        return Err((true, format!("{kind} {id}: {}", message(body))));
-                    }
-                }
-                _ => {}
-            }
+            let Some(settled) = transfer.frame(verb, body) else { continue };
+            // The server streams an asset to its end once started, so a reader that stops early leaves its frames ahead of every later reply.
+            self.broken = settled.is_err() && !matches!(verb, "asset-end" | "asset-error");
+            break settled?;
+        };
+        // The preview thread and a picked appearance can fetch the same asset at once.
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let temporary = cached.with_extension(format!("{extension}.{}-{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+        if let Err(error) = std::fs::write(&temporary, &bytes).and_then(|()| std::fs::rename(&temporary, &cached)) {
+            tracing::warn!("{} not cached: {error}", cached.display());
         }
+        Ok(bytes)
     }
 }
 
@@ -412,17 +360,15 @@ impl Wire for Iroh {
         let Some(recv) = self.recv.as_mut() else {
             return Err("the relay stream lost its framing".into());
         };
-        let join = &mut self.join;
-        self.runtime.block_on(async { tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), read_joined(recv, join)).await.map_err(|_| "the relay went quiet".to_owned())? })
+        self.runtime.block_on(async { tokio::time::timeout(deadline.saturating_duration_since(Instant::now()), read_frame(recv)).await.map_err(|_| "the relay went quiet".to_owned())? })
     }
 
     fn listen(&mut self) -> mpsc::Receiver<Result<Vec<u8>, String>> {
         let (sender, receiver) = mpsc::channel();
         if let Some(mut recv) = self.recv.take() {
-            let mut join = std::mem::take(&mut self.join);
             self.runtime.spawn(async move {
                 loop {
-                    let frame = read_joined(&mut recv, &mut join).await;
+                    let frame = read_frame(&mut recv).await;
                     let failed = frame.is_err();
                     if sender.send(frame).is_err() || failed {
                         break;
@@ -484,9 +430,9 @@ pub fn sha256(bytes: &[u8]) -> String {
     sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-/// The frames the server sends `bytes` in as the `kind` transfer of `id`, gzipped or as stored, and their content hash.
+/// The hash of `bytes`, and the frames the server sends them in, gzipped or as stored.
 #[cfg(test)]
-pub fn served(kind: &str, id: &str, bytes: &[u8], gzip: bool) -> (String, Vec<Vec<u8>>) {
+pub fn served(bytes: &[u8], gzip: bool) -> (String, Vec<Vec<u8>>) {
     use std::io::Write;
     let hash = sha256(bytes);
     let sent = if gzip {
@@ -496,13 +442,25 @@ pub fn served(kind: &str, id: &str, bytes: &[u8], gzip: bool) -> (String, Vec<Ve
     } else {
         bytes.to_vec()
     };
-    let start = json!({ "id": id, "size": sent.len(), "originalSize": bytes.len(), "contentHash": hash, "encoding": if gzip { "gzip" } else { "identity" } });
-    let mut frames = vec![format!("{kind}-start\n{start}").into_bytes()];
+    let start = json!({ "contentHash": hash, "size": sent.len(), "originalSize": bytes.len(), "encoding": if gzip { "gzip" } else { "identity" } });
+    let mut frames = vec![format!("asset-start\n{start}").into_bytes()];
     for chunk in sent.chunks(1000) {
-        frames.push([format!("{kind}-chunk\n{id}\n").as_bytes(), chunk].concat());
+        frames.push([format!("asset-chunk\n{hash}\n").as_bytes(), chunk].concat());
     }
-    frames.push(format!("{kind}-end\n{id}").into_bytes());
+    frames.push(format!("asset-end\n{hash}").into_bytes());
     (hash, frames)
+}
+
+/// A server that answers `puppets` with `catalog`, `clips` with none, and an asset it holds with that asset.
+#[cfg(test)]
+pub fn serving(cache: &Path, catalog: Value, assets: impl IntoIterator<Item = (String, Vec<Vec<u8>>)>) -> Relay {
+    let assets: std::collections::HashMap<_, _> = assets.into_iter().collect();
+    scripted(cache, move |verb, request| match verb {
+        "puppets" => vec![format!("puppets\n{catalog}").into_bytes()],
+        "clips" => vec![b"clips\n{\"clips\":[]}".to_vec()],
+        "asset" => assets.get(request["contentHash"].as_str().unwrap()).cloned().unwrap_or_else(|| vec![format!("asset-error\n{}", json!({ "contentHash": request["contentHash"], "message": "no such asset" })).into_bytes()]),
+        _ => Vec::new(),
+    })
 }
 
 #[cfg(test)]
@@ -518,59 +476,65 @@ mod tests {
     }
 
     #[test]
-    fn hub_chunks_rejoin_as_the_hub_frame_their_hub_end_stands_for() {
-        let mut join = HubJoin::default();
-        assert_eq!(join.frame(b"hub-chunk\nPN".to_vec()), Ok(None));
-        assert_eq!(join.frame(b"answer\n{}".to_vec()), Ok(Some(b"answer\n{}".to_vec())));
-        assert_eq!(join.frame(b"hub-chunk\nG\n".to_vec()), Ok(None));
-        assert_eq!(join.frame(b"hub-end\n{\"id\":\"a\"}".to_vec()), Ok(Some(b"hub\n{\"id\":\"a\"}\nPNG\n".to_vec())));
-        assert_eq!(join.frame(b"hub-end\n{\"id\":\"b\"}".to_vec()), Ok(Some(b"hub\n{\"id\":\"b\"}".to_vec())));
-        assert!(join.frame([&b"hub-chunk\n"[..], &vec![0; MAX_FRAME + 1]].concat()).is_err());
-    }
-
-    #[test]
     fn a_frame_splits_at_its_first_newline() {
-        assert_eq!(split(b"puppet-chunk\nid\n\x00\n"), ("puppet-chunk", &b"id\n\x00\n"[..]));
+        assert_eq!(split(b"asset-chunk\nid\n\x00\n"), ("asset-chunk", &b"id\n\x00\n"[..]));
         assert_eq!(split(b"clips"), ("clips", &b""[..]));
     }
 
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("voice-vr-relay-{name}-{}", std::process::id()))
+    }
+
     #[test]
-    fn a_puppet_republished_since_the_catalog_was_read_arrives_as_the_server_now_serves_it() {
-        let cache = std::env::temp_dir().join(format!("voice-vr-relay-republished-{}", std::process::id()));
-        let (hash, frames) = served("puppet", "a", b"republished", true);
-        let mut relay = scripted(&cache, move |verb, _| if verb == "puppet" { frames.clone() } else { Vec::new() });
-        let read_before = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: None };
-        assert_eq!(relay.puppet(&read_before).unwrap(), b"republished");
-        assert_eq!(std::fs::read(cache.join(format!("{hash}.vrm"))).unwrap(), b"republished", "cached under the hash it was served with");
+    fn a_figure_is_its_exporter_file_where_it_has_one_and_a_cached_asset_is_not_asked_for_again() {
+        let cache = scratch("figure");
+        let (exporter, vrm, clip) = (served(b"exported", false), served(b"imported", true), served(b"moved", true));
+        let avatar = Avatar { id: "a".into(), content_hash: vrm.0.clone(), exporter: Some(Asset { content_hash: exporter.0.clone() }) };
+        let plain = Avatar { exporter: None, ..avatar.clone() };
+        let entry = ClipEntry { action: "wave".into(), name: "Wave.fbx".into(), content_hash: "00".into(), motion: Some(Asset { content_hash: clip.0.clone() }) };
+        let files = [format!("{}.glb", exporter.0), format!("{}.vrm", vrm.0), format!("{}.motion", clip.0)];
+        let mut relay = serving(&cache, json!({}), [exporter, vrm, clip]);
+        for _ in 0..2 {
+            assert_eq!([relay.figure(&avatar), relay.figure(&plain), relay.motion(&entry)], [Ok(b"exported".to_vec()), Ok(b"imported".to_vec()), Ok(b"moved".to_vec())]);
+            relay = scripted(&cache, |_, _| Vec::new());
+        }
+        assert!(relay.motion(&ClipEntry { motion: None, ..entry }).unwrap_err().contains("no motion"));
+        for file in files {
+            assert!(cache.join(&file).exists(), "{file}");
+        }
         std::fs::remove_dir_all(&cache).unwrap();
     }
 
     #[test]
-    fn an_exporter_file_is_fetched_as_stored_by_its_own_hash_and_cached_apart_from_the_figure() {
-        let cache = std::env::temp_dir().join(format!("voice-vr-relay-exporter-{}", std::process::id()));
-        let hash = sha256(b"exported");
-        let (_, frames) = served("exporter", "a", b"exported", false);
-        let mut relay = scripted(&cache, move |verb, request| if verb == "exporter" && request == &json!({ "id": "a", "encodings": ["identity"] }) { frames.clone() } else { Vec::new() });
-        let avatar = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: Some(Exporter { content_hash: hash.clone() }) };
-        assert_eq!(relay.exporter(&avatar).unwrap(), b"exported");
-        assert_eq!(std::fs::read(cache.join(format!("{hash}.glb"))).unwrap(), b"exported");
-        let mut silent = scripted(&cache, |_, _| Vec::new());
-        assert_eq!(silent.exporter(&avatar).unwrap(), b"exported", "a cached file is not fetched again");
-        assert!(silent.exporter(&Avatar { exporter: None, ..avatar }).unwrap_err().contains("no exporter file"));
-        std::fs::remove_dir_all(&cache).unwrap();
-    }
-
-    #[test]
-    fn an_exporter_file_that_does_not_hash_to_its_start_s_hash_is_refused_and_not_cached() {
-        let cache = std::env::temp_dir().join(format!("voice-vr-relay-exporter-changed-{}", std::process::id()));
-        let (_, mut frames) = served("exporter", "a", b"exported", false);
-        frames[1] = b"exporter-chunk\na\nEXPORTED".to_vec();
-        let hash = sha256(b"exported");
-        let mut relay = scripted(&cache, move |_, _| frames.clone());
-        let avatar = Avatar { id: "a".into(), content_hash: "0123abcd".into(), exporter: Some(Exporter { content_hash: hash.clone() }) };
-        assert!(relay.exporter(&avatar).unwrap_err().contains("does not have the hash"));
+    fn an_asset_the_server_lacks_or_changes_is_refused_and_not_cached_and_the_next_still_arrives() {
+        let cache = scratch("refused");
+        let (hash, mut frames) = served(b"exported", false);
+        frames[1] = [format!("asset-chunk\n{hash}\n").as_bytes(), b"EXPORTED"].concat();
+        let other = served(b"other", true);
+        let other_hash = other.0.clone();
+        let mut relay = serving(&cache, json!({}), [(hash.clone(), frames), other]);
+        assert!(relay.asset(&hash, "glb").unwrap_err().contains("not the one asked for"));
         assert!(!cache.join(format!("{hash}.glb")).exists());
+        assert_eq!(relay.asset("0123abcd", "vrm").unwrap_err(), "no such asset");
+        assert_eq!(relay.asset(&other_hash, "vrm").unwrap(), b"other");
         std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    #[test]
+    fn a_transfer_out_of_order_or_over_its_size_fails_and_another_asset_s_frames_change_nothing() {
+        let (hash, frames) = served(&[7; 5000], false);
+        let parts: Vec<_> = frames.iter().map(|frame| split(frame)).collect();
+        let mut transfer = Transfer::new(&hash);
+        for (verb, body) in [("asset-chunk", &b"ff\nother"[..]), ("asset-end", b"ff"), ("speech", b"{}"), parts[0]] {
+            assert_eq!(transfer.frame(verb, body), None);
+        }
+        assert!(transfer.frame(parts[0].0, parts[0].1).unwrap().is_err(), "a second start");
+        let mut long = Transfer::new(&hash);
+        let settled: Vec<_> = [1, 6, 0, 1, 2, 3, 4, 5, 5].iter().filter_map(|&part| long.frame(parts[part].0, parts[part].1)).collect();
+        assert_eq!(settled, [Err("exceeds its advertised size".into())]);
+        let mut short = Transfer::new(&hash);
+        let settled: Vec<_> = [0, 1, 6].iter().filter_map(|&part| short.frame(parts[part].0, parts[part].1)).collect();
+        assert_eq!(settled, [Err("incomplete transfer".into())]);
     }
 
     #[test]
@@ -594,14 +558,12 @@ mod tests {
         }
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-timed-{}", std::process::id()));
         std::fs::create_dir_all(&cache).unwrap();
-        let (hash, mut frames) = served("puppet", "a", &(0..4000u64).scan(1u64, |x, _| { *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); Some((*x >> 56) as u8) }).collect::<Vec<_>>(), true);
-        frames.insert(2, b"puppet-chunk
-b
-other".to_vec());
+        let (hash, mut frames) = served(&(0..4000u64).scan(1u64, |x, _| { *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); Some((*x >> 56) as u8) }).collect::<Vec<_>>(), true);
+        frames.insert(2, b"asset-chunk\nb\nother".to_vec());
         let chunks = frames.len() - 3;
         let deadlines = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut relay = Relay { wire: Box::new(Timed { frames: frames.into(), deadlines: deadlines.clone() }), cache: cache.clone(), broken: false };
-        relay.puppet(&Avatar { id: "a".into(), content_hash: hash, exporter: None }).unwrap();
+        relay.asset(&hash, "vrm").unwrap();
         let deadlines = deadlines.lock().unwrap();
         assert!(chunks >= 2 && deadlines.len() == chunks + 3);
         assert!(deadlines[1] > deadlines[0], "the start waits anew");
@@ -613,19 +575,16 @@ other".to_vec());
     #[test]
     fn a_transfer_given_up_midway_fails_the_next_request_at_once_instead_of_waiting_behind_its_frames() {
         let cache = std::env::temp_dir().join(format!("voice-vr-relay-abandoned-{}", std::process::id()));
-        let (_, mut frames) = served("puppet", "a", &[7; 5000], true);
-        frames[0] = format!("puppet-start\n{}", json!({ "id": "a", "size": 9, "originalSize": 5000, "contentHash": "00", "encoding": "gzip" })).into_bytes();
+        let (hash, mut frames) = served(&[7; 5000], true);
+        frames[0] = format!("asset-start\n{}", json!({ "contentHash": hash, "size": 9, "originalSize": 5000, "encoding": "gzip" })).into_bytes();
         let requests = Arc::new(AtomicU64::new(0));
         let counted = requests.clone();
-        let mut relay = scripted(&cache, move |verb, request| {
+        let mut relay = scripted(&cache, move |_, _| {
             counted.fetch_add(1, Ordering::Relaxed);
-            match (verb, request["id"].as_str()) {
-                ("puppet", Some("a")) => frames.clone(),
-                _ => vec![format!("puppet-error\n{}", json!({ "id": request["id"], "code": "busy", "message": "request rejected; current transfer continues" })).into_bytes()],
-            }
+            frames.clone()
         });
-        assert!(relay.puppet(&Avatar { id: "a".into(), content_hash: "00".into(), exporter: None }).unwrap_err().contains("exceeds its advertised size"));
-        assert!(relay.puppet(&Avatar { id: "b".into(), content_hash: "01".into(), exporter: None }).unwrap_err().contains("lost its framing"));
+        assert!(relay.asset(&hash, "vrm").unwrap_err().contains("exceeds its advertised size"));
+        assert!(relay.asset("01", "vrm").unwrap_err().contains("lost its framing"));
         assert_eq!(requests.load(Ordering::Relaxed), 1, "nothing is asked of a stream still carrying another transfer");
         std::fs::remove_dir_all(&cache).unwrap();
     }

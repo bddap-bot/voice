@@ -28,14 +28,14 @@ export const closedBy = (capture, from, to = Infinity) => sessionRecords(capture
 // Whether every reply sent has been played, dropped or declined.
 export function repliesSettled(capture) {
   const settled = new Set([...framesOf(capture, 'hub-heard'), ...framesOf(capture, 'hub-ack').filter(({ unspoken }) => unspoken)].map(({ stamp }) => stamp));
-  return framesOf(capture, 'hub-end').every(({ stamp, commentary }) => !commentary.length || settled.has(stamp));
+  return framesOf(capture, 'reply').every(({ stamp, commentary }) => !commentary.length || settled.has(stamp));
 }
 
 // Each hub reply and what became of it: the page's receipt, and how long the speaker was audible between the reply's turn to play and that receipt. `spoken` needs both.
 export function hubReplies(capture) {
   const receipts = framesOf(capture, 'hub-heard');
   const acks = framesOf(capture, 'hub-ack');
-  return framesOf(capture, 'hub-end').filter(({ commentary }) => commentary.length).map(({ at, id, stamp, commentary }) => {
+  return framesOf(capture, 'reply').filter(({ commentary }) => commentary.length).map(({ at, id, stamp, commentary }) => {
     const text = commentary.join(' ');
     const receipt = receipts.find((heard) => heard.stamp === stamp);
     const unspoken = acks.find((ack) => ack.stamp === stamp)?.unspoken;

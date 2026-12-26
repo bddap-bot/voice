@@ -27,7 +27,14 @@ fn clips(token: &Token, cache: &Path, model: &Model, staged: Option<&Path>) -> R
         None => crate::served(&mut relay, model)?,
         Some(dir) => {
             let entries = staged_entries(dir)?;
-            crate::played_clips(&entries, |entry| if entry.format == "motion" { std::fs::read(dir.join(&entry.name)).map_err(|error| format!("{}: {error}", entry.name)) } else { relay.motion(entry) }, model)?
+            let catalog = relay.clips()?;
+            let read = |entry: &ClipEntry| {
+                if entry.name.to_ascii_lowercase().ends_with(".motion") {
+                    return std::fs::read(dir.join(&entry.name)).map_err(|error| error.to_string());
+                }
+                relay.motion(catalog.iter().find(|clip| clip.content_hash == entry.content_hash).ok_or("the server does not serve it yet")?)
+            };
+            crate::played_clips(&entries, read, model)?
         }
     };
     if !unread.is_empty() {
@@ -46,12 +53,14 @@ fn staged_entries(dir: &Path) -> Result<Vec<ClipEntry>, String> {
     let mut entries = Vec::new();
     for item in source["clips"].as_array().ok_or(format!("{}: no clips", manifest.display()))? {
         let (Some(action), Some(name)) = (item["action"].as_str().filter(|action| !action.is_empty()), item["name"].as_str()) else { continue };
-        let Some((_, extension)) = name.rsplit_once('.').filter(|(stem, extension)| !stem.is_empty() && !name.contains(['/', '\\']) && ["fbx", "vrma", "motion"].contains(&extension.to_ascii_lowercase().as_str())) else { continue };
+        if !name.rsplit_once('.').is_some_and(|(stem, extension)| !stem.is_empty() && !name.contains(['/', '\\']) && ["fbx", "motion"].contains(&extension.to_ascii_lowercase().as_str())) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(dir.join(name)) else { continue };
         if bytes.is_empty() {
             continue;
         }
-        entries.push(ClipEntry { action: action.to_owned(), name: name.to_owned(), format: extension.to_ascii_lowercase(), content_hash: arms::source_hash(&bytes) });
+        entries.push(ClipEntry { action: action.to_owned(), name: name.to_owned(), content_hash: arms::source_hash(&bytes), motion: None });
     }
     if entries.is_empty() {
         return Err(format!("{}: no usable clips, so the server would serve none", manifest.display()));
@@ -210,10 +219,10 @@ mod tests {
         std::fs::write(dir.join("clips.manifest.json"), manifest.to_string()).unwrap();
         let entries = staged_entries(&dir).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        let listed: Vec<_> = entries.iter().map(|entry| (entry.action.as_str(), entry.name.as_str(), entry.format.as_str(), entry.content_hash.as_str())).collect();
+        let listed: Vec<_> = entries.iter().map(|entry| (entry.action.as_str(), entry.name.as_str(), entry.content_hash.as_str())).collect();
         let one = arms::source_hash(b"one");
         let wave = arms::source_hash(b"wave");
-        assert_eq!(listed, [("idle-1", "idle-1.motion", "motion", one.as_str()), ("wave", "Wave.FBX", "fbx", wave.as_str())]);
+        assert_eq!(listed, [("idle-1", "idle-1.motion", one.as_str()), ("wave", "Wave.FBX", wave.as_str())]);
     }
 
     #[test]

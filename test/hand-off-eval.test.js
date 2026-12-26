@@ -6,7 +6,7 @@ import { scoreTrial, summarize } from './hand-off-measurements.js';
 const REPLY = 'It starts soon.';
 const frame = (at, verb, body) => ({ at, verb, text: `${verb}\n${JSON.stringify(body)}` });
 const delegated = (at, text) => frame(at, 'delegate', { id: `item_${at}`, text });
-const answered = [frame(9000, 'hub-end', { id: 'x', stamp: 's', commentary: [REPLY] }), frame(11000, 'hub-heard', { id: 'x', stamp: 's', heard: 'spoken', said: REPLY })];
+const answered = [frame(9000, 'reply', { id: 'x', stamp: 's', commentary: [REPLY] }), frame(11000, 'hub-heard', { id: 'x', stamp: 's', heard: 'spoken', said: REPLY })];
 const item = { name: 'whole', kind: 'whole', turns: ['Can you check on the backup job.', 'And tell me when it last finished.', 'Fly, Corvus.'] };
 const levels = Array.from({ length: 50 }, (_, index) => ({ at: 9500 + index * 20, rms: 0.2 }));
 const trial = (...frames) => scoreTrial({ capture: { t0: 0, levelMs: 20, frames, levels }, item, start: 1000, speechEnd: 7000, end: 12000 });

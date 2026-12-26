@@ -12,7 +12,7 @@ use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc};
 
 use crate::audio::{Audio, AudioGap, Playback, RATE};
-use crate::relay::{message, split, Relay, Token};
+use crate::relay::{message, split, Relay, Token, Transfer};
 use crate::speaker::{Ear, Hearing};
 use crate::turn::Tap;
 use voice_core::conversation::Wake;
@@ -33,6 +33,8 @@ const BACKLOG: usize = 3 * FRAME;
 
 pub enum Command {
     Hub(hub::Command),
+    /// Fetches the asset with this hash, one at a time.
+    Fetch(String),
     /// Opens a call that carries the conversation on, in place of this one.
     Renew(Wake),
 }
@@ -48,6 +50,8 @@ pub enum Event {
     Speech(Vec<u8>, bool),
     Delegated(String),
     Hub(Vec<u8>),
+    /// The asset fetched, or why it could not be.
+    Asset(Result<Vec<u8>, String>),
     HubError { id: String, message: String },
     AudioSeconds(f64),
     Closed(String),
@@ -68,7 +72,7 @@ impl Session {
         let muted = Arc::new(AtomicBool::new(muted));
         let (event_sender, events) = mpsc::channel();
         let (commands, command_receiver) = mpsc::channel();
-        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), ring, turns: Mutex::new(turns), hearing };
+        let link = Link { token: token.clone(), cache: cache.to_owned(), stop: stop.clone(), muted: muted.clone(), events: event_sender.clone(), commands: command_receiver, played: played.clone(), ring, turns: Mutex::new(turns), hearing, transfer: Mutex::new(None) };
         std::thread::spawn(move || {
             let reason = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| link.run(wake))) {
                 Ok(Ok(reason) | Err(reason)) => reason,
@@ -133,6 +137,7 @@ struct Link {
     ring: crate::audio_link::Ring,
     turns: Mutex<Tap>,
     hearing: Arc<Mutex<Hearing>>,
+    transfer: Mutex<Option<Transfer>>,
 }
 
 /// The event that gives Live a direction.
@@ -255,13 +260,24 @@ impl Link {
             match verb {
                 "answer" if mine => return answer_fields(&value),
                 "speech" | "speech-end" => { let _ = self.events.send(Event::Speech(body.to_vec(), verb == "speech-end")); }
-                "hub" => { let _ = self.events.send(Event::Hub(body.to_vec())); }
+                "reply" => { let _ = self.events.send(Event::Hub(body.to_vec())); }
                 "hub-error" => self.hub_error(body),
+                _ if self.asset(verb, body) => {}
                 "offer-error" if mine => return Err(format!("offer: {}", message(body))),
                 "closed" if mine => return Err("the call closed before its answer".into()),
                 _ => {}
             }
         }
+    }
+
+    /// Hands the asset under way a frame, and says whether the frame was an asset's.
+    fn asset(&self, verb: &str, body: &[u8]) -> bool {
+        let mut transfer = self.transfer.lock().unwrap();
+        if let Some(settled) = transfer.as_mut().and_then(|transfer| transfer.frame(verb, body)) {
+            *transfer = None;
+            let _ = self.events.send(Event::Asset(settled));
+        }
+        verb.starts_with("asset-")
     }
 
     fn hub_error(&self, body: &[u8]) {
@@ -372,18 +388,29 @@ impl Link {
                         (verb @ ("speech" | "speech-end"), body) => {
                             let _ = self.events.send(Event::Speech(body.to_vec(), verb == "speech-end"));
                         }
-                        ("hub", body) => {
+                        ("reply", body) => {
                             let _ = self.events.send(Event::Hub(body.to_vec()));
                         }
                         ("closed", body) if serde_json::from_slice::<Value>(body).ok().is_some_and(|v| v["offer_id"].as_str().or(v["id"].as_str()) == Some(id)) => return Err(format!("the provider closed it: {}", serde_json::from_slice::<Value>(body).ok().and_then(|value| value["reason"].as_str().map(str::to_owned)).unwrap_or_default())),
                         ("hub-error", body) => self.hub_error(body),
+                        (verb, body) if self.asset(verb, body) => {}
                         _ => {}
                     },
                 }
             }
+            if self.transfer.lock().unwrap().take_if(|transfer| Instant::now() >= transfer.deadline()).is_some() {
+                let _ = self.events.send(Event::Asset(Err("the asset stopped arriving".into())));
+            }
             for command in self.commands.try_iter() {
                 match command {
                     Command::Renew(wake) => return Ok(wake),
+                    Command::Fetch(hash) => {
+                        let transfer = Transfer::new(&hash);
+                        if let Err(error) = relay.post("asset", Some(&transfer.request())) {
+                            return Err(format!("the relay closed: {error}"));
+                        }
+                        *self.transfer.lock().unwrap() = Some(transfer);
+                    }
                     Command::Hub(hub::Command::Frame(verb, body)) => {
                         if let Err(error) = relay.post(verb, Some(&body)) {
                             return Err(format!("the relay closed: {error}"));

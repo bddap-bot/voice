@@ -8,8 +8,9 @@ use voice_core::conversation::Trace;
 use voice_core::hub::{Reply, Word};
 
 use crate::audio::{Speaker, RATE};
+use crate::relay::Asset;
 
-pub type Hub = voice_core::hub::Hub<Speaker, Display>;
+pub type Hub = voice_core::hub::Hub<Speaker, Shown>;
 
 #[derive(Deserialize)]
 struct Replied {
@@ -18,11 +19,9 @@ struct Replied {
     display: Option<Shown>,
 }
 
-/// A reply frame: its line, then the image or object its display names.
-pub fn reply(body: &[u8]) -> Result<(Reply, Option<Display>), String> {
-    let mut parts = body.splitn(2, |&byte| byte == b'\n');
-    let Replied { reply, display } = serde_json::from_slice(parts.next().unwrap()).map_err(|error| format!("hub reply unreadable: {error}"))?;
-    Ok((reply, display.map(|shown| shown.with(parts.next().unwrap_or_default()))))
+pub fn reply(body: &[u8]) -> Result<(Reply, Option<Shown>), String> {
+    let Replied { reply, display } = serde_json::from_slice(body).map_err(|error| format!("hub reply unreadable: {error}"))?;
+    Ok((reply, display))
 }
 
 /// Hands the hub a speech frame, or the one that ends a reply's speech.
@@ -39,12 +38,13 @@ pub fn speech(hub: &mut Hub, body: &[u8], end: bool, trace: &mut Trace, now: Dur
     }
 }
 
+/// A display as a hub reply carries it: its image or object is named, and fetched once the display is due.
 #[derive(Deserialize, Debug)]
-struct Shown {
+pub struct Shown {
     markdown: Option<String>,
     link: Option<String>,
-    image: Option<serde::de::IgnoredAny>,
-    object: Option<serde::de::IgnoredAny>,
+    image: Option<Asset>,
+    object: Option<Asset>,
     point: Option<String>,
     data: Option<String>,
     hold: Option<Value>,
@@ -59,7 +59,7 @@ pub struct Display {
     pub link: Option<String>,
     /// The encoded PNG, JPEG, GIF or WebP.
     pub image: Option<Vec<u8>>,
-    /// A binary glTF 2 scene, shown beside those already shown; a reply carries an image or an object, never both, so either is the whole trailer.
+    /// A binary glTF 2 scene, shown beside those already shown; a reply carries an image or an object, never both.
     pub object: Option<Vec<u8>>,
     /// A node in a shown object for the puppet to point at while it speaks: `<node>`, or `<place>:<node>` to choose among objects that share a name.
     pub point: Option<String>,
@@ -85,17 +85,22 @@ impl Hold {
 }
 
 impl Shown {
-    /// With the bytes that followed the reply's line, which are the image or the object it names.
-    fn with(self, trailer: &[u8]) -> Display {
-        let trailer = |carried: bool| (carried && !trailer.is_empty()).then(|| trailer.to_vec());
-        Display { markdown: self.markdown, link: self.link, image: trailer(self.image.is_some()), object: trailer(self.object.is_some() && self.image.is_none()), point: self.point, data: self.data, hold: self.hold.as_ref().and_then(Hold::read), clear: self.clear }
+    /// The hash of the image or object it names.
+    pub fn asset(&self) -> Option<&str> {
+        self.image.as_ref().or(self.object.as_ref()).map(|asset| asset.content_hash.as_str())
+    }
+
+    /// With the bytes of the image or object it names, where they arrived.
+    pub fn with(self, bytes: Option<Vec<u8>>) -> Display {
+        let (image, object) = if self.image.is_some() { (bytes, None) } else { (None, bytes) };
+        Display { markdown: self.markdown, link: self.link, image, object, point: self.point, data: self.data, hold: self.hold.as_ref().and_then(Hold::read), clear: self.clear }
     }
 }
 
 impl Display {
-    /// A display as a hub reply carries it: its JSON and the trailer an image or object travels in.
-    pub fn read(json: &[u8], trailer: &[u8]) -> Result<Display, String> {
-        serde_json::from_slice::<Shown>(json).map(|shown| shown.with(trailer)).map_err(|error| format!("display: {error}"))
+    /// A display's JSON as a hub reply carries it, with the bytes of the image or object it names.
+    pub fn read(json: &[u8], bytes: Option<Vec<u8>>) -> Result<Display, String> {
+        serde_json::from_slice::<Shown>(json).map(|shown| shown.with(bytes)).map_err(|error| format!("display: {error}"))
     }
 
     /// Whether it leaves the panel as it is.
@@ -113,6 +118,39 @@ impl Display {
             .into_iter()
             .filter_map(|(carried, name)| carried.then_some(name))
             .collect()
+    }
+}
+
+/// The display whose image or object is on its way, with how that settled; later displays wait behind it.
+#[derive(Default)]
+pub struct Due(Option<(Shown, Option<Result<Vec<u8>, String>>)>);
+
+impl Due {
+    /// What to show next, from the displays `next` hands over; `fetch` asks for what one names. One with text shows as text first, then whole; what cannot be had is left out.
+    pub fn take(&mut self, next: impl FnOnce() -> Option<Shown>, fetch: impl FnOnce(&str)) -> Option<Display> {
+        if let Some((_, settled)) = &mut self.0 {
+            let bytes = settled.take()?.map_err(|error| tracing::warn!("a display lacks what it names: {error}")).ok();
+            return self.0.take().map(|(shown, _)| shown.with(bytes));
+        }
+        let mut shown = next()?;
+        let Some(hash) = shown.asset() else { return Some(shown.with(None)) };
+        fetch(hash);
+        let text = (shown.markdown.is_some() || shown.link.is_some()).then(|| Display { markdown: shown.markdown.clone(), link: shown.link.clone(), clear: std::mem::take(&mut shown.clear), ..Display::default() });
+        self.0 = Some((shown, None));
+        text
+    }
+
+    pub fn arrived(&mut self, result: Result<Vec<u8>, String>) {
+        if let Some((_, settled)) = &mut self.0 {
+            *settled = Some(result);
+        }
+    }
+
+    /// Asks over a new connection for what the last one did not bring.
+    pub fn again(&self, fetch: impl FnOnce(&str)) {
+        if let Some((shown, None)) = &self.0 {
+            shown.asset().map(fetch);
+        }
     }
 }
 
@@ -170,37 +208,65 @@ mod tests {
     use serde_json::json;
     use voice_core::hub::Command;
 
-    fn shown(display: Value, trailer: &[u8]) -> Display {
+    fn shown(display: Value) -> Shown {
         let line = json!({ "id": "cube", "stamp": "o1", "commentary": ["Here it is."], "instructions": [], "display": display });
-        let (reply, display) = reply(&[format!("{line}\n").as_bytes(), trailer].concat()).unwrap();
+        let (reply, display) = reply(line.to_string().as_bytes()).unwrap();
         assert_eq!((reply.id.as_str(), reply.stamp.as_str(), reply.commentary.len()), ("cube", "o1", 1));
         display.unwrap()
     }
 
     #[test]
-    fn a_reply_carries_the_image_or_object_its_display_names() {
-        let picture = [0x89, b'P', b'N', b'G', b'\n', 0];
-        let card = shown(json!({ "link": "https://example.com/q", "image": { "mime": "image/png" } }), &picture);
-        assert_eq!(card, Display { link: Some("https://example.com/q".into()), image: Some(picture.to_vec()), ..Display::default() });
+    fn a_display_takes_the_bytes_of_the_image_or_object_it_names() {
+        let card = shown(json!({ "link": "https://example.com/q", "image": { "mime": "image/png", "contentHash": "0a" } }));
+        assert_eq!(card.asset(), Some("0a"));
+        let card = card.with(Some(b"PNG".to_vec()));
+        assert_eq!(card, Display { link: Some("https://example.com/q".into()), image: Some(b"PNG".to_vec()), ..Display::default() });
         assert!(card.card());
-        let object = shown(json!({ "markdown": "A cube", "object": { "mime": "model/gltf-binary" } }), b"glTF\x02\0\0\0");
-        assert_eq!(object, Display { markdown: Some("A cube".into()), object: Some(b"glTF\x02\0\0\0".to_vec()), ..Display::default() });
-        assert_eq!(reply(br#"{"id":"a","stamp":"a","commentary":[],"instructions":[]}"#).unwrap().1, None);
+        let cube = || shown(json!({ "markdown": "A cube", "object": { "mime": "model/gltf-binary", "contentHash": "0b" } }));
+        assert_eq!(cube().asset(), Some("0b"));
+        assert_eq!(cube().with(Some(b"glTF".to_vec())), Display { markdown: Some("A cube".into()), object: Some(b"glTF".to_vec()), ..Display::default() });
+        assert_eq!(cube().with(None), Display { markdown: Some("A cube".into()), ..Display::default() });
+        assert!(reply(br#"{"id":"a","stamp":"a","commentary":[],"instructions":[]}"#).unwrap().1.is_none());
         assert!(reply(b"{}").is_err());
     }
 
     #[test]
+    fn a_display_shows_its_text_then_whole_and_those_after_it_wait() {
+        let mut queue = std::collections::VecDeque::from([
+            shown(json!({ "markdown": "a", "clear": true, "object": { "contentHash": "0a" } })),
+            shown(json!({ "markdown": "b" })),
+            shown(json!({ "image": { "contentHash": "0c" } })),
+        ]);
+        let (mut due, asked) = (Due::default(), std::cell::RefCell::new(Vec::new()));
+        let fetch = |hash: &str| asked.borrow_mut().push(hash.to_owned());
+        due.arrived(Err("left from a session before".into()));
+        due.again(fetch);
+        let mut take = |due: &mut Due| due.take(|| queue.pop_front(), fetch);
+        let text = |text: &str| Display { markdown: Some(text.into()), ..Display::default() };
+        assert_eq!(take(&mut due), Some(Display { clear: true, ..text("a") }));
+        assert_eq!(take(&mut due), None);
+        due.again(fetch);
+        due.arrived(Ok(b"glTF".to_vec()));
+        due.again(fetch);
+        assert_eq!(take(&mut due), Some(Display { object: Some(b"glTF".to_vec()), ..text("a") }));
+        assert_eq!([take(&mut due), take(&mut due)], [Some(text("b")), None]);
+        due.arrived(Err("no such asset".into()));
+        assert_eq!([take(&mut due), take(&mut due)], [Some(Display::default()), None]);
+        assert_eq!(*asked.borrow(), ["0a", "0a", "0c"]);
+    }
+
+    #[test]
     fn a_display_that_points_holds_or_clears_leaves_the_panel_and_the_object() {
-        let pointed = shown(json!({ "point": "top" }), b"");
+        let pointed = shown(json!({ "point": "top" })).with(None);
         assert_eq!((pointed.items(), pointed.point.as_deref()), (vec!["point"], Some("top")));
         assert!(pointed.addresses_object() && !pointed.card());
         for (hold, read) in [(json!(0), Some(Hold::At(0.0))), (json!(12.5), Some(Hold::At(12.5))), (json!(false), Some(Hold::Run)), (json!(-1), None), (json!(true), None)] {
-            let held = shown(json!({ "data": "2026-10-12", "hold": hold }), b"");
+            let held = shown(json!({ "data": "2026-10-12", "hold": hold })).with(None);
             assert_eq!(held.items(), if read.is_some() { vec!["data", "hold"] } else { vec!["data"] });
             assert_eq!(held.hold, read, "hold {hold}");
             assert!(held.addresses_object());
         }
-        let cleared = shown(json!({ "clear": true }), b"");
+        let cleared = shown(json!({ "clear": true })).with(None);
         assert_eq!(cleared.items(), ["clear"]);
         assert!(cleared.clear && cleared.addresses_object() && !cleared.card());
     }

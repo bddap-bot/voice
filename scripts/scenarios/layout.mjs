@@ -15,20 +15,33 @@ export const options = { private: { type: 'boolean', default: false }, viewport:
 const mockWasm = `
 const enc = new TextEncoder(); const dec = new TextDecoder(); const queue = [enc.encode('{"ok":true}')]; const waiting = [];
 const push = (value) => { const resolve = waiting.shift(); if (resolve) resolve(value); else queue.push(value); };
+const assets = {};
+async function hold(bytes) {
+  const contentHash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  assets[contentHash] = bytes;
+  return contentHash;
+}
+const figure = await hold(new Uint8Array([1]));
+const motions = await Promise.all(['idle', 'sit'].map((name) => hold(enc.encode(JSON.stringify({ name, duration: 1, hipsHeight: 1, tracks: [{ name: 'hips.quaternion', times: [0], values: [0, 0, 0, 1] }] })))));
 export default async function wbgInit() {} export async function init() {} export async function connect() {}
 ${wav}
 ${speechFrame}
 export async function recv() { if (queue.length) return queue.shift(); return new Promise((resolve) => waiting.push(resolve)); }
 export async function send_only(bytes) {
   const value = dec.decode(bytes);
-  if (value === 'puppets') push(enc.encode('puppets\\n'+JSON.stringify({active:'neutral',avatars:[{id:'neutral',size:1,contentHash:'neutral',creditLine:'',licenseFlags:{creditRequired:false}}]})));
-  else if (value === 'clips') push(enc.encode('clips\\n'+JSON.stringify({clips:[{action:'idle',name:'idle.fbx',format:'fbx',contentHash:'idle'},{action:'sit',name:'sit.fbx',format:'fbx',contentHash:'sit'}]})));
-  else if (value.startsWith('puppet\\n')) { const zipped = new Uint8Array(await new Response(new Blob([new Uint8Array([1])]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); const id='neutral'; push(enc.encode('puppet-start\\n'+JSON.stringify({id,size:zipped.length,originalSize:1,contentHash:'neutral',encoding:'gzip'}))); const prefix=enc.encode('puppet-chunk\\n'+id+'\\n'); const chunk=new Uint8Array(prefix.length+zipped.length); chunk.set(prefix); chunk.set(zipped,prefix.length); push(chunk); push(enc.encode('puppet-end\\n'+id)); }
-  else if (value.startsWith('motion\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); const motion=enc.encode(JSON.stringify({name:request.id,duration:1,hipsHeight:1,tracks:[{name:'hips.quaternion',times:[0],values:[0,0,0,1]}]})); const zipped=new Uint8Array(await new Response(new Blob([motion]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); push(enc.encode('motion-start\\n'+JSON.stringify({id:request.id,size:zipped.length,originalSize:motion.length,contentHash:request.clipHash,encoding:'gzip'}))); const prefix=enc.encode('motion-chunk\\n'+request.id+'\\n'); const chunk=new Uint8Array(prefix.length+zipped.length); chunk.set(prefix); chunk.set(zipped,prefix.length); push(chunk); push(enc.encode('motion-end\\n'+request.id)); }
+  if (value === 'puppets') push(enc.encode('puppets\\n'+JSON.stringify({active:'neutral',avatars:[{id:'neutral',size:1,contentHash:figure,creditLine:'',licenseFlags:{creditRequired:false}}]})));
+  else if (value === 'clips') push(enc.encode('clips\\n'+JSON.stringify({clips:['idle','sit'].map((action,index)=>({action,name:action+'.fbx',format:'fbx',contentHash:action,motion:{contentHash:motions[index]}}))})));
+  else if (value.startsWith('asset\\n')) {
+    const { contentHash } = JSON.parse(value.slice(6));
+    const bytes = assets[contentHash];
+    push(enc.encode('asset-start\\n' + JSON.stringify({ contentHash, size: bytes.length, originalSize: bytes.length, encoding: 'identity' })));
+    push(new Uint8Array([...enc.encode('asset-chunk\\n' + contentHash + '\\n'), ...bytes]));
+    push(enc.encode('asset-end\\n' + contentHash));
+  }
   else if (value.startsWith('puppet-select\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('puppet-selected\\n'+JSON.stringify({id:request.id}))); }
   else if (value === 'wake-model') push(enc.encode('wake-model-none'));
   else if (value.startsWith('offer\\n')) { const offer=JSON.parse(value.slice(6)); push(enc.encode('answer\\n'+JSON.stringify({offer_id:offer.id,sdp:'answer',context_turns:20}))); }
-  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('hub-end\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
+  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('reply\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
   else if (value.startsWith('hub-ack\\n')) {
     const { id, stamp } = JSON.parse(value.slice(8));
     push(enc.encode(speechFrame(id, stamp, 'The fixture is complete.', { level: 0 })));

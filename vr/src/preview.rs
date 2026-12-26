@@ -35,7 +35,7 @@ fn render_all(mut connect: impl FnMut() -> Result<Relay, String>, sender: &mpsc:
     let avatars = relay.catalog()?.avatars;
     let mut renderer = renderer(Rc::new(Gpu::new(None)?))?;
     for avatar in &avatars {
-        match crate::figure(&mut relay, avatar).and_then(|(bytes, _)| Model::parse(&bytes)).and_then(|model| render(&mut renderer, &model)) {
+        match relay.figure(avatar).and_then(|bytes| Model::parse(&bytes)).and_then(|model| render(&mut renderer, &model)) {
             Ok(image) => {
                 if sender.send((avatar.id.clone(), image)).is_err() {
                     return Ok(());
@@ -163,24 +163,11 @@ mod tests {
     fn one_appearance_failing_midway_leaves_the_rest_of_the_library_drawn() {
         let cache = std::env::temp_dir().join(format!("voice-vr-previews-{}", std::process::id()));
         let figure = include_bytes!("../golden/figure.vrm");
-        let (a, _) = crate::relay::served("puppet", "a", b"cut short", true);
-        let a_hash = a.clone();
-        let (b, frames) = crate::relay::served("puppet", "b", figure, true);
-        let catalog = serde_json::json!({ "avatars": [{ "id": "a", "contentHash": a_hash }, { "id": "b", "contentHash": b }] });
-        let connect = || {
-            let (catalog, frames, a) = (catalog.clone(), frames.clone(), a.clone());
-            let mut streaming = false;
-            Ok::<_, String>(crate::relay::scripted(&cache, move |verb, request| match (verb, request["id"].as_str()) {
-                ("puppets", _) => vec![format!("puppets\n{catalog}").into_bytes()],
-                (_, id) if streaming => vec![format!("puppet-error\n{}", serde_json::json!({ "id": id, "code": "busy", "message": "request rejected; current transfer continues" })).into_bytes()],
-                ("puppet", Some("a")) => {
-                    streaming = true;
-                    vec![format!("puppet-start\n{}", serde_json::json!({ "id": "a", "size": 1, "originalSize": 9, "contentHash": a, "encoding": "gzip" })).into_bytes(), b"puppet-chunk\na\n0123".to_vec()]
-                }
-                ("puppet", Some("b")) => frames.clone(),
-                _ => Vec::new(),
-            }))
-        };
+        let (a, mut cut) = crate::relay::served(b"cut short", false);
+        cut[1].extend(b"0123");
+        let (b, frames) = crate::relay::served(figure, true);
+        let catalog = serde_json::json!({ "avatars": [{ "id": "a", "contentHash": a }, { "id": "b", "contentHash": b }] });
+        let connect = || Ok(crate::relay::serving(&cache, catalog.clone(), [(a.clone(), cut.clone()), (b.clone(), frames.clone())]));
         let (sender, drawn) = mpsc::channel();
         let ran = render_all(connect, &sender);
         drop(sender);

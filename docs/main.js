@@ -389,8 +389,6 @@ function keepPage() {
 }
 
 async function listen(mine) {
-  // A reply's image comes ahead of it, in hub-chunk frames.
-  let chunks = [];
   try {
     for (;;) {
       const raw = await recv();
@@ -399,15 +397,8 @@ async function listen(mine) {
       if (await puppetChannel.receive(raw)) continue;
       const at = raw.indexOf(10);
       const verb = dec.decode(at < 0 ? raw : raw.subarray(0, at));
-      if (verb === 'hub-chunk') {
-        chunks.push(raw.slice(at + 1));
-        continue;
-      }
       const body = at < 0 ? '' : dec.decode(raw.subarray(at + 1));
-      if (verb === 'hub-end') {
-        receiveHub(JSON.parse(body), chunks);
-        chunks = [];
-      }
+      if (verb === 'reply') receiveHub(JSON.parse(body));
       else if (verb === 'speech' || verb === 'speech-end') receiveSpeech(JSON.parse(body), verb === 'speech-end');
       else if (verb === 'answer') {
         const answer = JSON.parse(body);
@@ -545,20 +536,29 @@ function appendMarkdown(parent, markdown) {
     appendInline(block, heading ? heading[2] : line); parent.append(block); index++;
   }
 }
-function showDisplay(payload, chunks) {
+// Pictures a lost connection cut short, asked for again over the next one.
+const cutPictures = [];
+function showDisplay(payload) {
   if (!payload || typeof payload !== 'object') return;
   const item = document.createElement('article');
   item.className = 'display-item';
   if (typeof payload.markdown === 'string') appendMarkdown(item, payload.markdown);
   if (typeof payload.link === 'string' && /^https?:\/\//i.test(payload.link)) appendUrl(item, payload.link);
-  const picture = new Blob(chunks, { type: payload.image?.mime });
-  if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(payload.image?.mime) && picture.size && picture.size <= 8 * 1024 * 1024) {
-    const url = URL.createObjectURL(picture);
+  if (['image/png', 'image/jpeg', 'image/gif', 'image/webp'].includes(payload.image?.mime)) {
     const image = document.createElement('img');
-    image.src = url; image.alt = typeof payload.markdown === 'string' ? payload.markdown.slice(0, 160) : 'Hub image';
+    image.alt = typeof payload.markdown === 'string' ? payload.markdown.slice(0, 160) : 'Hub image';
     image.addEventListener('click', () => { if (fullPane !== 'display') { setFull('display'); syncFullHistory(); } });
     item.append(image);
-    item.imageUrl = url;
+    const fetchPicture = () => puppetChannel.asset(payload.image.contentHash).then((bytes) => {
+      if (!item.isConnected) return;
+      item.imageUrl = URL.createObjectURL(new Blob([bytes], { type: payload.image.mime }));
+      image.src = item.imageUrl;
+    }).catch((error) => {
+      if (!connected) return cutPictures.push(fetchPicture);
+      image.replaceWith(`Picture unavailable: ${error.message}`);
+      recordPageError(error);
+    });
+    fetchPicture();
   }
   if (!item.childNodes.length) return;
   $('display-items').prepend(item);
@@ -651,6 +651,7 @@ async function dial() {
   connected = true;
   everConnected = true;
   listener = listen(generation);
+  for (const fetchPicture of cutPictures.splice(0)) fetchPicture();
   wakeModel().then((model) => {
     if (mine !== generation) return;
     listeningModel = model;
@@ -1061,8 +1062,8 @@ function fallAsleep() {
   recordSession('sleep', 'sign-off');
   current.audioOwner.playback.quiet(constants.playback.signOffQuietMs).then(() => { if (conversation === current) stopConversation('', 'sign-off'); });
 }
-function receiveHub({ display, ...reply }, chunks) {
-  if (display) displays.set(reply.stamp, () => { displays.delete(reply.stamp); showDisplay(display, chunks); });
+function receiveHub({ display, ...reply }) {
+  if (display) displays.set(reply.stamp, () => { displays.delete(reply.stamp); showDisplay(display); });
   if (reply.commentary.length || reply.instructions.length) stageTrace?.hubReplied(reply.id);
   converse({ do: 'reply', reply, shows: Boolean(display) });
 }

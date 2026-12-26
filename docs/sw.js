@@ -1,5 +1,6 @@
 const CACHE = 'voice-shell-v14';
 const SHELL = ['.', 'index.html', 'main.js', 'live.js', 'config.js', 'core.js', 'own-core.js', 'core.wasm', 'puppet-client.js', 'embedder.js', 'puppet.js', 'figure-worker.js', 'figure.wasm', 'lib/render.js', 'manifest.webmanifest', 'icons/icon.svg'];
+const KEPT = [CACHE, 'voice-assets', 'voice-speaker-model', 'voice-turn-model'];
 const HASHED = /\/lib\/[^/]+-[A-Z0-9]{8}\.(js|css|woff2|wasm)$/;
 
 self.addEventListener('install', (e) => {
@@ -9,7 +10,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('voice-shell-') && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('voice-') && !KEPT.includes(k)).map((k) => caches.delete(k))))
       .then(() => self.clients.claim()),
   );
 });

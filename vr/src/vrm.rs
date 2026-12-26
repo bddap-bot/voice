@@ -100,6 +100,8 @@ struct Node {
 struct Skin {
     joints: Vec<usize>,
     inverse_bind: Vec<Mat4>,
+    /// The node whose space Unity draws the renderer in, its own where none is named.
+    root: Option<usize>,
 }
 
 struct Target {
@@ -329,6 +331,8 @@ pub struct Draw {
     pub slot: Option<(usize, usize)>,
     /// Where a blended draw is sorted from: a joint and a point it carries.
     pub centre: Option<(u16, Vec3)>,
+    /// The joint whose space Unity draws the renderer in, where its material scrolls by it.
+    pub root: u16,
 }
 
 struct Delta {
@@ -1014,7 +1018,7 @@ impl Model {
                     Some(accessor) => document.accessor(accessor)?.0.chunks_exact(16).map(|m| Mat4::from_cols_array(&std::array::from_fn(|i| m[i] as f32))).collect(),
                     None => vec![Mat4::IDENTITY; joints.len()],
                 };
-                Ok(Skin { joints, inverse_bind })
+                Ok(Skin { joints, inverse_bind, root: index(&skin["skeleton"]).filter(|&root| root < nodes.len()) })
             })
             .collect::<Result<Vec<_>, String>>()?;
 
@@ -1530,7 +1534,7 @@ impl Model {
         let mut skin_slots: HashMap<usize, Vec<u16>> = HashMap::new();
         // Skins that list the same bone with the same bind share its palette entry, since they skin by the same matrix.
         let mut slots: HashMap<(usize, [u32; 16]), u16> = HashMap::new();
-        let mut slot = |joints: &mut Vec<(usize, Mat4)>, node: usize, inverse: Mat4| -> Result<u16, String> {
+        let mut palette_slot = |joints: &mut Vec<(usize, Mat4)>, node: usize, inverse: Mat4| -> Result<u16, String> {
             let key = (node, inverse.to_cols_array().map(f32::to_bits));
             if let Some(&slot) = slots.get(&key) {
                 return Ok(slot);
@@ -1544,9 +1548,9 @@ impl Model {
             let Some(mesh_index) = entry.mesh else { continue };
             let mesh = &self.meshes[mesh_index];
             let (start, drawn_before) = (vertices.len(), draws.len());
-            let own = slot(&mut joints, node, Mat4::IDENTITY)?;
+            let own = palette_slot(&mut joints, node, Mat4::IDENTITY)?;
             if let Some(skin) = entry.skin.filter(|skin| !skin_slots.contains_key(skin)) {
-                let listed = self.skins[skin].joints.iter().zip(&self.skins[skin].inverse_bind).map(|(&node, &inverse)| slot(&mut joints, node, inverse)).collect::<Result<_, _>>()?;
+                let listed = self.skins[skin].joints.iter().zip(&self.skins[skin].inverse_bind).map(|(&node, &inverse)| palette_slot(&mut joints, node, inverse)).collect::<Result<_, _>>()?;
                 skin_slots.insert(skin, listed);
             }
             let skin = entry.skin.map(|skin| &skin_slots[&skin]);
@@ -1571,7 +1575,14 @@ impl Model {
                 fills.push(rest);
                 fills.sort_unstable();
                 fills.dedup();
-                draws.extend(fills.into_iter().map(|material| Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material, switched: switched.contains(&node).then_some(node), slot: swapped, centre: None }));
+                for material in fills {
+                    let root = match entry.skin.and_then(|skin| self.skins[skin].root) {
+                        _ if !self.materials[material].features.scroll => 0,
+                        Some(root) => palette_slot(&mut joints, root, Mat4::IDENTITY)?,
+                        None => own,
+                    };
+                    draws.push(Draw { first: indices.len() as u32, count: primitive.indices.len() as u32, material, switched: switched.contains(&node).then_some(node), slot: swapped, centre: None, root });
+                }
                 indices.extend(primitive.indices.iter().map(|&vertex| vertex + base));
             }
             // Unity sorts a blended renderer whole, from the middle of its bounds, by queue past its opaque ones.
@@ -1606,7 +1617,7 @@ impl Model {
             .collect();
         let indices = grouped;
         draws.dedup_by(|next, run| {
-            let joins = next.material == run.material && next.switched == run.switched && next.slot == run.slot && run.first + run.count == next.first;
+            let joins = next.material == run.material && next.switched == run.switched && next.slot == run.slot && next.root == run.root && run.first + run.count == next.first;
             if joins {
                 run.count += next.count;
             }
@@ -1934,6 +1945,25 @@ pub mod tests {
         builder.set("nodes", Value::Array(nodes));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
         Model::parse(&builder.glb()).unwrap()
+    }
+
+    #[test]
+    fn a_draw_names_the_space_unity_draws_its_renderer_in() {
+        let root = |skeleton: Option<usize>| {
+            let mut model = Model::parse(&figure(Version::One)).unwrap();
+            model.skins[0].root = skeleton;
+            model.materials[0].features.scroll = true;
+            let skinned = model.skinned().unwrap();
+            skinned.joints[skinned.draws[0].root as usize]
+        };
+        assert_eq!(root(Some(2)), (2, Mat4::IDENTITY), "its root bone's, unbound");
+        assert_eq!(root(None), (3, Mat4::IDENTITY), "or its own");
+        let mut named = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let position = named.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        named.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
+        named.set("nodes", serde_json::json!([{ "mesh": 0 }, {}]));
+        named.set("skins", serde_json::json!([{ "joints": [0], "skeleton": 1 }, { "joints": [0] }]));
+        assert_eq!(Model::parse(&named.glb()).unwrap().skins.iter().map(|skin| skin.root).collect::<Vec<_>>(), [Some(1), None]);
     }
 
     #[test]

@@ -121,6 +121,8 @@ struct Made {
     vertex_stride: usize,
     indices: Span,
     materials: Span,
+    /// Each draw's own uniforms, `ALIGNED` bytes apart.
+    draws: Span,
     palette_width: usize,
     anisotropy: f32,
     samples: u32,
@@ -148,7 +150,8 @@ struct Draw {
     material: u32,
     first: u32,
     count: u32,
-    outline: u32,
+    /// Its place among `Made::draws`.
+    at: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -251,6 +254,10 @@ impl Screen {
             put(&mut materials, STRIDE * at, material);
             put(&mut materials, STRIDE * at + LOOK_AT, look);
         }
+        let mut draws = vec![0; ALIGNED * scene.pushes().len()];
+        for (at, push) in scene.pushes().enumerate() {
+            put(&mut draws, ALIGNED * at, push);
+        }
         let mut pictures = pictures(model)?;
         let bound = model.materials.iter().map(|material| textures(model, material)).collect();
         let definition = &model.particles;
@@ -290,6 +297,7 @@ impl Screen {
             vertex_stride: std::mem::size_of::<Vertex>(),
             indices: span(&skinned.indices),
             materials: span(&materials),
+            draws: span(&draws),
             palette_width: 4 * PALETTE_JOINTS,
             anisotropy: ANISOTROPY,
             samples: SAMPLES,
@@ -322,7 +330,7 @@ impl Screen {
         self.frame = self.scene.frame([Some(view), None], Mat4::IDENTITY, 1.0);
         self.palette.clone_from(&self.scene.palette);
         self.palette.resize(self.scene.palette.len().max(1).next_multiple_of(PALETTE_JOINTS), Mat4::IDENTITY);
-        self.draws = self.scene.draws(camera(view)).into_iter().map(|(draw, pipeline)| Draw { pipeline: pipeline as u32, material: draw.material as u32, first: draw.first, count: draw.count, outline: draw.outline as u32 }).collect();
+        self.draws = self.scene.draws(camera(view)).into_iter().map(|(draw, pipeline)| Draw { pipeline: pipeline as u32, material: draw.material as u32, first: draw.first, count: draw.count, at: draw.at as u32 }).collect();
         let changed = match (mover.changed.iter().min(), mover.changed.iter().max()) {
             (Some(&first), Some(&last)) => first as usize..last as usize + 1,
             _ => 0..0,

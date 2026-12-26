@@ -3,8 +3,8 @@
 @group(0) @binding(4) var palette: texture_2d<f32>;
 @group(0) @binding(5) var<uniform> materials: array<MaterialData, 1>;
 @group(0) @binding(6) var<uniform> looks: array<Look, 1>;
-@group(0) @binding(40) var<uniform> frame: Frame;
-@group(0) @binding(41) var<uniform> draw: Draw;
+@group(0) @binding(100) var<uniform> frame: Frame;
+@group(0) @binding(101) var<uniform> draw: Draw;
 
 fn drawn() -> u32 { return 0u; }
 fn drawn_eye() -> u32 { return 0u; }

@@ -165,7 +165,13 @@ shared! {
         rotation: f32,
         lod: f32,
         alpha_override: f32,
-        pad: u32,
+        /// Whether a normal map of its own turns it, over the mesh's normal, or the normal map's where `normal` is 1.
+        own_normal: u32,
+        normal_st: [f32; 4],
+        normal_pan: [f32; 2],
+        normal_scale: f32,
+        /// How far the light's colour tints it.
+        lit: f32,
     }
 
     /// Poiyomi's rim light, or Toon Standard's: `color` below the smooth step from `low` to `high` of how far the
@@ -190,8 +196,16 @@ shared! {
         /// Poiyomi 6 and 7's: `strength` leans the albedo toward its colour and `brightness` brightens it.
         legacy: u32,
         hued: u32,
-        ends: [u32; 2],
+        /// What holds it back in shadow: 0 nothing, 1 the lit map, 2 the half-Lambert term stepped from the first of
+        /// `shadow_step` to the second.
+        shadowed: u32,
+        /// How far it does.
+        shadow: f32,
         hue: Hue,
+        shadow_step: [f32; 2],
+        /// How far the shadow narrows it.
+        shadow_width: f32,
+        pad: u32,
     }
 
     struct Emission {
@@ -213,7 +227,107 @@ shared! {
         theme: u32,
         /// Whether its map's alpha is ignored.
         opaque: u32,
+        /// How far it glows by the light it lacks.
+        fluorescence: f32,
+        scrolls: u32,
+        /// The bands that scroll over it: what the model's position is measured along, in bands, and how many pass a second.
+        scroll: [f32; 4],
+        scroll_offset: f32,
+        scroll_width: f32,
+        /// Its share in light of the luminance zero, and what each more of it adds, before the clamp.
+        dark: [f32; 2],
+        /// Its strength where that share is none, and where it is whole.
+        glows: [f32; 2],
         ends: [u32; 2],
+    }
+
+    /// Poiyomi's glitter: grains scattered one to a cell, each a mirror turned at random.
+    struct Glitter {
+        color: [f32; 4],
+        color_st: [f32; 4],
+        pan: [f32; 2],
+        /// A grain's least and greatest size where they differ.
+        sizes: [f32; 2],
+        saturations: [f32; 2],
+        values: [f32; 2],
+        frequency: f32,
+        layers: u32,
+        /// How far a grain turns, in degrees, and how fast.
+        turn: f32,
+        speed: f32,
+        bias: f32,
+        contrast: f32,
+        least: f32,
+        brightness: f32,
+        base_mix: f32,
+        light_mask: f32,
+        normal: f32,
+        /// Whether each grain has a colour of its own.
+        colored: u32,
+        /// Whether its grains lie where Poiyomi 9.2.80 and later scatter them.
+        sineless: u32,
+        theme: u32,
+        ends: [u32; 2],
+    }
+
+    /// One of Poiyomi's two anisotropic highlights.
+    struct Strand {
+        color: [f32; 4],
+        offset: f32,
+        power: f32,
+        strength: f32,
+        /// How far it runs along the tangent, not the binormal.
+        along: f32,
+    }
+
+    struct Anisotropy {
+        strands: [Strand; 2],
+        add: f32,
+        base_mix: f32,
+        light_mix: f32,
+        light_mask: f32,
+    }
+
+    /// Poiyomi's parallax below the surface: layers of one height map, `near` and `far` the first and the last one's colour.
+    struct Parallax {
+        near: [f32; 4],
+        far: [f32; 4],
+        st: [f32; 4],
+        /// UV a second, and how much more the last layer pans.
+        pan: [f32; 2],
+        pan_by: [f32; 2],
+        depths: [f32; 2],
+        fades: [f32; 2],
+        layers: u32,
+        /// Whether its layers add up; else the brightest shows.
+        added: u32,
+        /// `ColorBlend`.
+        blend: u32,
+        near_theme: u32,
+        far_theme: u32,
+        pad: u32,
+        ends: [u32; 2],
+    }
+
+    /// Poiyomi's flow distortion of the UV: two flow maps, each panning and with a strength.
+    struct Distortion {
+        st: [f32; 4],
+        second_st: [f32; 4],
+        pan: [f32; 2],
+        second_pan: [f32; 2],
+        strengths: [f32; 2],
+        /// Whether the colour and the normal map are read under it.
+        color: u32,
+        normal: u32,
+    }
+
+    /// Light scattered through the surface from behind.
+    struct Subsurface {
+        color: [f32; 4],
+        distortion: f32,
+        spread: f32,
+        strength: f32,
+        base_mix: f32,
     }
 
     /// A Poiyomi global theme colour: its hue, saturation and value in linear light below its exposure, and what moves
@@ -453,6 +567,10 @@ shared! {
         least_brightness: f32,
         /// Whether it is opaque whatever its layers cut from it.
         forced_opaque: u32,
+        normal_pan: [f32; 2],
+        /// `LitMap`.
+        lit_map: u32,
+        pad: u32,
         decals: [Decal; 4],
         matcaps: [Matcap; 4],
         rims: [Rim; 2],
@@ -469,6 +587,11 @@ shared! {
         heard: Heard,
         post: Post,
         hull: Hull,
+        glitter: Glitter,
+        anisotropy: Anisotropy,
+        parallax: Parallax,
+        distortion: Distortion,
+        subsurface: Subsurface,
     }
 }
 
@@ -516,6 +639,22 @@ enum Lighting {
     Ramp => "LIGHTING_RAMP",
     /// By the angle to the key light alone.
     Lambert => "LIGHTING_LAMBERT",
+}
+
+/// What a material's light masks read as lit.
+#[derive(Default)]
+enum LitMap {
+    /// Its toon step toward the key light.
+    #[default]
+    Toon => "LIT_TOON",
+    /// All of it.
+    Whole => "LIT_WHOLE",
+    /// The half-Lambert term, stepped from 0.4 to 0.6.
+    Step => "LIT_STEP",
+    /// The angle to the key light.
+    Angle => "LIT_ANGLE",
+    /// The first border of `Multilayer`.
+    Border => "LIT_BORDER",
 }
 
 /// How a layer's colour lies over the one under it, numbered as Poiyomi's `_DecalBlendType`.
@@ -592,6 +731,19 @@ enum Map {
     Coat => "coat_map",
     DissolveNoise => "dissolve_noise_map",
     DissolveDetail => "dissolve_detail_map",
+    MatcapNormal0 => "matcap0_normal_map",
+    MatcapNormal1 => "matcap1_normal_map",
+    MatcapNormal2 => "matcap2_normal_map",
+    MatcapNormal3 => "matcap3_normal_map",
+    GlitterColor => "glitter_color_map",
+    /// What each grain of glitter looks like.
+    GlitterGrain => "glitter_grain_map",
+    /// The first flow map in red and green, the second in blue and alpha.
+    Flow => "flow_map",
+    /// The parallax's height.
+    Parallax => "parallax_map",
+    /// The masks of the glitter, the distortion and the parallax.
+    PartMasks => "part_masks_map",
 }
 }
 
@@ -702,17 +854,29 @@ features! {
     dissolve: bool => "dissolves",
     alpha: bool => "alpha_reached",
     post: bool => "post_processed",
+    matcap_normals: u32 => "matcap_normal_slots",
+    scroll: bool => "scrolls",
+    glitter: bool => "glitters",
+    anisotropy: bool => "anisotropy_reached",
+    parallax: bool => "parallax_reached",
+    distortion: bool => "distorts",
+    subsurface: bool => "subsurface_reached",
 }
 
 impl Features {
     #[cfg(test)]
     pub fn every() -> Features {
-        Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true }
+        Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true, matcap_normals: 0b1111, scroll: true, glitter: true, anisotropy: true, parallax: true, distortion: true, subsurface: true }
+    }
+
+    /// Whether anything it draws turns with the mesh's tangents.
+    pub fn tangents(self) -> bool {
+        self.normal || self.matcap_normals != 0 || self.anisotropy || self.parallax
     }
 
     /// Those a surface's alpha comes from: of its decals, the ones that set it.
     pub fn covering(self) -> Features {
-        Features { decals: self.cutting, cutting: self.cutting, dissolve: self.dissolve, alpha: self.alpha, ..Features::default() }
+        Features { decals: self.cutting, cutting: self.cutting, dissolve: self.dissolve, alpha: self.alpha, distortion: self.distortion, ..Features::default() }
     }
 }
 
@@ -728,8 +892,8 @@ pub const PLAIN_ST: [f32; 4] = [1.0, 1.0, 0.0, 0.0];
 impl Look {
     /// A look that draws its base colour and texture alone.
     pub fn plain() -> Look {
-        let matcap = Matcap { color: [1.0; 4], texture: -1, border: 0.5, intensity: 1.0, ..Matcap::default() };
-        let emission = Emission { color: [1.0, 1.0, 1.0, 0.0], st: PLAIN_ST, blink: [1.0, 1.0, 0.0, 0.0], ..Emission::default() };
+        let matcap = Matcap { color: [1.0; 4], texture: -1, border: 0.5, intensity: 1.0, normal_st: PLAIN_ST, normal_scale: 1.0, ..Matcap::default() };
+        let emission = Emission { color: [1.0, 1.0, 1.0, 0.0], st: PLAIN_ST, blink: [1.0, 1.0, 0.0, 0.0], glows: [1.0; 2], ..Emission::default() };
         Look {
             st: PLAIN_ST,
             adjust_st: PLAIN_ST,

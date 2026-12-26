@@ -212,7 +212,7 @@ impl PipelineKey {
 
     /// What the vertex shader is compiled with.
     pub fn vertex(&self) -> Shading {
-        Shading { features: Features { normal: self.shading.features.normal, ..Features::default() }, ..Shading::default() }
+        Shading { features: Features { normal: self.shading.features.tangents(), ..Features::default() }, ..Shading::default() }
     }
 
     /// The fragment shader's entry, or none for a surface that writes its depth alone.
@@ -424,13 +424,26 @@ pub struct DrawCall {
     depth: Option<usize>,
     pub pipeline: usize,
     pub material: usize,
-    pub outline: bool,
     switched: Option<usize>,
     pub slot: Option<(usize, usize)>,
     /// Its place among the draws, which a run of blended ones of one queue shares: they draw farthest first.
     run: usize,
     /// Where a blended one is sorted from: a joint and a point it carries.
     centre: Option<(u16, Vec3)>,
+    pub push: Push,
+    /// Its place among the scene's `pushes`.
+    pub at: usize,
+}
+
+/// What the shaders read of one draw.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Push {
+    pub material: u32,
+    pub outline: u32,
+    pub eye: u32,
+    /// The joint whose space Unity draws the renderer in.
+    pub root: u32,
 }
 
 /// A figure as it is drawn now.
@@ -469,11 +482,12 @@ impl Scene {
                     depth: (!outline && prepassed(material)).then(|| place(PipelineKey::new(material, false, true))),
                     pipeline: place(PipelineKey::new(material, outline, false)),
                     material: draw.material,
-                    outline,
                     switched: draw.switched,
                     slot: draw.slot,
                     run,
                     centre: draw.centre,
+                    push: Push { material: draw.material as u32, outline: outline as u32, eye: 0, root: draw.root as u32 },
+                    at: drawn.len(),
                 });
             }
         }
@@ -496,6 +510,11 @@ impl Scene {
         // A float that is not negative sorts as its bits do.
         shown.sort_by_cached_key(|drawn| (drawn.run, drawn.centre.map(|(joint, at)| std::cmp::Reverse(self.palette[joint as usize].transform_point3(at).distance_squared(camera).to_bits()))));
         shown.iter().filter_map(|drawn| Some((*drawn, drawn.depth?))).chain(shown.iter().map(|drawn| (*drawn, drawn.pipeline))).collect()
+    }
+
+    /// What the shaders read of each draw, whether it is shown or not.
+    pub fn pushes(&self) -> impl ExactSizeIterator<Item = &Push> {
+        self.drawn.iter().map(|drawn| &drawn.push)
     }
 
     pub fn place(&mut self, skinned: &Skinned, worlds: &[Mat4], placement: Mat4) {

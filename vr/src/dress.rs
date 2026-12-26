@@ -400,10 +400,12 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             _ => {}
         }
     }
-    let mut renders: HashMap<i64, Vec<String>> = HashMap::new();
+    // Each rendered frame's pictures and what Unity's clock read then.
+    let mut renders: HashMap<i64, (f64, Vec<String>)> = HashMap::new();
     for row in table("renders.tsv")? {
-        let [name, frame, ..] = &row[..] else { return Err(format!("renders.tsv: short row {row:?}")) };
-        renders.entry(frame_of(frame)?).or_default().push(name.clone());
+        let [name, frame, _, _, _, seconds, ..] = &row[..] else { return Err(format!("renders.tsv: short row {row:?}")) };
+        let seconds = seconds.trim().parse().map_err(|_| format!("renders.tsv: not a time: {seconds}"))?;
+        renders.entry(frame_of(frame)?).or_insert((seconds, Vec::new())).1.push(name.clone());
     }
     let camera: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(recording.join("camera.json")).map_err(|error| format!("camera.json: {error}"))?).map_err(|error| format!("camera.json: {error}"))?;
     let Camera { view, lights, width, height, background, scene_cube } = reference_camera(&camera)?;
@@ -457,7 +459,8 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
                 written.push_str(&format!("{frame}\t{id}\t{}\t{}\t{}\n", -at.x, at.y, at.z));
             }
         }
-        let Some(names) = renders.get(&frame) else { continue };
+        let Some((seconds, names)) = renders.get(&frame) else { continue };
+        puppet.drawn.scene.seconds = *seconds;
         puppet.mover.changed = puppet.mover.skinned.morph(&pose.weights);
         puppet.draw(&worlds, glam::Mat4::IDENTITY);
         renderer.render(&puppet.drawn, [Some(view), None], glam::Mat4::IDENTITY, side)?;

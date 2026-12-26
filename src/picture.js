@@ -1,8 +1,8 @@
 // Draws the page's figure in WebGL 2 as the overlay draws it: vr/src/webgl.rs says with what.
 
 // The uniform blocks and the textures the shaders declare at these bindings, whatever the material.
-const FRAME = 40;
-const DRAW = 41;
+const FRAME = 100;
+const DRAW = 101;
 const MATERIAL = 5;
 const LOOK = 6;
 const PALETTE = 4;
@@ -43,8 +43,6 @@ export class Picture {
   }
   begin() {
     const { gl } = this;
-    // Which face of the hull a draw is: the figure's own, then its outline's.
-    this.draws = this.uniforms(new Uint32Array(2 * ALIGNED / 4).fill(1, ALIGNED / 4 + 1, ALIGNED / 4 + 2));
     this.showing = this.program(...SHOW);
     this.images = null;
     this.held = [];
@@ -205,6 +203,7 @@ export class Picture {
       materials: made.textures.map((textures) => new Map(textures.map(([binding, picture]) => [binding, pictures[picture]]))),
       layout: { stride: made.stride, look: made.look, sizes: made.sizes },
       uniforms: this.uniforms(made.materials),
+      draws: this.uniforms(made.draws),
       frame: this.uniforms(ALIGNED),
       palette: this.floats(made.palette_width),
       samples: made.samples,
@@ -312,7 +311,7 @@ export class Picture {
     let before = null;
     let worn = -1;
     for (let at = 0; at < shown.draws.length; at += 5) {
-      const [place, material, first, count, outline] = shown.draws.subarray(at, at + 5);
+      const [place, material, first, count, own] = shown.draws.subarray(at, at + 5);
       const pipeline = dressed.pipelines[place];
       this.set(pipeline, before);
       if (material !== worn) {
@@ -320,7 +319,7 @@ export class Picture {
         gl.bindBufferRange(gl.UNIFORM_BUFFER, SLOTS[LOOK], dressed.uniforms, material * layout.stride + layout.look, layout.sizes[1]);
       }
       if (material !== worn || pipeline.program !== before.program) this.read(pipeline.units, (binding) => binding === PALETTE ? dressed.palette : dressed.materials[material].get(binding));
-      gl.bindBufferRange(gl.UNIFORM_BUFFER, SLOTS[DRAW], this.draws, outline * ALIGNED, 16);
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, SLOTS[DRAW], dressed.draws, own * ALIGNED, 16);
       gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4);
       before = pipeline;
       worn = material;

@@ -2,6 +2,8 @@ struct Draw {
     material: u32,
     outline: u32,
     eye: u32,
+    // The joint whose space Unity draws the renderer in.
+    root: u32,
 }
 
 struct Eye {
@@ -314,11 +316,24 @@ fn dissolve(dressed: ptr<function, Dressed>, uv: vec2<f32>, mask: f32) {
     (*dressed).glow += dissolved.rgb * (*d).emission * gone + rim * (*d).edge_emission * edge;
 }
 
+// Poiyomi's distorted UV of `uv`.
+fn distorted(uv: vec2<f32>) -> vec2<f32> {
+    let d = &looks[drawn()].distortion;
+    let first = flow_map_at(placed(uv, (*d).st + vec4<f32>(0.0, 0.0, (*d).pan * clock()))).rg * 2.0 - 1.0;
+    let second = flow_map_at(placed(uv, (*d).second_st + vec4<f32>(0.0, 0.0, (*d).second_pan * clock()))).ba * 2.0 - 1.0;
+    let by = (first * (*d).strengths.x + second * (*d).strengths.y) * 0.5 * part_masks_map_at(uv).g;
+    return uv + vec2<f32>(by.x, -by.y);
+}
+
 fn dress(input: Varying, front: bool, mask: vec4<f32>) -> Dressed {
     let material = &materials[drawn()];
     let l = &looks[drawn()];
     var main = (*material).base;
-    if base_textured { main *= textureSample(base_texture, texture_sampler, placed(input.uv, (*l).st)); }
+    if base_textured {
+        var uv = input.uv;
+        if distorts && (*l).distortion.color != 0u { uv = distorted(uv); }
+        main *= textureSample(base_texture, texture_sampler, placed(uv, (*l).st));
+    }
     var dressed = Dressed(main.rgb, main.a, vec3<f32>(0.0));
     if adjusts { dressed.color = adjusted(main.rgb, mask); }
     if alpha_reached && (*l).alpha_mask != 0u {
@@ -349,8 +364,29 @@ fn adjust_mask(uv: vec2<f32>) -> vec4<f32> {
     return adjust_map_at(placed(uv, looks[drawn()].adjust_st));
 }
 
+// The mesh's tangent and bitangent, turned with its normal on a back face; zero where the mesh has none.
+struct Tangents {
+    along: vec3<f32>,
+    across: vec3<f32>,
+}
+
+// The normal a tangent-space `bump` turns `normal` to.
+fn turned_by(bump: vec3<f32>, tangents: Tangents, normal: vec3<f32>) -> vec3<f32> {
+    return normalize(tangents.along * bump.x + tangents.across * bump.y + normal * bump.z);
+}
+
+fn matcap_normal_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
+    switch slot {
+        case 0u: { if (matcap_normal_slots & 1u) != 0u { return matcap0_normal_map_at(uv); } }
+        case 1u: { if (matcap_normal_slots & 2u) != 0u { return matcap1_normal_map_at(uv); } }
+        case 2u: { if (matcap_normal_slots & 4u) != 0u { return matcap2_normal_map_at(uv); } }
+        default: { if (matcap_normal_slots & 8u) != 0u { return matcap3_normal_map_at(uv); } }
+    }
+    return vec4<f32>(0.5, 0.5, 1.0, 1.0);
+}
+
 // Poiyomi's matcaps over `dressed`, each sampled by the normal as seen from `view`; returns what they add to the light.
-fn matcaps(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32, levels: Levels) -> vec3<f32> {
+fn matcaps(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, tangents: Tangents, view: vec3<f32>, lit: f32, levels: Levels) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if matcap_slots == 0u { return glow; }
     let masks = matcap_masks_map_at(uv);
@@ -369,7 +405,11 @@ fn matcaps(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32
             if (*heard).matcap_intensity[slot].present != 0u { intensity = max(0.0, intensity + term((*heard).matcap_intensity[slot], levels)); }
             alpha = (*heard).matcap_alpha[slot];
         }
-        let n = normalize(mix(mesh_normal, normal, matcap.normal));
+        var n = normalize(mix(mesh_normal, normal, matcap.normal));
+        if (matcap_normal_slots & (1u << slot)) != 0u && matcap.own_normal != 0u {
+            let texel = matcap_normal_texel(slot, placed(uv, matcap.normal_st + vec4<f32>(0.0, 0.0, matcap.normal_pan * clock())));
+            n = turned_by(unpacked(texel, matcap.normal_scale), tangents, n);
+        }
         let reflected = reflect(-view, n);
         // A matcap image's first row is its top, where Unity's v of one samples it; Poiyomi reflects in Unity's axes,
         // these mirrored through X.
@@ -381,7 +421,8 @@ fn matcaps(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32
         mapped = mapped * vec2<f32>(1.0, -1.0) + 0.5;
         let color = themed(matcap.color, matcap.theme);
         let sampled = select(vec4<f32>(1.0), textureSampleLevel(matcap_textures, texture_sampler, mapped, max(matcap.texture, 0), matcap.lod), matcap.texture >= 0) * color;
-        let light = sampled.rgb * intensity;
+        var light = sampled.rgb * intensity;
+        if matcap.lit != 0.0 { light *= mix(vec3<f32>(1.0), flat_light(), matcap.lit); }
         var mask = masks[slot] * mix(1.0, lit, matcap.light_mask);
         if matcap.circled != 0u {
             mask *= 1.0 - smoothstep(matcap.circle_border - 0.5 * matcap.circle_blur, matcap.circle_border + 0.5 * matcap.circle_blur, distance(mapped, vec2<f32>(0.5)));
@@ -412,8 +453,8 @@ fn rim_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(0.0);
 }
 
-// Poiyomi's and Toon Standard's rims over `color`; returns what they add to the light.
-fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, occlusion: f32) -> vec3<f32> {
+// Poiyomi's and Toon Standard's rims over `color`; returns what they add to the light. `toward` is the half-Lambert term.
+fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, occlusion: f32, lit: f32, toward: f32) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if rim_slots == 0u { return glow; }
     let masks = rim_masks_map_at(uv);
@@ -424,10 +465,13 @@ fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, 
         var texel = rim_texel(slot, placed(uv, rim.st)) * rim.color;
         if rim.hued != 0u { texel = vec4<f32>(hue(texel.rgb, rim.hue), texel.a); }
         let facing = saturate(abs(dot(view, mix(mesh_normal, normal, rim.normal))));
-        let turned = pow(select(facing, 1.0 - facing, rim.inverted != 0u), rim.power);
+        let turned = pow(select(facing, 1.0 - facing, rim.inverted != 0u), rim.power) + (1.0 - toward) * 3.0 * rim.shadow_width;
         let edge = saturate((turned - rim.low) / max(rim.high - rim.low, 1e-5));
         // Poiyomi weighs the rim by its colour's alpha twice, once through the tinted texture.
-        let cover = (1.0 - edge * edge * (3.0 - 2.0 * edge)) * rim.color.a * texel.a * masks[slot];
+        var cover = (1.0 - edge * edge * (3.0 - 2.0 * edge)) * rim.color.a * texel.a * masks[slot];
+        if rim.shadowed != 0u {
+            cover *= mix(1.0, select(lit, stepped(rim.shadow_step.x, rim.shadow_step.y, toward), rim.shadowed == 2u), rim.shadow);
+        }
         if rim.legacy != 0u {
             (*dressed).color = mix((*dressed).color, mix((*dressed).color, texel.rgb, rim.strength) * (1.0 + rim.brightness), cover);
             glow += mix((*dressed).color, texel.rgb, rim.strength) * cover * rim.emission;
@@ -438,6 +482,152 @@ fn rims(dressed: ptr<function, Dressed>, uv: vec2<f32>, mesh_normal: vec3<f32>, 
         glow += light * cover * rim.emission * select(vec3<f32>(1.0), KEY_COLOR + AMBIENT * occlusion, rim.environmental != 0u);
     }
     return glow;
+}
+
+// smoothstep, defined where its edges meet and where they fall.
+fn stepped(start: f32, to: f32, at: f32) -> f32 {
+    let t = saturate((at - start) / select(to - start, 1e-6, start == to));
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// The random place of the grain of glitter in `cell`, by the hash of Poiyomi's release.
+fn scattered(cell: vec2<f32>, sineless: bool) -> vec2<f32> {
+    if sineless {
+        var p = fract(cell.xyx * 0.1031);
+        p += dot(p, p.yzx + 33.33);
+        return fract((p.xx + p.yz) * p.zy);
+    }
+    return fract(sin(vec2<f32>(dot(cell, vec2<f32>(127.1, 311.7)), dot(cell, vec2<f32>(269.5, 183.3)))) * 43758.5453);
+}
+
+fn sine_hash(seed: vec2<f32>, by: vec2<f32>) -> f32 {
+    return fract(sin(dot(seed, by)) * 43758.5453);
+}
+
+// How far, in degrees about each axis, the grain at `place` in its cell turns.
+fn grain_turn(place: vec2<f32>, g: ptr<function, Glitter>) -> vec3<f32> {
+    const BY = vec2<f32>(12.9898, 78.233);
+    if (*g).sineless != 0u && (*g).speed <= 0.0 {
+        var p = fract(place.xyx * 0.1031);
+        p += dot(p, p.yzx + 33.33);
+        return (fract((p.xxy + p.yzz) * p.zyx) * 2.0 - 1.0) * (*g).turn;
+    }
+    let random = vec3<f32>(sine_hash(place, BY), sine_hash(place.yx, BY), sine_hash(vec2<f32>(place.x * place.y, place.y + place.x), BY)) * 2.0 - 1.0;
+    if (*g).speed <= 0.0 { return random * (*g).turn; }
+    return sin((clock() + random * PI) * (1.0 + (*g).speed)) * (*g).turn;
+}
+
+// `v` turned by `degrees` about Z, then Y, then X, in Unity's axes, which these mirror through X.
+fn turned_about(v: vec3<f32>, degrees: vec3<f32>) -> vec3<f32> {
+    let c = cos(radians(degrees));
+    let s = sin(radians(degrees));
+    var out = vec3<f32>(-v.x * c.z - v.y * s.z, -v.x * s.z + v.y * c.z, v.z);
+    out = vec3<f32>(out.x * c.y + out.z * s.y, out.y, out.z * c.y - out.x * s.y);
+    return vec3<f32>(-out.x, out.y * c.x - out.z * s.x, out.y * s.x + out.z * c.x);
+}
+
+fn grain_color(place: vec2<f32>, g: ptr<function, Glitter>) -> vec3<f32> {
+    let sineless = (*g).sineless != 0u;
+    let sum = place.x + place.y;
+    let random = scattered(vec2<f32>(sum, select(sum, sum * 1.3, sineless)), sineless);
+    let whole = random.x + random.y;
+    let shade = scattered(vec2<f32>(whole, select(whole, whole * 1.3, sineless)), sineless).x;
+    return mix((*g).values.x, (*g).values.y, random.y) * mix(vec3<f32>(1.0), pure(shade), mix((*g).saturations.x, (*g).saturations.y, random.x));
+}
+
+// What Poiyomi's glitter adds to the light over the colour `base`.
+fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec3<f32> {
+    var g = looks[drawn()].glitter;
+    let at = (vec2<f32>(uv.x, 1.0 - uv.y) + g.pan * clock()) * g.frequency;
+    let cell = floor(at);
+    let within = at - cell;
+    let sineless = g.sineless != 0u;
+    let over = themed(g.color, g.theme).rgb * mix(vec3<f32>(1.0), base, g.base_mix) * glitter_color_map_at(placed(uv, g.color_st)).rgb;
+    let share = part_masks_map_at(uv).r * mix(1.0, lit, g.light_mask) * g.color.a * g.brightness;
+    let facing = mix(mesh_normal, normal, g.normal);
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
+    var glow = vec3<f32>(0.0);
+    for (var layer = 0u; layer < g.layers; layer++) {
+        var nearest = 10.0;
+        var place = vec2<f32>(0.0);
+        var from_grain = vec2<f32>(0.0);
+        for (var j = -1; j <= 1; j++) {
+            for (var i = -1; i <= 1; i++) {
+                let neighbour = vec2<f32>(f32(i), f32(j));
+                let point = scattered(cell + neighbour + f32(layer) * 0.5141, sineless);
+                let apart = neighbour + point - within;
+                let far = length(apart);
+                if far < nearest {
+                    nearest = far;
+                    place = point;
+                    from_grain = apart;
+                }
+            }
+        }
+        let size = mix(g.sizes.x, g.sizes.y, select(sine_hash(place, vec2<f32>(12.9898, 78.2383)), sineless_share(place), sineless));
+        let cover = saturate((size - nearest) / clamp(fwidth(nearest), 0.0001, 1.0));
+        if cover <= 0.0 { continue; }
+        let mirror = normalize(turned_about(facing, grain_turn(place, &g)));
+        let shine = g.least * cover * cover + pow(saturate(dot(mix(mirror, view, g.bias), view)), g.contrast);
+        var color = over;
+        var solid = 1.0;
+        if glitter_grain_map_named {
+            let grain = saturate(from_grain / (2.0 * size) + 0.5);
+            let texel = textureSampleGrad(glitter_grain_map, edge_sampler, vec2<f32>(grain.x, 1.0 - grain.y), dx, dy);
+            color *= texel.rgb;
+            solid = texel.a;
+        }
+        if g.colored != 0u { color *= grain_color(place, &g); }
+        glow += color * shine * cover * solid;
+    }
+    return glow * share;
+}
+
+fn sineless_share(place: vec2<f32>) -> f32 {
+    var p = fract(place.xyx * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+// Poiyomi's anisotropic highlight of the key light, which `lit` holds back in shadow.
+fn anisotropy(base: vec3<f32>, normal: vec3<f32>, tangents: Tangents, view: vec3<f32>, lit: f32) -> vec3<f32> {
+    let a = looks[drawn()].anisotropy;
+    let direct = flat_light();
+    let half_way = normalize(KEY_DIRECTION + view);
+    var shine = vec3<f32>(0.0);
+    for (var at = 0u; at < 2u; at++) {
+        let strand = a.strands[at];
+        // Poiyomi builds both from the turned normal, each across the other's mesh direction.
+        let run = mix(cross(normal, tangents.along), cross(tangents.across, normal), strand.along);
+        let along = dot(normalize(run + strand.offset * normal), half_way);
+        let high = saturate(smoothstep(-1.0, 0.0, along) * pow(sqrt(max(1.0 - along * along, 0.0)), strand.power * 1000.0) * strand.strength);
+        shine += high * strand.color.rgb;
+    }
+    let light = mix(vec3<f32>(dot(direct, LUMINANCE)), direct, a.light_mix);
+    return max(shine * mix(1.0, lit, a.light_mask) * mix(vec3<f32>(1.0), base, a.base_mix) * light * a.add, vec3<f32>(0.0));
+}
+
+// `base` under Poiyomi's internal parallax, seen along `view`, the surface's tangents, bitangent and normal its axes.
+fn parallax(uv: vec2<f32>, base: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
+    let p = looks[drawn()].parallax;
+    let slope = -view.xy / select(view.z, 1e-4, abs(view.z) < 1e-4);
+    let near = themed(p.near, p.near_theme).rgb;
+    let far = themed(p.far, p.far_theme).rgb;
+    var seen = vec3<f32>(0.0);
+    for (var at = p.layers; at > 0u; at--) {
+        let ratio = saturate(f32(at - 1u) / max(f32(p.layers) - 1.0, 1.0));
+        let moved = mix(p.depths.x, p.depths.y, ratio) * slope + frame.seconds * (p.pan + ratio * p.pan_by);
+        let layer = mix(near, far, ratio) * parallax_map_at(placed(uv, p.st + vec4<f32>(0.0, 0.0, moved))).r * pow(mix(p.fades.x, p.fades.y, ratio), 2.2);
+        seen = select(max(seen, layer), seen + layer, p.added != 0u);
+    }
+    return mix(base, blended(base, seen, p.blend), part_masks_map_at(uv).b);
+}
+
+fn subsurface(base: vec3<f32>, mesh_normal: vec3<f32>, view: vec3<f32>) -> vec3<f32> {
+    let s = looks[drawn()].subsurface;
+    let through = pow(saturate(-dot(view, KEY_DIRECTION + mesh_normal * s.distortion)), s.spread) * s.strength;
+    return flat_light() * s.color.rgb * mix(vec3<f32>(1.0), base, s.base_mix) * through;
 }
 
 // A Poiyomi global theme colour moved by its offsets as Poiyomi's ModifyViaHSV moves it, and its exposure put back.
@@ -505,6 +695,15 @@ fn heard_strength(strength: f32, n_dot_v: f32, levels: Levels) -> f32 {
     return heard_strength;
 }
 
+// The share of its strength a scrolling emission shows at `world`, by where that lies in the space Unity draws the renderer in.
+fn scrolled(e: ptr<function, Emission>, world: vec3<f32>) -> f32 {
+    let root = joint(draw.root);
+    let from_root = world - root[3].xyz;
+    let place = vec3<f32>(dot(root[0].xyz, from_root), dot(root[1].xyz, from_root), dot(root[2].xyz, from_root)) / max(dot(root[0].xyz, root[0].xyz), 1e-12);
+    let phase = fract(dot(place, (*e).scroll.xyz) - (frame.seconds + (*e).scroll_offset) * (*e).scroll.w);
+    return (pow(phase, (*e).scroll_width) + pow(1.0 - phase, (*e).scroll_width * 4.0)) * 0.5;
+}
+
 fn emission_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
     switch slot {
         case 0u: { if (emission_slots & 1u) != 0u { return emission0_map_at(uv); } }
@@ -517,21 +716,25 @@ fn emission_texel(slot: u32, uv: vec2<f32>) -> vec4<f32> {
 
 // What the emissions add over the drawn colour `base`, those that take the lit colour's place also gathered in
 // `replaced`.
-fn emissions(uv: vec2<f32>, base: vec3<f32>, hue_mask: f32, n_dot_v: f32, levels: Levels, replaced: ptr<function, vec3<f32>>) -> vec3<f32> {
+fn emissions(uv: vec2<f32>, world: vec3<f32>, base: vec3<f32>, hue_mask: f32, n_dot_v: f32, levels: Levels, replaced: ptr<function, vec3<f32>>) -> vec3<f32> {
     var glow = vec3<f32>(0.0);
     if emission_slots == 0u { return glow; }
     let masks = emission_masks_map_at(uv);
     for (var slot = 0u; slot < 4u; slot++) {
         if (emission_slots & (1u << slot)) == 0u { continue; }
-        let e = looks[drawn()].emissions[slot];
+        var e = looks[drawn()].emissions[slot];
         if e.on == 0u { continue; }
         let ringed = (0.5 + n_dot_v * 0.5) * e.st.xy + clock() * e.centre_out_speed;
         let texel = emission_texel(slot, select(placed(uv, e.st + vec4<f32>(0.0, 0.0, e.pan * clock())), vec2<f32>(ringed.x, 1.0 - ringed.y), e.centre_out != 0u));
         var strength = e.color.w;
         if audio_link_reached && slot == 0u { strength = heard_strength(strength, n_dot_v, levels); }
         strength *= sin((frame.seconds + e.blink.w) * e.blink.z) * (e.blink.y - e.blink.x) * 0.5 + (e.blink.x + e.blink.y) * 0.5;
+        if scrolls && e.scrolls != 0u { strength *= scrolled(&e, world); }
+        let direct = flat_light();
+        strength *= mix(e.glows.x, e.glows.y, saturate(e.dark.x + e.dark.y * dot(direct, LUMINANCE)));
         var color = themed(e.color, e.theme).rgb;
         color *= texel.rgb * mix(vec3<f32>(1.0), base, e.base_mix);
+        color *= mix(vec3<f32>(1.0), saturate((1.0 - direct) * sqrt(direct)), e.fluorescence);
         // Toon Standard's one mask covers every hue shift; Poiyomi masks none of an emission's.
         if e.hued != 0u { color = mix(color, hue(color, e.hue), select(1.0, hue_mask, lighting_kind == LIGHTING_TOON_STANDARD)); }
         let light = max(color * strength * select(texel.a, 1.0, e.opaque != 0u) * masks[slot], vec3<f32>(0.0));
@@ -742,16 +945,34 @@ fn layer_edge(v: f32, width: f32, border: f32, blur: f32, reach: f32, nonlinear:
     return smoothstep(low, max(saturate(border + 0.5 * blur) + width, low + 1e-6), v);
 }
 
+// The term the multilayer borders are drawn over, and its width.
+fn eased(half_lambert: f32, half_width: f32) -> vec2<f32> {
+    if looks[drawn()].multilayer.eased == 0u { return vec2<f32>(half_lambert, half_width); }
+    return vec2<f32>(smoothstep(0.0, 1.0, half_lambert), half_width * 6.0 * half_lambert * (1.0 - half_lambert));
+}
+
+// How lit a material's light masks read the surface: Poiyomi's ramped light map, by its `LitMap`.
+fn lit_map(normal: vec3<f32>, half_lambert: f32, half_width: f32) -> f32 {
+    switch looks[drawn()].lit_map {
+        case LIT_WHOLE: { return 1.0; }
+        case LIT_STEP: { return smoothstep(0.4, 0.6, half_lambert); }
+        case LIT_ANGLE: { return saturate(dot(normal, KEY_DIRECTION)); }
+        case LIT_BORDER: {
+            let m = &looks[drawn()].multilayer;
+            let over = eased(half_lambert, half_width);
+            return layer_edge(over.x, over.y, (*m).borders.x, (*m).blurs.x, 0.0, (*m).nonlinear != 0u);
+        }
+        default: { return toon(normal, KEY_DIRECTION); }
+    }
+}
+
 fn multilayer(half_lambert: f32, half_width: f32, albedo: vec3<f32>) -> vec3<f32> {
     let m = looks[drawn()].multilayer;
     let direct = flat_light();
     let ambient = driven(min(AMBIENT, vec3<f32>(looks[drawn()].light_cap)));
-    var toward = half_lambert;
-    var width = half_width;
-    if m.eased != 0u {
-        toward = smoothstep(0.0, 1.0, half_lambert);
-        width *= 6.0 * half_lambert * (1.0 - half_lambert);
-    }
+    let over = eased(half_lambert, half_width);
+    let toward = over.x;
+    let width = over.y;
     let nonlinear = m.nonlinear != 0u;
     var tint = m.first.rgb;
     tint = mix(tint, m.second.rgb, m.second.a * (1.0 - layer_edge(toward, width, m.borders.y, m.blurs.y, 0.0, nonlinear)));
@@ -822,25 +1043,29 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     let flat_normal = normalize(input.normal);
     let mesh_normal = flat_normal * side;
     var normal = mesh_normal;
+    var tangents = Tangents(vec3<f32>(0.0), vec3<f32>(0.0));
+    if (normal_mapped || matcap_normal_slots != 0u || anisotropy_reached || parallax_reached) && dot(input.tangent.xyz, input.tangent.xyz) > 1e-6 {
+        let tangent = normalize(input.tangent.xyz);
+        tangents = Tangents(tangent * side, cross(flat_normal, tangent) * input.tangent.w * side);
+    }
     if normal_mapped {
-        var bump = unpacked(normal_map_at(placed(input.uv, (*l).normal_st)), (*l).normal_scale);
+        var uv = input.uv;
+        if distorts && (*l).distortion.normal != 0u { uv = distorted(uv); }
+        var bump = unpacked(normal_map_at(placed(uv, (*l).normal_st + vec4<f32>(0.0, 0.0, (*l).normal_pan * clock()))), (*l).normal_scale);
         if detail_normal_mapped {
             let cover = decal_masks_map_at(input.uv).r;
             let fine = unpacked(detail_normal_map_at(placed(input.uv, (*l).detail_normal_st)), (*l).detail_normal_scale * cover);
             bump = vec3<f32>(bump.xy + fine.xy, bump.z * fine.z);
         }
-        if dot(input.tangent.xyz, input.tangent.xyz) > 1e-6 {
-            let tangent = normalize(input.tangent.xyz);
-            normal = normalize(tangent * bump.x + cross(flat_normal, tangent) * input.tangent.w * bump.y + flat_normal * bump.z) * side;
-        }
+        if any(tangents.along != vec3<f32>(0.0)) { normal = turned_by(bump, tangents, mesh_normal); }
     }
     let view = normalize(frame.eyes[drawn_eye()].camera - input.world);
-    let lit = toon(normal, KEY_DIRECTION);
     let du = dpdx(normal);
     let dv = dpdy(normal);
     let curvature = dot(du, du) + dot(dv, dv);
     let toward = saturate(dot(KEY_DIRECTION, normal) * 0.5 + 0.5);
     let toward_width = fwidth(toward);
+    let lit = lit_map(normal, toward, toward_width);
     // The cube map's mask, the ambient occlusion, the alpha mask and the shadow's strength.
     var masks = vec4<f32>(1.0);
     if shadowed || cube_map_reached || coat_reached || brdf_reached || lighting_kind == LIGHTING_TOON_STANDARD || lighting_kind == LIGHTING_RAMP || lighting_kind == LIGHTING_LAMBERT {
@@ -848,6 +1073,8 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     }
     var dressed = dress;
     var glow = dressed.glow;
+    var added = vec3<f32>(0.0);
+    if anisotropy_reached { added += anisotropy(dressed.color, normal, tangents, view, lit); }
     if cube_map_reached {
         let layer = (*l).cube_map;
         let cube = cube_map(masks.r, mesh_normal, normal, view, lit);
@@ -879,10 +1106,15 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         dressed.color *= mix(vec3<f32>(1.0), (*r).shade.rgb, fresnel_band(turned, fwidth(turned), (*r).shade_power, (*r).shade_border, (*r).shade_blur) * (*r).shade.a);
     }
     let levels = levels();
-    glow += matcaps(&dressed, input.uv, mesh_normal, normal, view, light_mask, levels);
-    glow += rims(&dressed, input.uv, mesh_normal, normal, view, masks.g);
+    glow += matcaps(&dressed, input.uv, mesh_normal, normal, tangents, view, light_mask, levels);
+    glow += rims(&dressed, input.uv, mesh_normal, normal, view, masks.g, light_mask, toward);
+    if glitters { glow += glitter(input.uv, dressed.color, mesh_normal, normal, view, lit); }
+    if parallax_reached {
+        dressed.color = parallax(input.uv, dressed.color, vec3<f32>(dot(view, tangents.along), dot(view, tangents.across), dot(view, mesh_normal)));
+    }
+    if subsurface_reached { added += subsurface(dressed.color, mesh_normal, view); }
     var replaced = vec3<f32>(0.0);
-    glow += emissions(input.uv, dressed.color, mask.r, abs(dot(mesh_normal, view)), levels, &replaced);
+    glow += emissions(input.uv, input.world, dressed.color, mask.r, abs(dot(mesh_normal, view)), levels, &replaced);
     glow = max(glow * (*l).emission_scale, vec3<f32>(0.0));
     var shade = (*material).shade;
     if shade_textured { shade *= textureSample(shade_texture, texture_sampler, placed(input.uv, (*l).st)).rgb; }
@@ -896,8 +1128,8 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     if brdf_reached || coat_reached {
         let white = lighting(normal, toward, toward_width, masks.g, masks.a, vec3<f32>(1.0), (*material).shade);
         if brdf_reached {
-            let added = brdf(front, input.uv, normal, curvature, view, dressed.color, white, masks.g);
-            light = light * added.a + added.rgb;
+            let shine = brdf(front, input.uv, normal, curvature, view, dressed.color, white, masks.g);
+            light = light * shine.a + shine.rgb;
         }
         if coat_reached { light += coat(input.uv, normal, curvature, view, white, masks.g); }
     }
@@ -908,7 +1140,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
         let color = rim0_map_at(placed(input.uv, (*r).st)) * (*r).color;
         light += color.rgb * color.a * mix(vec3<f32>(1.0), unshadowed, (*r).main) * mix(vec3<f32>(1.0), flat_light(), (*r).lit) * rim;
     }
-    light = max(light * (*l).post.color_scale, vec3<f32>(0.0));
+    light = max((light + added) * (*l).post.color_scale, vec3<f32>(0.0));
     if post_processed { light = post_processed_color(light); }
     let color = light + glow + (*l).least_brightness * dress.color;
     if outline_kind == OUTLINE_LIT { return outlined(input, color, dress); }

@@ -553,7 +553,9 @@ impl<'a> Properties<'a> {
         let lighting = self.lighting();
         let brdf = self.brdf().is_some();
         let lil_rim = self.lil_rim();
-        let normal = self.texture("_BumpMap").is_some() && (!self.toon_standard() || self.keyword("USE_NORMAL_MAPS")) && (!self.liltoon() || self.lil_normal());
+        let normal = self.texture(self.normal_map().0).is_some() && (!self.toon_standard() || self.keyword("USE_NORMAL_MAPS")) && (!self.liltoon() || self.lil_normal());
+        let anisotropy = self.anisotropy().is_some();
+        let masked_by_light = look.glitter.light_mask != 0.0 && look.lit_map != LitMap::Whole as u32;
         Features {
             lighting,
             decals: slots(&mut look.decals.iter().map(|decal| decal.on != 0)),
@@ -563,7 +565,7 @@ impl<'a> Properties<'a> {
             emissions: slots(&mut look.emissions.iter().map(|emission| emission.on != 0)),
             adjust: look.hued != 0 || look.gamma != 1.0 || look.saturation != 1.0 || look.greyed != 0.0 || look.brightness != 0.0 || self.toon_standard() && look.emissions[0].hued != 0,
             // What a flat light alone draws does not turn with the normal.
-            normal: normal && (lighting != Lighting::Flat || matcaps != 0 || rims != 0 || brdf || lil_rim || self.lil_shadow() || self.compiled("_CUBEMAP", "_CubeMapEnabled")),
+            normal: normal && (lighting != Lighting::Flat || anisotropy || look.glitter.normal != 0.0 || masked_by_light || matcaps != 0 || rims != 0 || brdf || lil_rim || self.lil_shadow() || self.compiled("_CUBEMAP", "_CubeMapEnabled")),
             detail_normal: normal && self.toon_standard() && self.keyword("USE_DETAIL_MAPS") && self.count("_DetailUV", 0) == 0 && self.texture("_DetailNormalMap").is_some(),
             shadow: self.lil_shadow(),
             second_shadow: self.lil_shadow() && look.shadow.second[3] != 0.0,
@@ -576,6 +578,13 @@ impl<'a> Properties<'a> {
             dissolve: self.dissolve().is_some(),
             post: look.post != Post { light_scale: look.post.light_scale, light_add: look.post.light_add, color_scale: look.post.color_scale, ..Look::plain().post },
             alpha: look.alpha_mask != 0 || look.dithered != 0 || look.forced_opaque != 0,
+            matcap_normals: slots(&mut look.matcaps.iter().map(|matcap| matcap.on != 0 && matcap.own_normal != 0)),
+            scroll: look.emissions.iter().any(|emission| emission.on != 0 && emission.scrolls != 0),
+            glitter: look.glitter.layers != 0,
+            anisotropy,
+            parallax: look.parallax.layers != 0,
+            distortion: look.distortion.color | look.distortion.normal != 0,
+            subsurface: look.subsurface.strength != 0.0,
         }
     }
 
@@ -603,8 +612,9 @@ impl<'a> Properties<'a> {
     fn look(&self) -> Look {
         let mut look = Look::plain();
         look.st = self.st("_MainTex");
-        look.normal_st = self.st("_BumpMap");
-        look.normal_scale = self.float("_BumpScale", 1.0);
+        let (normal, scale) = self.normal_map();
+        look.normal_st = self.st(normal);
+        look.normal_scale = self.float(scale, 1.0);
         // A material that blends its colour whole scales it by its alpha itself.
         look.premultiplied = self.record.blend.as_ref().is_some_and(|blend| blend.src_color == BlendFactor::One && blend.dst_color == BlendFactor::OneMinusSrcAlpha) as u32;
         if self.poiyomi() {
@@ -621,7 +631,39 @@ impl<'a> Properties<'a> {
         look
     }
 
+    /// The property that names its normal map, and its scale's. Poiyomi's mask of colours, naming no texture, covers all
+    /// of the surface, so the last of its normal maps takes the first one's place.
+    fn normal_map(&self) -> (&'static str, &'static str) {
+        let masked = self.poiyomi() && self.compiled("VIGNETTE", "_RGBMaskEnabled") && self.on("_RgbNormalsEnabled") && self.count("_RGBMaskType", 0) == 0 && self.texture("_RGBMask").is_none();
+        let own = [("_RgbNormalA", "_RgbNormalAScale"), ("_RgbNormalB", "_RgbNormalBScale"), ("_RgbNormalG", "_RgbNormalGScale"), ("_RgbNormalR", "_RgbNormalRScale")];
+        let blends = ["_RgbNormalAlphaBlendMode", "_RgbNormalBlueBlendMode", "_RgbNormalGreenBlendMode", "_RgbNormalRedBlendMode"];
+        let shown = own.into_iter().zip(blends).find(|((map, scale), blend)| masked && self.texture(map).is_some() && self.float(scale, 0.0) > 0.0 && !self.on(blend));
+        shown.map_or(("_BumpMap", "_BumpScale"), |(own, _)| own)
+    }
+
+    /// How a texture pans, in UV every twenty seconds.
+    fn pan(&self, name: &str) -> [f32; 2] {
+        let [x, y, ..] = self.vector(&format!("{name}Pan"), [0.0; 4]);
+        [x, y]
+    }
+
     fn poiyomi_look(&self, look: &mut Look) {
+        look.normal_pan = self.pan(self.normal_map().0);
+        look.lit_map = match self.count("_LightingMode", 5) {
+            _ if self.legacy() => LitMap::Toon,
+            5 => match self.number("_ForceFlatRampedLightmap") {
+                Some(0.0) => LitMap::Whole,
+                Some(_) => LitMap::Step,
+                None => LitMap::Angle,
+            },
+            0 | 1 | 4 => LitMap::Border,
+            _ => LitMap::Angle,
+        } as u32;
+        look.glitter = self.glitter().unwrap_or_default();
+        look.anisotropy = self.anisotropy().unwrap_or_default();
+        look.parallax = self.parallax().unwrap_or_default();
+        look.distortion = self.distortion().unwrap_or_default();
+        look.subsurface = self.subsurface().unwrap_or_default();
         look.light_floor = self.float("_LightingMinLightBrightness", 0.0);
         look.light_cap = if self.float("_LightingCapEnabled", 1.0) != 0.0 { self.float("_LightingCap", 1.0) } else { f32::MAX };
         look.monochrome = self.float("_LightingMonochromatic", 0.0);
@@ -787,6 +829,7 @@ impl<'a> Properties<'a> {
         }
         let float = |name: &str, otherwise: f32| self.float(&format!("{p}{name}"), otherwise);
         let circle = format!("_Matcap{}CircleMask", if slot == 0 { 0 } else { slot + 1 });
+        let own_normal = format!("_Matcap{slot}NormalMap");
         Some(Matcap {
             color: self.color(&format!("{p}Color"), [1.0; 4]),
             hue: self.hue(&format!("{p}HueShift"), &format!("{p}HueSelectOrShift"), ""),
@@ -813,7 +856,12 @@ impl<'a> Properties<'a> {
             rotation: float("Rotation", 0.0),
             lod: (1.0 - float("Smoothness", 1.0)) * MATCAP.ilog2() as f32,
             alpha_override: float("AlphaOverride", 0.0),
-            pad: 0,
+            // Naming no map, it keeps the surface's normal.
+            own_normal: (self.on(&format!("_Matcap{slot}CustomNormal")) && self.texture(&own_normal).is_some() && !self.on(&format!("{own_normal}UV"))) as u32,
+            normal_st: self.st(&own_normal),
+            normal_pan: self.pan(&own_normal),
+            normal_scale: self.float(&format!("{own_normal}Scale"), 1.0),
+            lit: float("LightColorMix", 0.0),
         })
     }
 
@@ -832,7 +880,13 @@ impl<'a> Properties<'a> {
             return Some(Rim { low: sharpness.min(high), high, power: 1.0, legacy: 1, strength: float("LightColorBias", 0.0), brightness: float("Brighten", 0.0), normal: float("LightNormal", 1.0), ..rim });
         }
         let high = -0.05 + 1.05 * width;
+        let shadowed = float("ShadowToggle", 0.0) != 0.0;
+        let [from, to, ..] = self.vector(&format!("{p}ShadowAlpha"), [0.0, 0.0, 0.0, 1.0]);
         Some(Rim {
+            shadowed: if shadowed { 1 + self.count(&format!("{p}ShadowMaskRampType"), 0).min(1) } else { 0 },
+            shadow: float("ShadowMaskStrength", 1.0),
+            shadow_step: [from, to],
+            shadow_width: if shadowed { float("ShadowWidth", 0.0) } else { 0.0 },
             low: sharpness.min(high),
             high,
             power: float("Power", 1.0),
@@ -845,22 +899,30 @@ impl<'a> Properties<'a> {
         })
     }
 
-    /// Poiyomi emission `slot` where it lies over the first UV and does not scroll.
+    /// Poiyomi emission `slot` where it lies over the first UV, and scrolls by the model's position if at all.
     fn emission(&self, slot: usize) -> Option<Emission> {
         let n = suffix(slot);
         let keyword = ["_EMISSION", "POI_EMISSION_1", "POI_EMISSION_2", "POI_EMISSION_3"][slot];
-        if !self.compiled(keyword, &format!("_EnableEmission{n}")) || [format!("_EmissionMap{n}UV"), format!("_EmissionMask{n}UV"), format!("_ScrollingEmission{n}"), format!("_EnableGITDEmission{n}")].iter().any(|name| self.on(name)) {
+        if !self.compiled(keyword, &format!("_EnableEmission{n}")) || [format!("_EmissionMap{n}UV"), format!("_EmissionMask{n}UV")].iter().any(|name| self.on(name)) {
+            return None;
+        }
+        let scrolls = self.on(&format!("_ScrollingEmission{n}"));
+        if scrolls && ["_EmissionScrollingUseCurve", "_EmissionScrollingVertexColor"].iter().any(|name| self.on(&format!("{name}{n}"))) {
             return None;
         }
         let float = |name: &str, otherwise: f32| self.float(&format!("{name}{n}"), otherwise);
         let [r, g, b, _] = self.color(&format!("_EmissionColor{n}"), [1.0; 4]);
-        let [x, y, ..] = self.vector(&format!("_EmissionMap{n}Pan"), [0.0; 4]);
+        let [x, y, z, _] = self.vector(&format!("_EmissiveScroll_Direction{n}"), [0.0, -10.0, 0.0, 0.0]);
+        let (interval, velocity) = (float("_EmissiveScroll_Interval", 20.0), float("_EmissiveScroll_Velocity", 10.0));
+        let (dim, bright) = (float("_GITDEMinLight", 0.0), float("_GITDEMaxLight", 1.0));
+        let per_light = 1.0 / if bright == dim { 1e-6 } else { bright - dim };
+        let in_dark = float("_EnableGITDEmission", 0.0) != 0.0;
         Some(Emission {
             color: [r, g, b, float("_EmissionStrength", 0.0)],
             st: self.st(&format!("_EmissionMap{n}")),
             blink: if float("_EmissionBlinkingEnabled", 0.0) != 0.0 { [float("_EmissiveBlink_Min", 0.0), float("_EmissiveBlink_Max", 1.0), float("_EmissiveBlink_Velocity", 4.0), float("_EmissionBlinkingOffset", 0.0)] } else { [1.0, 1.0, 0.0, 0.0] },
             hue: self.hue("_EmissionHueShift", "_EmissionHueSelectOrShift", &n),
-            pan: [x, y],
+            pan: self.pan(&format!("_EmissionMap{n}")),
             base_mix: float("_EmissionBaseColorAsMap", 0.0),
             replace: self.float(&format!("_EmissionReplace{slot}"), 0.0),
             centre_out: (float("_EmissionCenterOutEnabled", 0.0) != 0.0) as u32,
@@ -868,7 +930,130 @@ impl<'a> Properties<'a> {
             hued: (float("_EmissionHueShiftEnabled", 0.0) != 0.0) as u32,
             on: 1,
             theme: self.themed(&format!("_EmissionColor{n}ThemeIndex")),
+            fluorescence: if self.declares(&format!("_EmissionFluorescence{n}")) { float("_EmissionFluorescence", 0.0) } else { 0.0 },
+            scrolls: (scrolls && interval != 0.0) as u32,
+            // Unity's X mirrors the overlay's.
+            scroll: if interval != 0.0 { [-x, y, z, velocity].map(|along| along / interval) } else { [0.0; 4] },
+            scroll_offset: float("_EmissionScrollingOffset", 0.0),
+            scroll_width: float("_EmissiveScroll_Width", 10.0).max(0.0),
+            dark: if in_dark { [-dim * per_light, per_light] } else { [0.0; 2] },
+            glows: if in_dark { [float("_GITDEMinEmissionMultiplier", 1.0), float("_GITDEMaxEmissionMultiplier", 0.0)] } else { [1.0; 2] },
             ..Emission::default()
+        })
+    }
+
+    /// Poiyomi's glitter of round grains that reflect the view, added to the light, over the first UV.
+    fn glitter(&self) -> Option<Glitter> {
+        let other = ["_GlitterMode", "_GlitterShape", "_GlitterBlendType", "_GlitterUV", "_GlitterMaskUV", "_GlitterColorMapUV", "_GlitterScaleWithLighting", "_GlitterTextureRotation", "_GlitterRandomRotation", "_GlitterHueShiftEnabled"];
+        let still = self.vector("_GlitterRandomRotationSpeed", [0.0; 4])[..2] == [0.0; 2];
+        if !self.poiyomi() || !self.compiled("_SUNDISK_SIMPLE", "_GlitterEnable") || !still || other.iter().any(|name| self.on(name)) || self.float("_GlitterRandomLocation", 1.0) != 1.0 {
+            return None;
+        }
+        let pair = |name: &str, otherwise: [f32; 2]| {
+            let [low, high, ..] = self.vector(name, [otherwise[0], otherwise[1], 0.0, 1.0]);
+            [low, high]
+        };
+        let size = self.float("_GlitterSize", 0.3);
+        Some(Glitter {
+            color: self.color("_GlitterColor", [1.0; 4]),
+            color_st: self.st("_GlitterColorMap"),
+            pan: pair("_GlitterUVPanning", [0.0; 2]),
+            sizes: if self.on("_GlitterRandomSize") { pair("_GlitterMinMaxSize", [0.1, 0.5]) } else { [size; 2] },
+            saturations: pair("_GlitterMinMaxSaturation", [0.8, 1.0]),
+            values: pair("_GlitterMinMaxBrightness", [0.8, 1.0]),
+            frequency: self.float("_GlitterFrequency", 300.0),
+            layers: self.count("_GlitterLayers", 2),
+            turn: self.float("_GlitterAngleRange", 90.0),
+            speed: self.float("_GlitterSpeed", 10.0),
+            bias: self.float("_GlitterBias", 0.8),
+            contrast: self.float("_GlitterContrast", 300.0),
+            least: self.float("_GlitterMinBrightness", 0.0),
+            brightness: self.float("_GlitterBrightness", 3.0),
+            base_mix: self.float("_GlitterUseSurfaceColor", 0.0),
+            light_mask: self.float("_GlitterHideInShadow", 0.0),
+            normal: self.float("_GlitterUseNormals", 0.0),
+            colored: self.on("_GlitterRandomColors") as u32,
+            // 9.2.80 brought both.
+            sineless: self.declares("_UzumoreEnabled") as u32,
+            theme: self.themed("_GlitterColorThemeIndex"),
+            ends: [0; 2],
+        })
+    }
+
+    /// Poiyomi's anisotropic highlights, neither stepped nor replacing the colour.
+    fn anisotropy(&self) -> Option<Anisotropy> {
+        let other = ["_AnisoReplace", "_Aniso0ToonMode", "_Aniso1ToonMode", "_AnisoGlobalMask"];
+        if !self.poiyomi() || !self.compiled("POI_ANISOTROPICS", "_EnableAniso") || self.texture("_AnisoColorMap").is_some() || other.iter().any(|name| self.on(name)) {
+            return None;
+        }
+        let strand = |at: usize| {
+            let float = |name: &str, otherwise: f32| self.float(&format!("_Aniso{at}{name}"), otherwise);
+            Strand { color: self.color(&format!("_Aniso{at}Tint"), [1.0; 4]), offset: float("Offset", 0.0), power: float("Power", 0.0), strength: float("Strength", 1.0), along: float("SwitchDirection", 0.0) }
+        };
+        Some(Anisotropy {
+            strands: [strand(0), strand(1)],
+            add: self.float("_AnisoAdd", 1.0),
+            base_mix: self.float("_AnisoUseBaseColor", 0.0),
+            light_mix: self.float("_AnisoUseLightColor", 1.0),
+            light_mask: self.float("_AnisoHideInShadow", 1.0),
+        })
+    }
+
+    /// Poiyomi's internal parallax, by its height map's red.
+    fn parallax(&self) -> Option<Parallax> {
+        let other = ["_ParallaxInternalHeightmapMode", "_ParallaxInternalHeightFromAlpha", "_ParallaxInternalHueShiftEnabled", "_ParallaxInternalMapMaskUV"];
+        if !self.poiyomi() || !self.compiled("POI_INTERNALPARALLAX", "_PoiInternalParallax") || self.texture("_ParallaxInternalMap").is_none() || other.iter().any(|name| self.on(name)) {
+            return None;
+        }
+        let [pan_x, pan_y, ..] = self.vector("_ParallaxInternalMapPan", [0.0; 4]);
+        let [by_x, by_y, ..] = self.vector("_ParallaxInternalPanDepthSpeed", [0.0; 4]);
+        Some(Parallax {
+            near: self.color("_ParallaxInternalMinColor", [1.0; 4]),
+            far: self.color("_ParallaxInternalMaxColor", [1.0; 4]),
+            st: self.st("_ParallaxInternalMap"),
+            pan: [pan_x, pan_y],
+            pan_by: [by_x, by_y],
+            depths: [self.float("_ParallaxInternalMinDepth", 0.0), self.float("_ParallaxInternalMaxDepth", 1.0)],
+            fades: [self.float("_ParallaxInternalMinFade", 1.0), self.float("_ParallaxInternalMaxFade", 0.1)],
+            layers: self.count("_ParallaxInternalIterations", 4),
+            added: (self.count("_ParallaxInternalBlendMode", 0) == 0) as u32,
+            blend: ColorBlend::of_decal(self.count("_ParallaxInternalSurfaceBlendMode", 8))? as u32,
+            near_theme: self.themed("_ParallaxInternalMinColorThemeIndex"),
+            far_theme: self.themed("_ParallaxInternalMaxColorThemeIndex"),
+            ..Parallax::default()
+        })
+    }
+
+    /// Poiyomi's distortion of the first UV, where its colour or its normal map is read under it.
+    fn distortion(&self) -> Option<Distortion> {
+        const DISTORTED: u32 = 7;
+        let other = ["_DistortionUvToDistort", "_DistortionFlowTextureUV", "_DistortionFlowTexture1UV", "_DistortionMaskUV"];
+        let [color, normal] = ["_MainTexUV", "_BumpMapUV"].map(|name| (self.count(name, 0) == DISTORTED) as u32);
+        if !self.poiyomi() || !self.compiled("USER_LUT", "_EnableDistortion") || color | normal == 0 || other.iter().any(|name| self.on(name)) {
+            return None;
+        }
+        Some(Distortion {
+            st: self.st("_DistortionFlowTexture"),
+            second_st: self.st("_DistortionFlowTexture1"),
+            pan: self.pan("_DistortionFlowTexture"),
+            second_pan: self.pan("_DistortionFlowTexture1"),
+            strengths: [self.float("_DistortionStrength", 0.5), self.float("_DistortionStrength1", 0.5)],
+            color,
+            normal,
+        })
+    }
+
+    /// Poiyomi's subsurface scattering, evenly thick.
+    fn subsurface(&self) -> Option<Subsurface> {
+        if !self.poiyomi() || !self.compiled("POI_SUBSURFACESCATTERING", "_SubsurfaceScattering") || self.texture("_SSSThicknessMap").is_some() {
+            return None;
+        }
+        Some(Subsurface {
+            color: self.color("_SSSColor", [1.0, 0.0, 0.0, 1.0]),
+            distortion: self.float("_SSSDistortion", 1.0),
+            spread: self.float("_SSSSpread", 5.0),
+            strength: self.float("_SSSStrength", 0.25) * (1.0 - self.float("_SSSThicknessMod", -1.0)).clamp(0.0, 1.0),
+            base_mix: self.float("_SSSBaseColorMix", 0.0),
         })
     }
 
@@ -993,10 +1178,6 @@ impl<'a> Properties<'a> {
         if !self.poiyomi() || !self.compiled("DISTORT", "_EnableDissolve") || self.count("_DissolveType", 1) != 1 {
             return None;
         }
-        let pan = |name: &str| {
-            let [x, y, ..] = self.vector(name, [0.0; 4]);
-            [x, y]
-        };
         Some(Dissolve {
             color: self.color("_DissolveTextureColor", [1.0; 4]),
             edge: self.color("_DissolveEdgeColor", [1.0; 4]),
@@ -1004,8 +1185,8 @@ impl<'a> Properties<'a> {
             edge_theme: self.themed("_DissolveEdgeColorThemeIndex"),
             noise_st: self.st("_DissolveNoiseTexture"),
             detail_st: self.st("_DissolveDetailNoise"),
-            noise_pan: pan("_DissolveNoiseTexturePan"),
-            detail_pan: pan("_DissolveDetailNoisePan"),
+            noise_pan: self.pan("_DissolveNoiseTexture"),
+            detail_pan: self.pan("_DissolveDetailNoise"),
             amount: self.float("_DissolveAlpha", 0.0) + (0..10).map(|at| self.float(&format!("_DissolveAlpha{at}"), 0.0)).sum::<f32>(),
             // An unbound detail noise is black.
             detail: if self.texture("_DissolveDetailNoise").is_some() { self.float("_DissolveDetailStrength", 0.1) } else { 0.0 },
@@ -1340,7 +1521,7 @@ impl Textures<'_> {
         let features = still.features;
         let mut maps = [None; MAPS];
         if features.normal {
-            maps[Map::Normal as usize] = self.whole(m, "_BumpMap", false);
+            maps[Map::Normal as usize] = self.whole(m, m.normal_map().0, false);
         }
         if features.detail_normal {
             maps[Map::DetailNormal as usize] = self.whole(m, "_DetailNormalMap", false);
@@ -1371,6 +1552,9 @@ impl Textures<'_> {
                 if features.matcaps >> slot & 1 != 0 {
                     look.matcaps[slot].texture = matcap_of(self, MATCAPS[slot]);
                 }
+                if features.matcap_normals >> slot & 1 != 0 {
+                    maps[Map::MatcapNormal0 as usize + slot] = self.whole(m, &format!("_Matcap{slot}NormalMap"), false);
+                }
             }
             for (slot, name) in ["_RimTex", "_Rim2Tex"].iter().enumerate() {
                 if features.rims >> slot & 1 != 0 {
@@ -1383,6 +1567,13 @@ impl Textures<'_> {
             if features.dissolve {
                 maps[Map::DissolveNoise as usize] = self.whole(m, "_DissolveNoiseTexture", false);
                 maps[Map::DissolveDetail as usize] = self.whole(m, "_DissolveDetailNoise", false);
+            }
+            if features.glitter {
+                maps[Map::GlitterColor as usize] = self.whole(m, "_GlitterColorMap", true);
+                maps[Map::GlitterGrain as usize] = self.whole(m, "_GlitterTexture", true);
+            }
+            if features.parallax {
+                maps[Map::Parallax as usize] = self.whole(m, "_ParallaxInternalMap", false);
             }
             self.poiyomi_masks(m, features, &mut maps);
             look.brdf.cube = if features.brdf { self.cube(m, "_MochieReflCube") } else { -1 };
@@ -1481,10 +1672,24 @@ impl Textures<'_> {
         let mut coat = levels(features.coat, "_ClearCoatMaps", [("ClearCoatMask", "_ClearCoatGlobalMask"), ("Roughness", "_ClearCoatSmoothnessGlobalMask"), ("ReflectionMask", "_ClearCoatReflectionStrengthGlobalMask"), ("SpecularMask", "_ClearCoatSpecularStrengthGlobalMask")]);
         // The coat's are sampled under their map's own tiling.
         coat.iter_mut().flatten().filter_map(|cover| cover.slot.as_mut()).for_each(|slot| slot.st = PLAIN_ST);
+        let parts = [
+            of(features.glitter, "_GlitterMask", true),
+            of(features.distortion, "_DistortionMask", false),
+            of(features.parallax, "_ParallaxInternalMapMask", false),
+            None,
+        ];
+        // Each flow map is sampled under a tiling of its own; one that names no texture reads black.
+        let flow = |name: &str, channel: usize| {
+            let slot = self.slot(m, name).map(|slot| Slot { st: PLAIN_ST, ..slot });
+            features.distortion.then(|| Cover { read: if slot.is_some() { Read::Channel(channel) } else { Read::Inverted(channel) }, slot, global: None, inverted: false })
+        };
+        let flows = [flow("_DistortionFlowTexture", 0), flow("_DistortionFlowTexture", 1), flow("_DistortionFlowTexture1", 0), flow("_DistortionFlowTexture1", 1)];
         maps[Map::MatcapMasks as usize] = self.packed(matcaps);
         maps[Map::Masks as usize] = self.packed(masks);
         let [first, second] = rims;
         maps[Map::RimMasks as usize] = self.packed([first, second, dissolve, None]);
+        maps[Map::PartMasks as usize] = self.packed(parts);
+        maps[Map::Flow as usize] = self.packed(flows);
         maps[Map::Brdf as usize] = self.packed(brdf);
         maps[Map::Coat as usize] = self.packed(coat);
     }
@@ -1904,6 +2109,117 @@ mod tests {
             assert_eq!((first.hued, second.hued, second.hue), (0, 1, Hue { shift: 0.25, speed: 2.0, space: 0.0, select: 0.0 }));
         });
         read(&poiyomi(&[("_EnableRimLighting", Float(1.0)), ("_LightingMode", Float(5.0)), ("_RimHueShiftEnabled", Float(1.0))]), |m| assert_eq!(m.look().rims[0].hue.space, 1.0, "Poiyomi 8 turns every hue in HSV"));
+    }
+
+    fn named(texture: Option<u32>, tiling: [f32; 2]) -> MaterialProperty {
+        MaterialProperty::Texture(avatar_core::model::TextureProperty { texture: texture.map(avatar_core::model::TextureIndex), cubemap: None, tiling, offset: [0.0; 2] })
+    }
+
+    #[test]
+    fn an_emission_reads_its_scroll_its_glow_in_the_dark_and_its_fluorescence() {
+        use MaterialProperty::{Float, Vector};
+        let on = [("_EnableEmission", Float(1.0)), ("_EmissionStrength", Float(1.0)), ("_LightingMode", Float(5.0))];
+        let with = |more: &[(&'static str, MaterialProperty)]| poiyomi(&[&on[..], more].concat());
+        read(&with(&[]), |m| {
+            let [first, ..] = m.look().emissions;
+            assert_eq!((first.on, first.scrolls, first.fluorescence, first.dark, first.glows), (1, 0, 0.0, [0.0; 2], [1.0; 2]));
+            assert!(!m.features().scroll);
+        });
+        let scrolling = [("_ScrollingEmission", Float(1.0)), ("_EmissiveScroll_Direction", Vector([1.0, -2.0, 3.0, 0.0])), ("_EmissiveScroll_Interval", Float(4.0)), ("_EmissiveScroll_Velocity", Float(6.0)), ("_EmissiveScroll_Width", Float(7.0)), ("_EmissionScrollingOffset", Float(8.0))];
+        read(&with(&scrolling), |m| {
+            let [first, ..] = m.look().emissions;
+            assert_eq!((first.scrolls, first.scroll, first.scroll_width, first.scroll_offset), (1, [-0.25, -0.5, 0.75, 1.5], 7.0, 8.0));
+            assert!(m.features().scroll);
+        });
+        for name in ["_EmissionScrollingUseCurve", "_EmissionScrollingVertexColor"] {
+            read(&with(&[&scrolling[..], &[(name, Float(1.0))]].concat()), |m| assert_eq!(m.look().emissions[0].on, 0, "{name} is not drawn"));
+            read(&with(&[(name, Float(1.0))]), |m| assert_eq!(m.look().emissions[0].on, 1, "{name} counts only where it scrolls"));
+        }
+        read(&with(&[("_EnableGITDEmission", Float(1.0)), ("_GITDEMinLight", Float(0.25)), ("_GITDEMaxLight", Float(0.75)), ("_GITDEMinEmissionMultiplier", Float(2.0)), ("_GITDEMaxEmissionMultiplier", Float(0.5)), ("_EmissionFluorescence", Float(0.4))]), |m| {
+            let [first, ..] = m.look().emissions;
+            assert_eq!((first.dark, first.glows, first.fluorescence), ([-0.5, 2.0], [2.0, 0.5], 0.4));
+        });
+    }
+
+    #[test]
+    fn a_material_reads_the_light_map_its_lighting_steps() {
+        use MaterialProperty::Float;
+        let mode = |mode: f32, more: &[(&'static str, MaterialProperty)]| read(&poiyomi(&[&[("_LightingMode", Float(mode))], more].concat()), |m| m.look().lit_map);
+        for (forced, map) in [(0.0, LitMap::Whole), (1.0, LitMap::Step)] {
+            assert_eq!(mode(5.0, &[("_ForceFlatRampedLightmap", Float(forced))]), map as u32);
+        }
+        assert_eq!(mode(5.0, &[]), LitMap::Angle as u32, "Poiyomi 8.1 names no such setting");
+        assert_eq!([0.0, 1.0, 4.0].map(|at| mode(at, &[])), [LitMap::Border as u32; 3]);
+        assert_eq!(mode(6.0, &[]), LitMap::Angle as u32);
+    }
+
+    #[test]
+    fn a_mask_of_colours_with_no_texture_shows_the_last_of_its_normal_maps() {
+        use MaterialProperty::{Float, Vector};
+        let on = [("_RGBMaskEnabled", Float(1.0)), ("_RgbNormalsEnabled", Float(1.0)), ("_BumpMap", named(Some(0), [1.0; 2])), ("_BumpScale", Float(0.5)), ("_RgbNormalR", named(Some(1), [2.0; 2])), ("_RgbNormalRScale", Float(0.75)), ("_RgbNormalRPan", Vector([0.0, 10.0, 0.0, 0.0]))];
+        read(&poiyomi(&on), |m| {
+            let look = m.look();
+            assert_eq!((m.normal_map().0, look.normal_scale, look.normal_st, look.normal_pan), ("_RgbNormalR", 0.75, [2.0, 2.0, 0.0, 0.0], [0.0, 10.0]));
+        });
+        let blue = [("_RgbNormalB", named(Some(2), [1.0; 2])), ("_RgbNormalBScale", Float(1.0))];
+        read(&poiyomi(&[&on[..], &blue].concat()), |m| assert_eq!(m.normal_map().0, "_RgbNormalB"));
+        for (more, why) in [(("_RGBMask", named(Some(3), [1.0; 2])), "under a mask of its own"), (("_RgbNormalsEnabled", Float(0.0)), "its normals off"), (("_RgbNormalRScale", Float(0.0)), "of no scale")] {
+            read(&poiyomi(&[&on[..], &[more]].concat()), |m| assert_eq!(m.normal_map().0, "_BumpMap", "{why}"));
+        }
+    }
+
+    #[test]
+    fn the_smaller_parts_of_a_poiyomi_material_are_read_where_they_are_on() {
+        use MaterialProperty::{Float, Vector};
+        let read_with = |more: &[(&'static str, MaterialProperty)]| {
+            let record = poiyomi(&[&[("_LightingMode", Float(5.0))], more].concat());
+            read(&record, |m| (m.look(), m.features()))
+        };
+        let features = read_with(&[]).1;
+        assert!(!(features.glitter || features.anisotropy || features.parallax || features.distortion || features.subsurface));
+
+        let glitter = [("_GlitterEnable", Float(1.0)), ("_GlitterSize", Float(0.2)), ("_GlitterFrequency", Float(50.0)), ("_GlitterMinMaxSize", Vector([0.1, 0.4, 0.0, 0.0])), ("_GlitterUVPanning", Vector([1.0, 2.0, 0.0, 0.0]))];
+        let (look, features) = read_with(&glitter);
+        assert_eq!((features.glitter, look.glitter.sizes, look.glitter.frequency, look.glitter.pan, look.glitter.sineless), (true, [0.2; 2], 50.0, [1.0, 2.0], 0));
+        let (look, _) = read_with(&[&glitter[..], &[("_GlitterRandomSize", Float(1.0)), ("_UzumoreEnabled", Float(0.0))]].concat());
+        assert_eq!((look.glitter.sizes, look.glitter.sineless), ([0.1, 0.4], 1), "sizes at random, scattered as 9.2.80 does");
+        assert!(!read_with(&[&glitter[..], &[("_GlitterMode", Float(1.0))]].concat()).1.glitter, "another mode is not drawn");
+
+        let (look, features) = read_with(&[("_EnableAniso", Float(1.0)), ("_Aniso1Power", Float(0.3)), ("_Aniso1SwitchDirection", Float(1.0)), ("_AnisoAdd", Float(0.6))]);
+        assert_eq!((features.anisotropy, look.anisotropy.strands[1].power, look.anisotropy.strands[1].along, look.anisotropy.add), (true, 0.3, 1.0, 0.6));
+        assert!(!read_with(&[("_EnableAniso", Float(1.0)), ("_AnisoReplace", Float(1.0))]).1.anisotropy);
+
+        let parallax = [("_PoiInternalParallax", Float(1.0)), ("_ParallaxInternalMap", named(Some(0), [3.0; 2])), ("_ParallaxInternalIterations", Float(5.0)), ("_ParallaxInternalMapPan", Vector([0.1, 0.2, 0.0, 0.0])), ("_ParallaxInternalMinDepth", Float(0.3)), ("_ParallaxInternalMaxDepth", Float(0.4))];
+        let (look, features) = read_with(&parallax);
+        assert_eq!((features.parallax, look.parallax.st, look.parallax.layers, look.parallax.pan, look.parallax.depths, look.parallax.added), (true, [3.0, 3.0, 0.0, 0.0], 5, [0.1, 0.2], [0.3, 0.4], 1));
+        assert!(!read_with(&[&parallax[..], &[("_ParallaxInternalHeightmapMode", Float(1.0))]].concat()).1.parallax);
+
+        let distortion = [("_EnableDistortion", Float(1.0)), ("_DistortionStrength", Float(0.1)), ("_DistortionStrength1", Float(0.2)), ("_DistortionFlowTexturePan", Vector([5.0, 6.0, 0.0, 0.0]))];
+        assert!(!read_with(&distortion).1.distortion, "nothing is read under it");
+        let (look, features) = read_with(&[&distortion[..], &[("_MainTexUV", Float(7.0))]].concat());
+        assert_eq!((features.distortion, look.distortion.strengths, look.distortion.pan, look.distortion.color, look.distortion.normal), (true, [0.1, 0.2], [5.0, 6.0], 1, 0));
+
+        let (look, features) = read_with(&[("_SubsurfaceScattering", Float(1.0)), ("_SSSStrength", Float(0.5)), ("_SSSThicknessMod", Float(0.5)), ("_SSSSpread", Float(4.0))]);
+        assert_eq!((features.subsurface, look.subsurface.strength, look.subsurface.spread), (true, 0.25, 4.0));
+    }
+
+    #[test]
+    fn a_matcap_and_a_rim_read_their_light_and_shadow() {
+        use MaterialProperty::{Float, Vector};
+        let matcap = [("_LightingMode", Float(5.0)), ("_MatcapEnable", Float(1.0)), ("_MatcapLightColorMix", Float(0.3)), ("_Matcap0CustomNormal", Float(1.0))];
+        read(&poiyomi(&matcap), |m| {
+            let [first, ..] = m.look().matcaps;
+            assert_eq!((first.lit, first.own_normal), (0.3, 0), "naming no map, it keeps the surface's normal");
+        });
+        read(&poiyomi(&[&matcap[..], &[("_Matcap0NormalMap", named(Some(0), [2.0; 2])), ("_Matcap0NormalMapScale", Float(0.6)), ("_Matcap0NormalMapPan", Vector([1.0, 2.0, 0.0, 0.0]))]].concat()), |m| {
+            let [first, ..] = m.look().matcaps;
+            assert_eq!((first.own_normal, first.normal_scale, first.normal_st, first.normal_pan, m.features().matcap_normals), (1, 0.6, [2.0, 2.0, 0.0, 0.0], [1.0, 2.0], 1));
+        });
+        let rim = [("_LightingMode", Float(5.0)), ("_EnableRimLighting", Float(1.0)), ("_RimShadowMaskStrength", Float(0.4)), ("_RimShadowWidth", Float(0.2)), ("_RimShadowAlpha", Vector([0.1, 0.9, 0.0, 1.0]))];
+        let shadow = |more: &[(&'static str, MaterialProperty)]| read(&poiyomi(&[&rim[..], more].concat()), |m| { let [first, _] = m.look().rims; (first.shadowed, first.shadow, first.shadow_step, first.shadow_width) });
+        assert_eq!(shadow(&[]), (0, 0.4, [0.1, 0.9], 0.0));
+        assert_eq!(shadow(&[("_RimShadowToggle", Float(1.0))]), (1, 0.4, [0.1, 0.9], 0.2));
+        assert_eq!(shadow(&[("_RimShadowToggle", Float(1.0)), ("_RimShadowMaskRampType", Float(1.0))]).0, 2);
     }
 
     #[test]

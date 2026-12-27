@@ -4,7 +4,7 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, Push, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, SystemDraw, Texels, ANISOTROPY, BASE, CUBES, MATCAPS, OUTLINE_WIDTH, SHADE};
+use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, Push, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, SystemDraw, Texels, ANISOTROPY, BASE, CUBES, LOOK_AT, MATCAPS, MATERIAL_STRIDE, OUTLINE_WIDTH, SHADE};
 pub use crate::drawing::{Lights, PAGE_HEIGHT};
 use crate::vrm::look::{Look, Map, MaterialData};
 use crate::vrm::particles::{Blend, Instance, Particles};
@@ -265,7 +265,6 @@ pub struct Appearance {
     indices: Buffer,
     palette: Buffer,
     materials: Buffer,
-    looks: Buffer,
     pub scene: Scene,
     /// The scene's pipelines, by their places in its keys, and each material's set.
     pipelines: Vec<vk::Pipeline>,
@@ -422,8 +421,8 @@ impl Renderer {
             binding(2, vk::DescriptorType::SAMPLER, both),
             binding(OUTLINE_WIDTH, vk::DescriptorType::SAMPLED_IMAGE, both),
             binding(4, vk::DescriptorType::STORAGE_BUFFER, both),
-            binding(5, vk::DescriptorType::STORAGE_BUFFER, both),
-            binding(6, vk::DescriptorType::STORAGE_BUFFER, both),
+            binding(5, vk::DescriptorType::UNIFORM_BUFFER, both),
+            binding(6, vk::DescriptorType::UNIFORM_BUFFER, both),
             binding(7, vk::DescriptorType::STORAGE_BUFFER, fragment),
             binding(10, vk::DescriptorType::SAMPLER, fragment),
         ];
@@ -563,7 +562,6 @@ impl Renderer {
         let device = &gpu.device;
         let set_count = model.materials.len() as u32;
         let descriptors = self.set_layout.pool(device, set_count)?;
-        let (material_data, look_data): (Vec<_>, Vec<_>) = scene.data.iter().copied().unzip();
         static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut appearance = Appearance {
             id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -573,8 +571,7 @@ impl Renderer {
             vertices: upload(gpu, bytes_of(&skinned.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?,
             indices: upload(gpu, bytes_of(&skinned.indices), vk::BufferUsageFlags::INDEX_BUFFER)?,
             palette: gpu.host_buffer((scene.palette.len().max(1) * std::mem::size_of::<Mat4>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            materials: upload(gpu, bytes_of(&material_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            looks: upload(gpu, bytes_of(&look_data), vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            materials: upload(gpu, &scene.uniforms(), vk::BufferUsageFlags::UNIFORM_BUFFER)?,
             pipelines: scene.keys.iter().map(|key| self.pipelines[key]).collect(),
             sets: Vec::new(),
             rematerialed: Vec::new(),
@@ -588,16 +585,17 @@ impl Renderer {
         }
         let layouts = vec![self.set_layout.layout; model.materials.len()];
         let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
-        for (material, &set) in model.materials.iter().zip(&sets) {
+        for (at, (material, &set)) in model.materials.iter().zip(&sets).enumerate() {
             let views: Vec<(u32, [vk::DescriptorImageInfo; 1])> = textures(model, material).into_iter().map(|(binding, picture)| (binding, [vk::DescriptorImageInfo::default().image_view(appearance.textures[picture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])).collect();
             let [sampler, edge_sampler] = [self.sampler, self.edge_sampler].map(|sampler| [vk::DescriptorImageInfo::default().sampler(sampler)]);
-            let [palette, materials, looks, audio_link] = [&appearance.palette, &appearance.materials, &appearance.looks, &appearance.audio_link].map(|buffer| [vk::DescriptorBufferInfo::default().buffer(buffer.0).range(vk::WHOLE_SIZE)]);
+            let [palette, audio_link] = [&appearance.palette, &appearance.audio_link].map(|buffer| [vk::DescriptorBufferInfo::default().buffer(buffer.0).range(vk::WHOLE_SIZE)]);
+            let [numbers, look] = [(0, std::mem::size_of::<MaterialData>()), (LOOK_AT, std::mem::size_of::<Look>())].map(|(from, size)| [vk::DescriptorBufferInfo::default().buffer(appearance.materials.0).offset((MATERIAL_STRIDE * at + from) as u64).range(size as u64)]);
             let to = |binding: u32, kind: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(kind);
             let mut writes = vec![
                 to(2, vk::DescriptorType::SAMPLER).image_info(&sampler),
                 to(4, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&palette),
-                to(5, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&materials),
-                to(6, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&looks),
+                to(5, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&numbers),
+                to(6, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&look),
                 to(7, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
                 to(10, vk::DescriptorType::SAMPLER).image_info(&edge_sampler),
             ];
@@ -966,8 +964,9 @@ impl Appearance {
         for index in self.rematerialed.drain(..) {
             let (material, look) = self.scene.data[index];
             unsafe {
-                (self.materials.2 as *mut MaterialData).add(index).write(material);
-                (self.looks.2 as *mut Look).add(index).write(look);
+                let place = self.materials.2.add(MATERIAL_STRIDE * index);
+                place.cast::<MaterialData>().write(material);
+                place.add(LOOK_AT).cast::<Look>().write(look);
             }
         }
         let target = self.vertices.2 as *mut Vertex;
@@ -1026,7 +1025,7 @@ impl Drop for Appearance {
         let device = &self.gpu.device;
         unsafe {
             let _ = device.device_wait_idle();
-            for buffer in [self.vertices, self.indices, self.palette, self.materials, self.looks, self.audio_link] {
+            for buffer in [self.vertices, self.indices, self.palette, self.materials, self.audio_link] {
                 self.gpu.free_buffer(buffer);
             }
             for texture in &self.textures {

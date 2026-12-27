@@ -324,6 +324,18 @@ pub fn bytes_of<T: Copy>(values: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values)) }
 }
 
+/// A uniform buffer's offsets are whole multiples of this on every device.
+pub const ALIGNED: usize = 256;
+/// A material's uniforms: its `MaterialData`, then its `Look`.
+pub const LOOK_AT: usize = std::mem::size_of::<MaterialData>().next_multiple_of(ALIGNED);
+pub const MATERIAL_STRIDE: usize = LOOK_AT + std::mem::size_of::<Look>().next_multiple_of(ALIGNED);
+
+/// `value` at `at` in `bytes`.
+pub fn put<T: Copy>(bytes: &mut [u8], at: usize, value: &T) {
+    let value = bytes_of(std::slice::from_ref(value));
+    bytes[at..at + value.len()].copy_from_slice(value);
+}
+
 fn material_data(material: &crate::vrm::Material) -> MaterialData {
     let outline = material.outline.as_ref();
     MaterialData {
@@ -440,14 +452,13 @@ pub struct DrawCall {
 impl DrawCall {
     /// What the shaders read of it in `eye`.
     pub fn push(&self, eye: u32) -> Push {
-        Push { material: self.material as u32, outline: self.outline as u32, eye, root: self.root as u32 }
+        Push { outline: self.outline as u32, eye, root: self.root as u32 }
     }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Push {
-    material: u32,
     outline: u32,
     eye: u32,
     root: u32,
@@ -518,6 +529,16 @@ impl Scene {
         // A float that is not negative sorts as its bits do.
         shown.sort_by_cached_key(|drawn| (drawn.run, drawn.centre.map(|(joint, at)| std::cmp::Reverse(self.palette[joint as usize].transform_point3(at).distance_squared(camera).to_bits()))));
         shown.iter().filter_map(|drawn| Some((*drawn, drawn.depth?))).chain(shown.iter().map(|drawn| (*drawn, drawn.pipeline))).collect()
+    }
+
+    /// Every material's, `MATERIAL_STRIDE` apart.
+    pub fn uniforms(&self) -> Vec<u8> {
+        let mut bytes = vec![0; MATERIAL_STRIDE * self.data.len()];
+        for (at, (material, look)) in self.data.iter().enumerate() {
+            put(&mut bytes, MATERIAL_STRIDE * at, material);
+            put(&mut bytes, MATERIAL_STRIDE * at + LOOK_AT, look);
+        }
+        bytes
     }
 
     /// What the shaders read of each draw, whether it is shown or not.

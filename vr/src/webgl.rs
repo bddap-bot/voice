@@ -7,7 +7,7 @@ use avatar_core::model::BlendFactor;
 use glam::Mat4;
 use serde::Serialize;
 
-use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, Shading, SystemData, SystemDraw, Texels, ANISOTROPY, SAMPLES};
+use crate::drawing::{bytes_of, put, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, Shading, SystemData, SystemDraw, Texels, ALIGNED, ANISOTROPY, LOOK_AT, MATERIAL_STRIDE, SAMPLES};
 use crate::mover::Mover;
 use crate::vrm::look::{Features, Look, Map, MaterialData, MAPS};
 use crate::vrm::particles::Instance;
@@ -17,8 +17,6 @@ use crate::vrm::{Cull, Vertex};
 const PALETTE_JOINTS: usize = 256;
 /// Texels across a row of the particle curves' texture.
 const CURVE_TEXELS: usize = 1024;
-/// A uniform buffer's offsets are whole multiples of this on every device.
-const ALIGNED: usize = 256;
 /// The figure shader's edge sampler, which holds a texture's last texel past its edge where the other repeats.
 const EDGE_SAMPLER: u32 = 10;
 
@@ -233,15 +231,6 @@ pub struct Screen {
     shown: Option<Shown>,
 }
 
-const LOOK_AT: usize = std::mem::size_of::<MaterialData>().next_multiple_of(ALIGNED);
-const STRIDE: usize = LOOK_AT + std::mem::size_of::<Look>().next_multiple_of(ALIGNED);
-
-/// `value` at `at` in `bytes`.
-fn put<T: Copy>(bytes: &mut [u8], at: usize, value: &T) {
-    let value = bytes_of(std::slice::from_ref(value));
-    bytes[at..at + value.len()].copy_from_slice(value);
-}
-
 const PUSH_AT: usize = std::mem::size_of::<SystemData>().next_multiple_of(ALIGNED);
 const SYSTEM_STRIDE: usize = PUSH_AT + std::mem::size_of::<ParticlePush>().next_multiple_of(ALIGNED);
 
@@ -279,11 +268,7 @@ impl Screen {
             };
             pipelines.push(Pipeline { vertex, fragment, cull, equal, depth, color: key.colors(), blend: key.blends().map(|blends| blends.map(factor)) });
         }
-        let mut materials = vec![0; STRIDE * scene.data.len()];
-        for (at, (material, look)) in scene.data.iter().enumerate() {
-            put(&mut materials, STRIDE * at, material);
-            put(&mut materials, STRIDE * at + LOOK_AT, look);
-        }
+        let materials = scene.uniforms();
         let mut draws = vec![0; ALIGNED * scene.pushes().len()];
         for (at, push) in scene.pushes().enumerate() {
             put(&mut draws, ALIGNED * at, &push);
@@ -320,7 +305,7 @@ impl Screen {
             pipelines,
             pictures: pictures.iter().map(|picture| PictureAt { width: picture.width, height: picture.height, layers: picture.layers, array: picture.array, srgb: picture.kind == Texels::Srgb, half: picture.kind == Texels::Half, texels: span(&picture.texels) }).collect(),
             textures: bound,
-            stride: STRIDE,
+            stride: MATERIAL_STRIDE,
             look: LOOK_AT,
             sizes: [std::mem::size_of::<MaterialData>(), std::mem::size_of::<Look>()],
             vertices: span(&skinned.vertices),
@@ -353,8 +338,8 @@ impl Screen {
         self.moved = self.scene.rematerial(&mut mover.core.targets.shown).into_iter().map(|at| at as u32).collect();
         for &at in &self.moved {
             let (material, look) = &self.scene.data[at as usize];
-            put(&mut self.materials, STRIDE * at as usize, material);
-            put(&mut self.materials, STRIDE * at as usize + LOOK_AT, look);
+            put(&mut self.materials, MATERIAL_STRIDE * at as usize, material);
+            put(&mut self.materials, MATERIAL_STRIDE * at as usize + LOOK_AT, look);
         }
         self.scene.place(&mover.skinned, worlds, body);
         self.frame = self.scene.frame([Some(view), None], Mat4::IDENTITY, 1.0);

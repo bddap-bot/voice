@@ -2844,6 +2844,14 @@ pub mod tests {
         assert!(model.materials[at].features.adjust && model.materials[at].look.hued == 0, "two properties one clip moves together, neither of which does anything alone");
         let (model, at) = moved("poiyomi", &[("_MainColorAdjustToggle", [0.0, 1.0]), ("_MainHueShiftToggle", [1.0, 0.0]), ("_MainAlphaMaskMode", [0.0, 3.0])], |record| floats_of(record, &[("_AlphaMaskValue", 0.5)]));
         assert!(model.materials[at].features.adjust && model.materials[at].features.alpha, "one a clip raises while it lowers what it needs");
+        let grains = |clip: &[(&str, [f64; 2])]| {
+            let (model, at) = moved("poiyomi", clip, |record| floats_of(record, &[("_GlitterSize", 0.3), ("_GlitterLayers", 1.0)]));
+            (model.materials[at].features.glitter, model.materials[at].features.wide_glitter)
+        };
+        assert_eq!(grains(&[("_GlitterEnable", [0.0, 1.0])]), (1, false));
+        for moving in [("_GlitterSize", [0.3, 0.4]), ("_GlitterLayers", [1.0, 2.0])] {
+            assert_eq!(grains(&[("_GlitterEnable", [0.0, 1.0]), moving]), (0b1111, true), "grains a clip changes may pass its keys");
+        }
         assert_eq!([0.0, 1.0, 2.0, 3.0].map(cut_multi), [0.0, 0.5, 0.5, 0.0], "Multi's transparent modes name the ones that cut");
         let blended = |record: &mut Value| {
             record["blend"] = serde_json::json!({"srcColor": "srcAlpha", "dstColor": "oneMinusSrcAlpha", "srcAlpha": "one", "dstAlpha": "oneMinusSrcAlpha", "colorOp": "add", "alphaOp": "add"});

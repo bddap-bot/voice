@@ -77,7 +77,7 @@ pub struct Frame {
     /// looked up.
     pub model: [f32; 4],
     pub outline_scale: f32,
-    /// Seconds the figure's expressions have run, wrapped at THEME_WRAP, which turns a theme colour's hue at its speed.
+    /// Seconds the figure's expressions have run, wrapped at CLOCK_WRAP.
     pub seconds: f32,
     pub pad: [f32; 2],
 }
@@ -91,8 +91,8 @@ pub struct Eye {
 }
 
 /// The seconds a figure has shown wrap at this before the shader reads them as an f32, which past a day would step them
-/// too coarsely to turn a theme colour's hue; a whole turn at any speed in thousandths.
-pub const THEME_WRAP: f64 = 20_000.0;
+/// too coarsely to move anything smoothly; a whole turn of a hue at any speed in thousandths.
+pub const CLOCK_WRAP: f64 = 20_000.0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -424,26 +424,33 @@ pub struct DrawCall {
     depth: Option<usize>,
     pub pipeline: usize,
     pub material: usize,
+    pub outline: bool,
+    /// The joint whose space Unity draws the renderer in.
+    root: u16,
     switched: Option<usize>,
     pub slot: Option<(usize, usize)>,
     /// Its place among the draws, which a run of blended ones of one queue shares: they draw farthest first.
     run: usize,
     /// Where a blended one is sorted from: a joint and a point it carries.
     centre: Option<(u16, Vec3)>,
-    pub push: Push,
     /// Its place among the scene's `pushes`.
     pub at: usize,
 }
 
-/// What the shaders read of one draw.
+impl DrawCall {
+    /// What the shaders read of it in `eye`.
+    pub fn push(&self, eye: u32) -> Push {
+        Push { material: self.material as u32, outline: self.outline as u32, eye, root: self.root as u32 }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Push {
-    pub material: u32,
-    pub outline: u32,
-    pub eye: u32,
-    /// The joint whose space Unity draws the renderer in.
-    pub root: u32,
+    material: u32,
+    outline: u32,
+    eye: u32,
+    root: u32,
 }
 
 /// A figure as it is drawn now.
@@ -458,7 +465,7 @@ pub struct Scene {
     pub palette: Vec<Mat4>,
     turn: Quat,
     pub hidden: HashSet<usize>,
-    /// Seconds the figure's expressions have run, which turns a theme colour's hue at its speed.
+    /// Seconds the figure's expressions have run.
     pub seconds: f64,
 }
 
@@ -482,11 +489,12 @@ impl Scene {
                     depth: (!outline && prepassed(material)).then(|| place(PipelineKey::new(material, false, true))),
                     pipeline: place(PipelineKey::new(material, outline, false)),
                     material: draw.material,
+                    outline,
+                    root: draw.root,
                     switched: draw.switched,
                     slot: draw.slot,
                     run,
                     centre: draw.centre,
-                    push: Push { material: draw.material as u32, outline: outline as u32, eye: 0, root: draw.root as u32 },
                     at: drawn.len(),
                 });
             }
@@ -513,8 +521,8 @@ impl Scene {
     }
 
     /// What the shaders read of each draw, whether it is shown or not.
-    pub fn pushes(&self) -> impl ExactSizeIterator<Item = &Push> {
-        self.drawn.iter().map(|drawn| &drawn.push)
+    pub fn pushes(&self) -> impl ExactSizeIterator<Item = Push> + '_ {
+        self.drawn.iter().map(|drawn| drawn.push(0))
     }
 
     pub fn place(&mut self, skinned: &Skinned, worlds: &[Mat4], placement: Mat4) {
@@ -537,7 +545,7 @@ impl Scene {
 
     /// The frame `eyes` see, `space` mapping what they project from where the figure is placed.
     pub fn frame(&self, eyes: [Option<Mat4>; 2], space: Mat4, outline_scale: f32) -> Frame {
-        let mut frame = Frame { model: self.turn.to_array(), outline_scale, seconds: (self.seconds % THEME_WRAP) as f32, ..Frame::default() };
+        let mut frame = Frame { model: self.turn.to_array(), outline_scale, seconds: (self.seconds % CLOCK_WRAP) as f32, ..Frame::default() };
         for (side, projection) in eyes.iter().enumerate() {
             let Some(projection) = projection else { continue };
             let view_projection = *projection * space;

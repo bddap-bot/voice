@@ -1617,7 +1617,7 @@ impl Model {
             .collect();
         let indices = grouped;
         draws.dedup_by(|next, run| {
-            let joins = next.material == run.material && next.switched == run.switched && next.slot == run.slot && next.root == run.root && run.first + run.count == next.first;
+            let joins = next.material == run.material && next.switched == run.switched && next.slot == run.slot && run.first + run.count == next.first;
             if joins {
                 run.count += next.count;
             }
@@ -2911,7 +2911,7 @@ pub mod tests {
             (model.materials[at].look.heard, model.materials[at].features)
         };
         let (heard, features) = of(&|_| {});
-        assert_eq!((heard.add.range, heard.add.band, heard.add.present), ([0.0, 2.0], avatar_core::audio_link::poiyomi::Band::Volume as u32, 1), "an emission AudioLink lights is heard though it rests dark");
+        assert_eq!((heard.add[0].range, heard.add[0].band, heard.add[0].present), ([0.0, 2.0], avatar_core::audio_link::poiyomi::Band::Volume as u32, 1), "an emission AudioLink lights is heard though it rests dark");
         assert_eq!(heard.matcap_intensity.map(|term| term.present), [1, 0, 0, 0], "a matcap it does not draw keeps no terms");
         assert!(features.audio_link && features.emissions == 1 && heard.overridden == 0);
         let (heard, _) = of(&|record| {
@@ -2920,7 +2920,12 @@ pub mod tests {
         });
         assert_eq!((heard.overridden, heard.overrides), (1, [0.1, 0.2, 0.3, 0.4]));
         let (heard, _) = of(&|record| floats_of(record, &[("_EnableEmission", 0.0), ("_EnableEmission1", 1.0), ("_EmissionStrength1", 1.0)]));
-        assert_eq!(heard.add.present, 0, "AudioLink moves only the first emission");
+        assert_eq!(heard.add.map(|term| term.present), [0; 4], "an emission it does not draw keeps none");
+        let (heard, _) = of(&|record| {
+            floats_of(record, &[("_EnableEmission1", 1.0), ("_EmissionAL1Enabled", 1.0)]);
+            put(record, "_EmissionAL1Multipliers", serde_json::json!({"vector": [0.0, 0.0, 0.0, 0.0]}));
+        });
+        assert_eq!((heard.add.map(|term| term.present), heard.multiply.map(|term| term.present)), ([1, 0, 0, 0], [0, 1, 0, 0]), "each emission is heard by its own terms");
         assert!(!of(&|record| floats_of(record, &[("_EmissionAL0Enabled", 0.0), ("_Matcap0ALEnabled", 0.0)])).1.audio_link, "terms only on what it does not draw are none");
         assert!(!of(&|record| floats_of(record, &[("_EnableAudioLink", 0.0)])).1.audio_link, "a material with AudioLink off follows none");
     }

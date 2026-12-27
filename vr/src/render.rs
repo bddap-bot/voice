@@ -832,7 +832,7 @@ impl Renderer {
         recording.clear();
         recording.extend([appearance.id, texels as u64, eyes[0].is_some() as u64 | (eyes[1].is_some() as u64) << 1]);
         for (drawn, pipeline) in &draws {
-            recording.extend([pipeline.as_raw(), appearance.sets[drawn.material].as_raw(), drawn.material as u64 | (drawn.push.outline as u64) << 32, drawn.first as u64 | (drawn.count as u64) << 32]);
+            recording.extend([pipeline.as_raw(), appearance.sets[drawn.material].as_raw(), drawn.material as u64 | (drawn.outline as u64) << 32, drawn.first as u64 | (drawn.count as u64) << 32]);
         }
         if particles || target.recorded != *recording {
             target.recorded.clear();
@@ -881,7 +881,7 @@ impl Renderer {
                     device.cmd_bind_vertex_buffers(target.commands, 0, &[appearance.vertices.0], &[0]);
                     device.cmd_bind_index_buffer(target.commands, appearance.indices.0, 0, vk::IndexType::UINT32);
                     for &(drawn, pipeline) in draws {
-                        let push = Push { eye: side as u32, ..drawn.push };
+                        let push = drawn.push(side as u32);
                         let bytes = std::slice::from_raw_parts(&push as *const Push as *const u8, std::mem::size_of::<Push>());
                         device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
                         device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[appearance.sets[drawn.material], target.set], &[]);
@@ -1965,7 +1965,7 @@ mod tests {
 
         pub fn terms(emission: Option<Emission>, matcaps: [Option<Matcap>; 4]) -> Terms {
             let smoothing = [0.0, 0.5, 0.0, 0.25];
-            Terms { anim_toggle: 1.0, anim_toggle_property: "_AudioLinkAnimToggle".into(), smoothing, texels: [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble, Band::Volume].map(|band| texel(band, smoothing.get(band as usize).copied().unwrap_or(0.0))), overrides: None, emissions: [emission, None, None, None], matcaps }
+            Terms { anim_toggle: 1.0, anim_toggle_property: "_AudioLinkAnimToggle".into(), smoothing, texels: [Band::Bass, Band::LowMid, Band::HighMid, Band::Treble, Band::Volume].map(|band| texel(band, smoothing.get(band as usize).copied().unwrap_or(0.0))), overrides: None, emissions: std::array::from_fn(|_| emission.clone()), matcaps }
         }
 
         pub fn term(band: Band, range: [f32; 2]) -> Option<Term> {
@@ -2024,6 +2024,19 @@ mod tests {
         let overridden = Terms { overrides: Some([0.3, 0.9, 0.0, 0.0]), ..heard_test::terms(Some(Emission { center_out: None, ..heard_test::emission() }), Default::default()) };
         near(drawn(&overridden, false), overridden.emission_strength(0, None, 1.0, strength, 1.0), "with no world sending AudioLink the overrides are the levels, the volume silent");
         near(drawn(&overridden, true), overridden.emission_strength(0, Some(&texture), 1.0, strength, 1.0), "a world sending AudioLink overrides the overrides");
+    }
+
+    /// Silent overrides put out the second emission alone, whose terms multiply it by nothing.
+    #[test]
+    fn audio_link_moves_each_emission_by_its_own_terms() {
+        use avatar_core::audio_link::poiyomi::{Band, Emission, Terms};
+        let mut terms = Terms { overrides: Some([0.0; 4]), ..heard_test::terms(None, Default::default()) };
+        terms.emissions[1] = Some(Emission { add: None, multiply: heard_test::term(Band::Bass, [0.0, 1.0]), center_out: None });
+        let lit = |slot: usize| glowed(&terms, None, |surface| {
+            surface.features.emissions = 0b11;
+            surface.look.emissions[slot] = look::Emission { color: [1.0, 1.0, 1.0, 0.5], on: 1, ..surface.look.emissions[slot] };
+        });
+        assert!((lit(0) - 0.5).abs() < 0.01 && lit(1) == 0.0, "{} {}", lit(0), lit(1));
     }
 
     /// The centre-out reads its band's row of history at the column its duration lays at the surface's angle to the
@@ -2265,7 +2278,7 @@ mod tests {
 
     #[test]
     fn an_emission_answers_the_light_it_lies_in() {
-        let seen = |level: f32, emission: Emission| dark(level).with(|surface| (surface.features.emissions, surface.look.emissions[0]) = (1, Emission { on: 1, color: [1.0; 4], ..emission })).drawn();
+        let seen = |level: f32, emission: Emission| dark(level).with(|surface| (surface.features.emissions, surface.features.light_emission, surface.look.emissions[0]) = (1, true, Emission { on: 1, color: [1.0; 4], ..emission })).drawn();
         let plain = Look::plain().emissions[0];
         close(seen(0.25, Emission { fluorescence: 1.0, ..plain }), [0.75 * 0.5; 3], "fluorescing, by the light it lacks");
         close(seen(1.0, Emission { fluorescence: 1.0, ..plain }), [0.0; 3], "not at all in full light");
@@ -2292,21 +2305,43 @@ mod tests {
             close(turned(slot, 1, -1.0), [0.0, 0.0, 1.0], "or down by its scale");
             close(turned(slot, 0, 1.0), [0.0, 0.0, 1.0], "switched off, it lies as the surface does");
         }
+        let halves = Image { width: 2, height: 1, rgba: [[128, 128, 255, 255], [128, 230, 200, 255]].concat() };
+        let placed = |matcap: Matcap, own: Image, seconds: f64| Surface::flat([0; 3]).mapped(Map::Normal, [128, 230, 200, 255], false).with(|surface| {
+            surface.maps.push((Map::MatcapNormal0, own, false));
+            (surface.features.normal, surface.features.matcaps, surface.features.matcap_normals, surface.matcaps) = (true, 1, 1, vec![quartered(256)]);
+            surface.look.matcaps[0] = Matcap { on: 1, texture: 0, replace: 1.0, own_normal: 1, ..matcap };
+        }).seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), uv: [0.25, 0.5], seconds, ..facing([0.3, -0.4, 0.85], [0.3, -0.4, 0.85]) })[0];
+        let plain = Look::plain().matcaps[0];
+        let (blue, red) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        close(placed(plain, halves.clone(), 0.0), blue, "where it is flat");
+        close(placed(Matcap { normal_pan: [5.0, 0.0], ..plain }, halves.clone(), 2.0), red, "until its pan moves it");
+        close(placed(Matcap { normal_st: [1.0, 1.0, 0.5, 0.0], ..plain }, halves, 0.0), red, "or its offset");
+        close(placed(Matcap { normal: 1.0, ..plain }, one([128, 128, 255, 255]), 0.0), red, "over the surface's normal map");
     }
 
     #[test]
     fn light_masks_read_the_light_map_the_material_names() {
         let masked = |lit: look::LitMap, normal: [f32; 3]| {
             Surface::flat([0; 3]).with(|surface| {
-                (surface.features.matcaps, surface.look.lit_map) = (1, lit as u32);
+                (surface.features.matcaps, surface.features.lit_map) = (1, lit);
                 surface.look.matcaps[0] = Matcap { on: 1, replace: 1.0, light_mask: 1.0, ..Look::plain().matcaps[0] };
                 (surface.look.multilayer.borders[0], surface.look.multilayer.blurs[0]) = (0.5, 0.5);
             }).seen(&facing(normal, normal))[0]
         };
         let step = |low: f32, high: f32, at: f32| { let t = ((at - low) / (high - low)).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
-        for normal in [TOWARD, AWAY, [0.5, -0.4, 0.768], [0.3, -0.2, 0.93]] {
-            let angle = Vec3::from(normal).normalize().dot(Lights::PAGE.key_direction);
+        let key = Lights::PAGE.key_direction;
+        let slight = (key.normalize() * -0.1 + key.any_orthonormal_vector() * 0.99f32.sqrt()).to_array();
+        for normal in [TOWARD, AWAY, [0.5, -0.4, 0.768], [0.3, -0.2, 0.93], slight] {
+            let angle = Vec3::from(normal).normalize().dot(key);
             let half = angle * 0.5 + 0.5;
+            let bordered = |alter: fn(&mut Look)| Surface::flat([0; 3]).with(|surface| {
+                (surface.features.matcaps, surface.features.lit_map) = (1, look::LitMap::Border);
+                surface.look.matcaps[0] = Matcap { on: 1, replace: 1.0, light_mask: 1.0, ..Look::plain().matcaps[0] };
+                (surface.look.multilayer.borders[0], surface.look.multilayer.blurs[0]) = (0.5, 0.5);
+                alter(&mut surface.look);
+            }).seen(&facing(normal, normal))[0];
+            close(bordered(|look| look.multilayer.eased = 1), [((step(0.0, 1.0, half) - 0.25) / 0.5).clamp(0.0, 1.0); 3], "by its border over an eased term");
+            close(bordered(|look| look.multilayer.nonlinear = 1), [step(0.25, 0.75, half); 3], "or through an eased one");
             close(masked(look::LitMap::Whole, normal), [1.0; 3], "lit whole");
             close(masked(look::LitMap::Step, normal), [step(0.4, 0.6, half); 3], "stepped");
             close(masked(look::LitMap::Angle, normal), [angle.clamp(0.0, 1.0); 3], "by the angle");
@@ -2317,7 +2352,7 @@ mod tests {
     #[test]
     fn a_rim_is_held_back_in_shadow() {
         let seen = |rim: Rim, normal: [f32; 3]| Surface::flat([0; 3]).with(|surface| {
-            surface.look.lit_map = look::LitMap::Angle as u32;
+            surface.features.lit_map = look::LitMap::Angle;
             (surface.features.rims, surface.look.rims[0]) = (1, Rim { color: [1.0; 4], st: look::PLAIN_ST, low: 0.0, high: 2.0, power: 1.0, strength: 1.0, brightness: 1.0, on: 1, blend: ColorBlend::Replace as u32, ..rim });
         }).seen(&facing(normal, normal))[0];
         let cover = |turned: f32| { let edge = (turned / 2.0).clamp(0.0, 1.0); 1.0 - edge * edge * (3.0 - 2.0 * edge) };
@@ -2326,11 +2361,14 @@ mod tests {
             let (facing, angle) = (normal_at.dot(middles()[0].1).abs(), normal_at.dot(Lights::PAGE.key_direction).min(1.0));
             let half = angle * 0.5 + 0.5;
             close(seen(Rim::default(), normal), [cover(facing); 3], "none of it unasked");
-            close(seen(Rim { shadowed: 1, shadow: 1.0, ..Rim::default() }, normal), [cover(facing) * angle.max(0.0); 3], "by the light map");
-            close(seen(Rim { shadowed: 1, shadow: 0.5, ..Rim::default() }, normal), [cover(facing) * (0.5 + 0.5 * angle.max(0.0)); 3], "by half of it");
+            close(seen(Rim { shadow: 1.0, ..Rim::default() }, normal), [cover(facing) * angle.max(0.0); 3], "by the light map");
+            close(seen(Rim { shadow: 0.5, ..Rim::default() }, normal), [cover(facing) * (0.5 + 0.5 * angle.max(0.0)); 3], "by half of it");
+            close(seen(Rim { shadow: 1.0, shadow_inverted: 1, ..Rim::default() }, normal), [cover(facing) * (1.0 - angle.max(0.0)); 3], "or in light instead");
             let stepped = { let t = ((half - 0.2) / 0.6).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
-            close(seen(Rim { shadowed: 2, shadow: 1.0, shadow_step: [0.2, 0.8], ..Rim::default() }, normal), [cover(facing) * stepped; 3], "or by a step of its own");
-            close(seen(Rim { shadowed: 1, shadow: 0.0, shadow_width: 0.2, ..Rim::default() }, normal), [cover(facing + (1.0 - half) * 0.6); 3], "which narrows it too");
+            close(seen(Rim { shadow_stepped: 1, shadow: 1.0, shadow_step: [0.2, 0.8], ..Rim::default() }, normal), [cover(facing) * stepped; 3], "or by a step of its own");
+            let inverted = { let t = ((0.9 - half) / 0.6).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
+            close(seen(Rim { shadow_stepped: 1, shadow: 1.0, shadow_step: [0.1, 0.7], shadow_inverted: 1, ..Rim::default() }, normal), [cover(facing) * inverted; 3], "that of its reverse");
+            close(seen(Rim { shadow_width: 0.2, ..Rim::default() }, normal), [cover(facing + (1.0 - half) * 0.6); 3], "which narrows it too");
         }
     }
 
@@ -2360,7 +2398,7 @@ mod tests {
         close(seen(whole, &View::default(), &|surface| surface.maps.push((Map::PartMasks, one([128, 0, 0, 0]), false))), [0.25 * toward * HALF; 3], "under its mask");
         close(seen(whole, &View::default(), &|surface| surface.maps.push((Map::GlitterColor, one([128, 255, 255, 255]), true))), [0.25 * toward * linear(128), 0.25 * toward, 0.25 * toward], "and its colour map");
         close(seen(whole, &View::default(), &|surface| surface.maps.push((Map::GlitterGrain, one([255, 128, 255, 128]), true))), [0.25 * toward * HALF, 0.25 * toward * HALF * linear(128), 0.25 * toward * HALF], "each grain by its texture");
-        close(seen(look::Glitter { light_mask: 1.0, ..whole }, &facing(AWAY, AWAY), &|surface| surface.look.lit_map = look::LitMap::Angle as u32), [0.0; 3], "none in shadow");
+        close(seen(look::Glitter { light_mask: 1.0, ..whole }, &facing(AWAY, AWAY), &|surface| surface.features.lit_map = look::LitMap::Angle), [0.0; 3], "none in shadow");
         for cell in [[1.0, 2.0], [2.0, 1.0], [3.0, 2.0]] {
             let [x, y] = grain(cell);
             let at = |away: f32, seconds: f64, pan: [f32; 2]| seen(look::Glitter { sizes: [0.02; 2], pan, ..whole }, &View { uv: [(cell[0] + x + away) / 4.0, 1.0 - (cell[1] + y) / 4.0], seconds, ..View::default() }, &|_| ())[0];
@@ -2369,6 +2407,37 @@ mod tests {
         }
         let turning = |seconds: f64| seen(look::Glitter { turn: 60.0, speed: 10.0, contrast: 30.0, ..whole }, &View { seconds, ..View::default() }, &|_| ());
         assert!((1..8).map(|at| turning(at as f64)).any(|seen| seen != turning(0.0)), "a turning grain glints by the clock");
+        close(Surface::flat([128; 3]).with(|surface| (surface.features.glitter, surface.look.glitter) = (true, look::Glitter { base_mix: 1.0, ..whole })).drawn(), [linear(128) * (1.0 + 0.25 * toward); 3], "tinted by the surface");
+        let slant = [0.3, -0.4, 0.85];
+        let by_map = Surface::flat([0; 3]).mapped(Map::Normal, [218, 128, 218, 255], false).with(|surface| (surface.features.normal, surface.features.glitter, surface.look.glitter) = (true, true, look::Glitter { normal: 1.0, ..whole }));
+        close(by_map.seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..View::default() })[0], [0.25 * Vec3::new(0.71, 0.0, 0.704).normalize().dot(middles()[0].1); 3], "facing as the normal map does");
+        let at = |x: f32, y: f32| [x / 4.0, 1.0 - y / 4.0];
+        let share = |[x, y]: [f32; 2]| {
+            let mut p = [x, y, x].map(|value| (value * 0.1031).fract());
+            let by = p[0] * (p[1] + 33.33) + p[1] * (p[2] + 33.33) + p[2] * (p[0] + 33.33);
+            p = p.map(|value| value + by);
+            p
+        };
+        let place = grain([1.0, 2.0]);
+        let turn = { let p = share(place); [(p[0] + p[1]) * p[2], (p[0] + p[2]) * p[1], (p[1] + p[2]) * p[0]].map(|value| ((value.fract() * 2.0 - 1.0) * 60.0).to_radians()) };
+        let mirror = |v: Vec3| Vec3::new(-v.x, v.y, v.z);
+        let turned = mirror(Quat::from_rotation_y(turn[1]) * (Quat::from_rotation_z(turn[2]) * mirror(Vec3::from(slant).normalize())));
+        let turned = mirror(Quat::from_rotation_x(turn[0]) * mirror(turned));
+        close(seen(look::Glitter { turn: 60.0, ..whole }, &View { uv: at(1.0 + place[0], 2.0 + place[1]), ..facing(slant, slant) }, &|_| ()), [0.25 * turned.dot(middles()[0].1).max(0.0); 3], "a grain turned about each axis");
+        let second = grain([1.5141, 2.5141]);
+        let under = |layers: u32| seen(look::Glitter { layers, sizes: [0.02; 2], ..whole }, &View { uv: at(1.0 + second[0], 2.0 + second[1]), ..View::default() }, &|_| ())[0];
+        assert!(under(1) == 0 && under(2) > 100, "the second layer's grains lie elsewhere: {} {}", under(1), under(2));
+        let size = { let p = share(place); 0.02 + 0.1 * ((p[0] + p[1]) * p[2]).fract() };
+        let edge = |away: f32| seen(look::Glitter { sizes: [0.02, 0.12], ..whole }, &View { uv: at(1.0 + place[0], 2.0 + place[1] + away * size), ..View::default() }, &|_| ())[0];
+        assert!(edge(0.9) > 0 && edge(1.1) == 0, "each grain has a size of its own: {} {}", edge(0.9), edge(1.1));
+        let upright = Image { width: 1, height: 2, rgba: [[255; 4], [0, 0, 0, 255]].concat() };
+        let half = |away: f32| seen(look::Glitter { sizes: [0.2; 2], ..whole }, &View { uv: at(1.0 + place[0], 2.0 + place[1] + away), ..View::default() }, &|surface| surface.maps.push((Map::GlitterGrain, upright.clone(), true)));
+        assert!(half(-0.1)[0] > 100 && half(0.1)[0] == 0, "its texture stands upright on it: {:?} {:?}", half(-0.1), half(0.1));
+        let random = grain([place[0] + place[1], (place[0] + place[1]) * 1.3]);
+        let tinted = seen(look::Glitter { colored: 1, saturations: [0.1, 0.6], values: [0.2, 1.0], ..whole }, &View { uv: at(1.0 + place[0], 2.0 + place[1]), ..View::default() }, &|_| ());
+        let (bright, faded) = (0.25 * toward * (0.2 + 0.8 * random[1]), 1.0 - (0.1 + 0.5 * random[0]));
+        let [most, least] = [tinted[..3].iter().max(), tinted[..3].iter().min()].map(|byte| *byte.unwrap() as f32);
+        assert!((most - encoded(bright)).abs() <= 3.0 && (least - encoded(bright * faded)).abs() <= 3.0, "as bright and as pure as its own chance: {tinted:?}, {bright} {faded}");
         let hues = |cell: f32| seen(look::Glitter { colored: 1, saturations: [1.0; 2], values: [1.0; 2], ..whole }, &View { uv: [cell / 4.0 + 0.125, 0.375], ..View::default() }, &|_| ());
         let shown = [0.0, 1.0, 2.0, 3.0].map(hues);
         assert!(shown.iter().all(|[r, g, b, _]| r.min(g).min(b) == &0) && shown.iter().any(|&seen| seen != shown[0]), "each grain takes a pure hue of its own: {shown:?}");
@@ -2379,7 +2448,7 @@ mod tests {
         let strand = look::Strand { color: [1.0; 4], strength: 0.5, ..Default::default() };
         let seen = |anisotropy: look::Anisotropy, normal: [f32; 3], rgb: [u8; 3]| {
             let on = Surface::flat(rgb).with(|surface| {
-                (surface.features.anisotropy, surface.look.anisotropy, surface.look.lit_map) = (true, anisotropy, look::LitMap::Angle as u32);
+                (surface.features.anisotropy, surface.look.anisotropy, surface.features.lit_map) = (true, anisotropy, look::LitMap::Angle);
             });
             on.seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..facing(normal, normal) })[0]
         };
@@ -2387,13 +2456,23 @@ mod tests {
         let square = [0.0, 0.0, 1.0];
         close(seen(one, square, [0; 3]), [0.5; 3], "by its strength");
         close(seen(look::Anisotropy { strands: [strand; 2], add: 0.5, ..one }, square, [0; 3]), [0.5; 3], "the two adding");
+        close(seen(look::Anisotropy { strands: [look::Strand { strength: 1.0, ..strand }; 2], ..one }, square, [0; 3]), [1.0; 3], "to no more than white");
+        close(seen(look::Anisotropy { strands: [look::Strand { strength: 1.0, ..strand }; 2], add: 0.5, ..one }, square, [0; 3]), [0.5; 3], "before it is dimmed");
         close(seen(look::Anisotropy { strands: [look::Strand { color: [1.0, 0.5, 0.0, 1.0], ..strand }, look::Strand::default()], ..one }, square, [0; 3]), [0.5, 0.25, 0.0], "in its colour");
         close(seen(look::Anisotropy { base_mix: 1.0, ..one }, square, [128; 3]), [linear(128) * 1.5; 3], "tinted by the surface");
         close(seen(look::Anisotropy { light_mask: 1.0, ..one }, AWAY, [0; 3]), [0.0; 3], "none in shadow");
         close(seen(look::Anisotropy { light_mask: 1.0, ..one }, square, [0; 3]), [0.5 * Lights::PAGE.key_direction.z; 3], "by how lit it is");
+        let colored = |monochrome: f32| Surface::flat([128; 3]).with(|surface| (surface.look.light_floor, surface.look.light_cap, surface.look.monochrome) = (0.0, f32::MAX, monochrome));
+        for (light_mix, monochrome) in [(1.0, 0.0), (0.0, 1.0)] {
+            let shine = Surface::flat([0; 3]).with(|surface| {
+                (surface.look.light_floor, surface.look.light_cap) = (0.0, f32::MAX);
+                (surface.features.anisotropy, surface.look.anisotropy) = (true, look::Anisotropy { strands: [look::Strand { strength: linear(128), ..strand }, look::Strand::default()], light_mix, ..one });
+            }).seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..View::default() })[0];
+            assert!(shine.iter().zip(colored(monochrome).drawn()).all(|(&a, b)| a.abs_diff(b) <= 2), "in the light's colour, or its grey");
+        }
         let half_way = (Lights::PAGE.key_direction + middles()[0].1).normalize();
         for (along, run) in [(0.0, Vec3::Y), (1.0, Vec3::X)] {
-            for offset in [0.0, -0.5] {
+            for offset in [0.0, -0.5, -2.0] {
                 let at = (run + offset * Vec3::Z).normalize().dot(half_way);
                 let edge = { let t = (at + 1.0).clamp(0.0, 1.0); t * t * (3.0 - 2.0 * t) };
                 let expected = 0.5 * edge * (1.0 - at * at).sqrt().powi(3);
@@ -2419,25 +2498,53 @@ mod tests {
         let shifted = |parallax: look::Parallax, seconds: f64| seen(look::Parallax { ..parallax }, halved(), 255, seconds).map(|pixel| pixel[0] > 0);
         assert_eq!(shifted(one_layer, 0.0), [false; 2], "where its map is dark");
         assert_eq!(shifted(look::Parallax { pan: [0.25, 0.0], ..one_layer }, 2.0), [true; 2], "until its pan moves it, by the second");
-        // The left quad is seen from its right, so what lies below it is read from its left.
-        assert_eq!(shifted(look::Parallax { depths: [1.6, 0.0], ..one_layer }, 0.0), middles().map(|(_, view)| (0.25 - 1.6 * view.x / view.z).rem_euclid(1.0) > 0.5), "or its depth does, by where it is seen from");
-        assert_eq!(shifted(look::Parallax { depths: [-1.6, 0.0], ..one_layer }, 0.0), middles().map(|(_, view)| (0.25 + 1.6 * view.x / view.z).rem_euclid(1.0) > 0.5), "or its height");
+        close(seen(look::Parallax { pan_by: [0.25, 0.0], ..two }, halved(), 255, 2.0)[0], [0.0, 0.0, 0.5], "the last layer further");
+        let below = |parallax: look::Parallax, map: Image, tangent: [f32; 4]| Surface::flat([0; 3]).with(|surface| {
+            (surface.features.parallax, surface.look.parallax) = (true, parallax);
+            surface.maps.push((Map::Parallax, map, false));
+        }).seen(&View { tangent: Some(tangent), uv: [0.5; 2], ..View::default() });
+        // Each quad is seen from the other's side, so what lies below it is read from its own side.
+        let past = middles().map(|(_, view)| 0.5 - 0.8 * view.x / view.z > 0.5);
+        assert_ne!(past[0], past[1]);
+        // The map's halves blend between their middles, so at its centre it is half bright.
+        let middle = 137;
+        let near = look::Parallax { depths: [0.8, 0.0], ..one_layer };
+        let across = Image { width: 1, height: 2, rgba: [[0, 0, 0, 255], [255; 4]].concat() };
+        assert_eq!(below(near, halved(), [1.0, 0.0, 0.0, 1.0]).map(|pixel| pixel[0] > middle), past, "or its depth does, by where it is seen from");
+        assert_eq!(below(near, across, [0.0, 1.0, 0.0, 1.0]).map(|pixel| pixel[0] > middle), past, "up the surface too");
+        assert_eq!(below(look::Parallax { depths: [0.0, 0.8], ..two }, halved(), [1.0, 0.0, 0.0, 1.0]).map(|pixel| pixel[2] > middle), past, "the last layer by its own");
     }
 
     #[test]
     fn a_flow_distorts_the_colour_and_the_normal_map() {
         let slanted = Image { width: 2, height: 1, rgba: [[128, 128, 255, 255], [218, 128, 218, 255]].concat() };
         let lambert = Surface::lit([200; 3]).with(|surface| surface.features.lighting = Lighting::Lambert);
-        let seen = |distortion: look::Distortion, flow: [u8; 4], mask: u8, seconds: f64| lambert.with(|surface| {
-            (surface.features.normal, surface.features.distortion, surface.look.distortion) = (true, true, look::Distortion { st: look::PLAIN_ST, second_st: look::PLAIN_ST, ..distortion });
+        let drawn = |distortion: look::Distortion, [color, normal]: [bool; 2], flow: [u8; 4], mask: u8, seconds: f64| lambert.with(|surface| {
+            (surface.features.normal, surface.features.distortion, surface.features.distorted_normal, surface.look.distortion) = (true, color, normal, look::Distortion { st: look::PLAIN_ST, second_st: look::PLAIN_ST, ..distortion });
             surface.maps.extend([(Map::Normal, slanted.clone(), false), (Map::Flow, one(flow), false), (Map::PartMasks, one([0, mask, 0, 0]), false)]);
         }).seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), uv: [0.25, 0.5], seconds, ..View::default() })[0];
+        let seen = |distortion: look::Distortion, flow: [u8; 4], mask: u8, seconds: f64| drawn(distortion, [false, true], flow, mask, seconds);
         let turned = |x: f32| lambert.seen(&facing([x * 0.71, 0.0, 0.704], [0.0, 0.0, 1.0]))[0];
         let square = lambert.drawn();
         let near = |drawn: [u8; 4], expected: [u8; 4], why: &str| assert!(drawn.iter().zip(expected).all(|(&a, b)| a.abs_diff(b) <= 3), "{why}: {drawn:?}, expected {expected:?}");
-        let first = look::Distortion { strengths: [1.0, 0.0], normal: 1, ..Default::default() };
+        let first = look::Distortion { strengths: [1.0, 0.0], ..Default::default() };
         near(seen(first, [255, 128, 0, 0], 255, 0.0), turned(1.0), "the first flow moves it to the map's other half");
-        near(seen(look::Distortion { normal: 0, color: 1, ..first }, [255, 128, 0, 0], 255, 0.0), square, "but where only the colour is distorted");
+        near(drawn(first, [true, false], [255, 128, 0, 0], 255, 0.0), square, "but where only the colour is distorted");
+        let stacked = Image { width: 1, height: 2, rgba: [[128, 128, 255, 255], [218, 128, 218, 255]].concat() };
+        let upward = |strength: f32| lambert.with(|surface| {
+            (surface.features.normal, surface.features.distorted_normal, surface.look.distortion) = (true, true, look::Distortion { strengths: [strength, 0.0], st: look::PLAIN_ST, second_st: look::PLAIN_ST, ..Default::default() });
+            surface.maps.extend([(Map::Normal, stacked.clone(), false), (Map::Flow, one([128, 255, 0, 0]), false)]);
+        }).seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), uv: [0.5; 2], ..View::default() })[0];
+        near(upward(0.5), square, "up is up in Unity's V");
+        near(upward(-0.5), turned(1.0), "and down is down");
+        for (strengths, flow) in [([1.0, 0.0], [255, 128, 0, 0]), ([0.0, 1.0], [0, 0, 255, 128])] {
+            let flowing = |seconds: f64| lambert.with(|surface| {
+                (surface.features.normal, surface.features.distorted_normal, surface.look.distortion) = (true, true, look::Distortion { strengths, st: look::PLAIN_ST, second_st: look::PLAIN_ST, pan: [5.0, 0.0], second_pan: [5.0, 0.0], ..Default::default() });
+                surface.maps.extend([(Map::Normal, slanted.clone(), false), (Map::Flow, Image { width: 2, height: 1, rgba: [[128; 4], flow].concat() }, false)]);
+            }).seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), uv: [0.25, 0.5], seconds, ..View::default() })[0];
+            near(flowing(0.0), square, "where the flow is still");
+            near(flowing(2.0), turned(1.0), "until its pan moves it");
+        }
         near(seen(first, [255, 128, 0, 0], 0, 0.0), square, "or its mask leaves it out");
         near(seen(look::Distortion { strengths: [0.0, 1.0], ..first }, [0, 0, 255, 128], 255, 0.0), turned(1.0), "as the second does by its own strength");
         near(seen(look::Distortion { strengths: [1.0, 1.0], ..first }, [255, 128, 0, 128], 255, 0.0), square, "the two undoing each other");
@@ -2450,9 +2557,36 @@ mod tests {
         close(seen(through, [0; 3]), [0.5, 0.25, 0.0], "in its colour, by its strength");
         close(seen(look::Subsurface { distortion: 0.0, ..through }, [0; 3]), [0.0; 3], "none where the light is before it");
         close(seen(look::Subsurface { base_mix: 1.0, ..through }, [128; 3]), by([linear(128); 3], [1.5, 1.25, 1.0]), "tinted by the surface");
+        let dim = dark(0.25).with(|surface| (surface.features.subsurface, surface.look.subsurface) = (true, through)).drawn();
+        close(dim, [0.125, 0.0625, 0.0], "by the light it lies in");
         let view = middles()[0].1;
         let slight = -view.dot(Lights::PAGE.key_direction - 1.2 * Vec3::Z);
         close(seen(look::Subsurface { distortion: -1.2, spread: 2.0, ..through }, [0; 3]), [0.5 * slight * slight, 0.25 * slight * slight, 0.0], "narrower by its spread");
+    }
+
+    /// A clip may switch a part off in a material whose shader holds it.
+    #[test]
+    fn a_part_that_is_off_leaves_the_surface_as_it_is() {
+        let plain = Surface::lit(BROWN).drawn();
+        let off = Surface::lit(BROWN).with(|surface| {
+            surface.features = look::Features { scroll: true, light_emission: true, glitter: true, anisotropy: true, parallax: true, distortion: true, subsurface: true, emissions: 1, ..surface.features };
+        });
+        assert_eq!(off.drawn(), plain);
+        assert_eq!(off.seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..View::default() })[0], plain);
+    }
+
+    #[test]
+    fn a_mesh_without_tangents_keeps_its_normal_and_has_no_anisotropic_highlight() {
+        let strand = look::Strand { color: [1.0; 4], strength: 1.0, ..Default::default() };
+        let brushed = Surface::flat([128; 3]).with(|surface| {
+            (surface.features.anisotropy, surface.look.anisotropy) = (true, look::Anisotropy { strands: [strand; 2], add: 1.0, ..Default::default() });
+        });
+        assert_eq!(brushed.drawn(), Surface::flat([128; 3]).drawn());
+        let matcap = |own_normal: u32| Surface::flat([0; 3]).mapped(Map::MatcapNormal0, [255, 128, 128, 255], false).with(|surface| {
+            (surface.features.matcaps, surface.features.matcap_normals, surface.matcaps) = (1, 1, vec![quartered(256)]);
+            surface.look.matcaps[0] = Matcap { on: 1, texture: 0, replace: 1.0, own_normal, normal_scale: 3.0, ..surface.look.matcaps[0] };
+        }).seen(&facing([0.3, -0.4, 0.85], [0.3, -0.4, 0.85]))[0];
+        assert_eq!(matcap(1), matcap(0));
     }
 
     #[test]
@@ -2828,7 +2962,7 @@ mod tests {
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         appearance.scene.hidden.clear();
-        let filled = |appearance: &Appearance, slot: (usize, usize)| appearance.scene.draws(Vec3::ZERO).into_iter().filter(|(drawn, pipeline)| drawn.slot == Some(slot) && drawn.push.outline == 0 && *pipeline == drawn.pipeline).map(|(drawn, _)| drawn.material).collect::<Vec<_>>();
+        let filled = |appearance: &Appearance, slot: (usize, usize)| appearance.scene.draws(Vec3::ZERO).into_iter().filter(|(drawn, pipeline)| drawn.slot == Some(slot) && !drawn.outline && *pipeline == drawn.pipeline).map(|(drawn, _)| drawn.material).collect::<Vec<_>>();
         let slot = skinned.draws.iter().find_map(|draw| draw.slot).expect("the fixture's clips swap a drawn slot");
         let rest = model.slots()[&slot];
         assert_eq!(filled(&appearance, slot), [rest]);

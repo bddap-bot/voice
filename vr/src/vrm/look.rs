@@ -196,16 +196,16 @@ shared! {
         /// Poiyomi 6 and 7's: `strength` leans the albedo toward its colour and `brightness` brightens it.
         legacy: u32,
         hued: u32,
-        /// What holds it back in shadow: 0 nothing, 1 the lit map, 2 the half-Lambert term stepped from the first of
-        /// `shadow_step` to the second.
-        shadowed: u32,
-        /// How far it does.
+        /// Whether the half-Lambert term stepped from the first of `shadow_step` to the second holds it back in shadow, not
+        /// the lit map, and how far either does.
+        shadow_stepped: u32,
         shadow: f32,
         hue: Hue,
         shadow_step: [f32; 2],
         /// How far the shadow narrows it.
         shadow_width: f32,
-        pad: u32,
+        /// Whether it is held back in light instead.
+        shadow_inverted: u32,
     }
 
     struct Emission {
@@ -316,9 +316,7 @@ shared! {
         pan: [f32; 2],
         second_pan: [f32; 2],
         strengths: [f32; 2],
-        /// Whether the colour and the normal map are read under it.
-        color: u32,
-        normal: u32,
+        ends: [f32; 2],
     }
 
     /// Light scattered through the surface from behind.
@@ -521,9 +519,10 @@ shared! {
         toggle: f32,
         overridden: u32,
         pad: u32,
-        add: Term,
-        multiply: Term,
-        centre_out: CentreOut,
+        /// Each emission's.
+        add: [Term; 4],
+        multiply: [Term; 4],
+        centre_out: [CentreOut; 4],
         matcap_alpha: [Term; 4],
         matcap_emission: [Term; 4],
         matcap_intensity: [Term; 4],
@@ -568,9 +567,7 @@ shared! {
         /// Whether it is opaque whatever its layers cut from it.
         forced_opaque: u32,
         normal_pan: [f32; 2],
-        /// `LitMap`.
-        lit_map: u32,
-        pad: u32,
+        ends: [u32; 2],
         decals: [Decal; 4],
         matcaps: [Matcap; 4],
         rims: [Rim; 2],
@@ -740,7 +737,6 @@ enum Map {
     GlitterGrain => "glitter_grain_map",
     /// The first flow map in red and green, the second in blue and alpha.
     Flow => "flow_map",
-    /// The parallax's height.
     Parallax => "parallax_map",
     /// The masks of the glitter, the distortion and the parallax.
     PartMasks => "part_masks_map",
@@ -810,13 +806,14 @@ macro_rules! features {
         #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
         pub struct Features {
             pub lighting: Lighting,
+            pub lit_map: LitMap,
             $(pub $field: $ty,)*
         }
 
         impl Features {
             /// The shader's override constants.
             pub fn constants(self) -> impl Iterator<Item = (&'static str, f64)> {
-                [("lighting_kind", self.lighting as u32 as f64), $(($constant, self.$field.value())),*].into_iter()
+                [("lighting_kind", self.lighting as u32 as f64), ("lit_map_kind", self.lit_map as u32 as f64), $(($constant, self.$field.value())),*].into_iter()
             }
         }
 
@@ -824,12 +821,12 @@ macro_rules! features {
             type Output = Features;
 
             fn bitor(self, other: Features) -> Features {
-                Features { lighting: self.lighting, $($field: self.$field | other.$field,)* }
+                Features { lighting: self.lighting, lit_map: self.lit_map, $($field: self.$field | other.$field,)* }
             }
         }
 
         fn overrides() -> String {
-            ["override lighting_kind: u32;\n".to_owned(), $(format!("override {}: {};\n", $constant, <$ty as Setting>::WGSL)),*].concat()
+            ["override lighting_kind: u32;\noverride lit_map_kind: u32;\n".to_owned(), $(format!("override {}: {};\n", $constant, <$ty as Setting>::WGSL)),*].concat()
         }
     };
 }
@@ -856,17 +853,19 @@ features! {
     post: bool => "post_processed",
     matcap_normals: u32 => "matcap_normal_slots",
     scroll: bool => "scrolls",
+    light_emission: bool => "emission_answers_light",
     glitter: bool => "glitters",
     anisotropy: bool => "anisotropy_reached",
     parallax: bool => "parallax_reached",
     distortion: bool => "distorts",
+    distorted_normal: bool => "distorts_normal",
     subsurface: bool => "subsurface_reached",
 }
 
 impl Features {
     #[cfg(test)]
     pub fn every() -> Features {
-        Features { lighting: Lighting::Lit, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true, matcap_normals: 0b1111, scroll: true, glitter: true, anisotropy: true, parallax: true, distortion: true, subsurface: true }
+        Features { lighting: Lighting::Lit, lit_map: LitMap::Border, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true, matcap_normals: 0b1111, scroll: true, light_emission: true, glitter: true, anisotropy: true, parallax: true, distortion: true, distorted_normal: true, subsurface: true }
     }
 
     /// Whether anything it draws turns with the mesh's tangents.

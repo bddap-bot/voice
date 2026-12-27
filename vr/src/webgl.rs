@@ -7,9 +7,9 @@ use avatar_core::model::BlendFactor;
 use glam::Mat4;
 use serde::Serialize;
 
-use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, SystemData, SystemDraw, Texels, ANISOTROPY, SAMPLES};
+use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, Shading, SystemData, SystemDraw, Texels, ANISOTROPY, SAMPLES};
 use crate::mover::Mover;
-use crate::vrm::look::{Look, Map, MaterialData};
+use crate::vrm::look::{Features, Look, Map, MaterialData, MAPS};
 use crate::vrm::particles::Instance;
 use crate::vrm::{Cull, Vertex};
 
@@ -57,6 +57,30 @@ fn glsl(shader: &Shader, stage: naga::ShaderStage, entry: &str, constants: &naga
     blocks.sort();
     textures.sort();
     Ok(Glsl { text, blocks, textures })
+}
+
+/// The textures WebGL lets every browser's fragment shader read.
+const UNITS: usize = 16;
+
+/// `features` and `maps` as a shader that shades by them can read: past `UNITS` textures it would not link, leaving the
+/// page no figure at all, so the smaller parts of its material go until they fit.
+fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: bool, shade_textured: bool) -> (Features, [bool; MAPS]) {
+    const PARTS: [(fn(&mut Features), &[Map]); 4] = [
+        (|features| features.parallax = false, &[Map::Parallax]),
+        (|features| features.glitter = false, &[Map::GlitterColor, Map::GlitterGrain]),
+        (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow, Map::PartMasks]),
+        (|features| features.matcap_normals = 0, &[Map::MatcapNormal0, Map::MatcapNormal1, Map::MatcapNormal2, Map::MatcapNormal3]),
+    ];
+    for (drop, read) in PARTS {
+        // Beside its maps: the matcaps, the cubes, and the palette a scrolling emission is placed by.
+        let own = [base_textured, shade_textured, features.matcaps != 0, features.brdf || features.cube_map || features.coat, features.scroll];
+        if maps.iter().chain(&own).filter(|read| **read).count() <= UNITS {
+            break;
+        }
+        drop(&mut features);
+        read.iter().for_each(|&map| maps[map as usize] = false);
+    }
+    (features, maps)
 }
 
 fn avatar_shader() -> Shader {
@@ -230,7 +254,11 @@ impl Screen {
         let mut pipelines = Vec::new();
         let avatar = avatar_shader();
         for (key, maps) in scene.keys.iter().zip(scene.maps(model)) {
-            let mut place = |stage, entry, shading: crate::drawing::Shading| -> Result<usize, String> {
+            let (vertex, mut shading, mut maps) = (key.vertex(), key.shading, maps);
+            if key.colors() {
+                (shading.features, maps) = within_units(shading.features, maps, shading.base_textured, shading.shade_textured);
+            }
+            let mut place = |stage, entry, shading: Shading| -> Result<usize, String> {
                 Ok(match places.entry((entry, shading, maps)) {
                     std::collections::hash_map::Entry::Occupied(place) => *place.get(),
                     std::collections::hash_map::Entry::Vacant(place) => {
@@ -239,8 +267,8 @@ impl Screen {
                     }
                 })
             };
-            let vertex = place(naga::ShaderStage::Vertex, "vertex", key.vertex())?;
-            let fragment = key.fragment().map_or(Ok(0), |entry| place(naga::ShaderStage::Fragment, entry, key.shading))?;
+            let vertex = place(naga::ShaderStage::Vertex, "vertex", vertex)?;
+            let fragment = key.fragment().map_or(Ok(0), |entry| place(naga::ShaderStage::Fragment, entry, shading))?;
             let (equal, depth) = key.depth();
             let cull = match key.cull {
                 Cull::None => 0,
@@ -256,7 +284,7 @@ impl Screen {
         }
         let mut draws = vec![0; ALIGNED * scene.pushes().len()];
         for (at, push) in scene.pushes().enumerate() {
-            put(&mut draws, ALIGNED * at, push);
+            put(&mut draws, ALIGNED * at, &push);
         }
         let mut pictures = pictures(model)?;
         let bound = model.materials.iter().map(|material| textures(model, material)).collect();
@@ -392,5 +420,19 @@ mod tests {
                 glsl(&shader, stage, entry, &shading.constants()).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_material_of_more_textures_than_a_browser_gives_drops_its_smaller_parts() {
+        let every = Features { matcaps: 0b1111, matcap_normals: 0b1111, glitter: true, distortion: true, parallax: true, brdf: true, scroll: true, ..Features::default() };
+        let naming = |maps: &[Map]| std::array::from_fn(|at| maps.iter().any(|&map| map as usize == at));
+        let parts = [Map::Parallax, Map::GlitterColor, Map::GlitterGrain, Map::Flow, Map::PartMasks];
+        let plain = [Map::Normal, Map::Adjust, Map::Decal0, Map::DecalMasks, Map::Emission0, Map::EmissionMasks, Map::MatcapMasks];
+        let few = naming(&[&parts[..], &plain].concat());
+        assert_eq!(within_units(every, few, true, false), (every, few), "sixteen fit: twelve maps, the base, the matcaps, the cubes and the palette");
+        let (features, maps) = within_units(every, naming(&[&parts[..], &plain, &[Map::Rim0]].concat()), true, true);
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "eighteen drop the parallax, then the glitter");
+        let (features, _) = within_units(every, [true; MAPS], true, true);
+        assert_eq!(features, Features { parallax: false, glitter: false, distortion: false, matcap_normals: 0, ..every });
     }
 }

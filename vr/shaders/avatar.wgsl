@@ -558,23 +558,25 @@ fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     var glow = vec3<f32>(0.0);
-    for (var layer = 0u; layer < g.layers; layer++) {
-        var nearest = 10.0;
+    // A grain no wider than its cell reaches a point from the four cells nearest it alone.
+    let toward = select(vec2<f32>(-1.0), vec2<f32>(1.0), within >= vec2<f32>(0.5));
+    for (var layer = 0u; layer < 4u; layer++) {
+        if (glitter_layers & (1u << layer)) == 0u || layer >= g.layers { continue; }
+        var squared = 100.0;
         var place = vec2<f32>(0.0);
         var from_grain = vec2<f32>(0.0);
-        for (var j = -1; j <= 1; j++) {
-            for (var i = -1; i <= 1; i++) {
-                let neighbour = vec2<f32>(f32(i), f32(j));
-                let point = scattered(cell + neighbour + f32(layer) * 0.5141, sineless);
-                let apart = neighbour + point - within;
-                let far = length(apart);
-                if far < nearest {
-                    nearest = far;
-                    place = point;
-                    from_grain = apart;
-                }
+        for (var k = 0u; k < select(4u, 9u, glitter_wide); k++) {
+            let neighbour = select(vec2<f32>(f32(k & 1u), f32(k >> 1u)) * toward, vec2<f32>(f32(k % 3u), f32(k / 3u)) - 1.0, glitter_wide);
+            let point = scattered(cell + neighbour + f32(layer) * 0.5141, sineless);
+            let apart = neighbour + point - within;
+            let far = dot(apart, apart);
+            if far < squared {
+                squared = far;
+                place = point;
+                from_grain = apart;
             }
         }
+        let nearest = sqrt(squared);
         let size = mix(g.sizes.x, g.sizes.y, select(sine_hash(place, vec2<f32>(12.9898, 78.2383)), sineless_share(place), sineless));
         let cover = saturate((size - nearest) / clamp(fwidth(nearest), 0.0001, 1.0));
         if cover <= 0.0 { continue; }
@@ -1125,7 +1127,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     let levels = levels();
     glow += matcaps(&dressed, input.uv, mesh_normal, normal, tangents, view, light_mask, levels);
     glow += rims(&dressed, input.uv, mesh_normal, normal, view, masks.g, light_mask, toward);
-    if glitters { glow += glitter(input.uv, dressed.color, mesh_normal, normal, view, lit); }
+    if glitter_layers != 0u { glow += glitter(input.uv, dressed.color, mesh_normal, normal, view, lit); }
     if parallax_reached && (*l).parallax.layers != 0u {
         dressed.color = parallax(input.uv, dressed.color, vec3<f32>(dot(view, tangents.along), dot(view, tangents.across), dot(view, mesh_normal)));
     }

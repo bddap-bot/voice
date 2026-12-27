@@ -557,13 +557,14 @@ fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<
     let sineless = g.sineless != 0u;
     let over = themed(g.color, g.theme).rgb * mix(vec3<f32>(1.0), base, g.base_mix) * glitter_color_map_at(placed(uv, g.color_st)).rgb;
     let share = part_masks_map_at(uv).r * mix(1.0, lit, g.light_mask) * g.color.a * g.brightness;
+    let brightest = share * max(over.r, max(over.g, over.b));
     let facing = normalize(mix(mesh_normal, normal, g.normal));
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     var glow = vec3<f32>(0.0);
-    // A grain no wider than its cell reaches a point from the four cells nearest it alone. Where a pixel spans half a
-    // cell, single grains no longer show, and one that repeats from cell to cell stands for them all.
-    let coarse = length(fwidth(at)) > 0.5;
+    // A grain no wider than its cell reaches a point from the four cells nearest it alone. Where a pixel spans most
+    // of a cell, single grains no longer show, and one that repeats from cell to cell stands for them all.
+    let coarse = min(length(dpdx(at)), length(dpdy(at))) > 0.6;
     let cells = select(select(4u, 9u, max(g.sizes.x, g.sizes.y) > 0.5), 1u, coarse);
     let toward = select(vec2<f32>(-1.0), vec2<f32>(1.0), within >= vec2<f32>(0.5));
     for (var layer = 0u; layer < g.layers; layer++) {
@@ -582,12 +583,13 @@ fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<
                 from_grain = apart;
             }
         }
-        let nearest = sqrt(squared);
+        // Repeated grains never overlap as scattered ones do; this far off they cover as much, within a tenth.
+        let nearest = sqrt(squared) * select(1.0, 1.0 + 0.5 * squared, coarse);
         let size = mix(g.sizes.x, g.sizes.y, select(sine_hash(place, vec2<f32>(12.9898, 78.2383)), sineless_share(place), sineless));
         let cover = saturate((size - nearest) / clamp(fwidth(nearest), 0.0001, 1.0));
         if cover <= 0.0 { continue; }
         let shine = g.least * cover * cover + pow(saturate(mix(dot(turned_about(facing, grain_turn(place, &g)), view), 1.0, g.bias)), g.contrast);
-        if shine < 0.0001 { continue; }
+        if shine * brightest < 0.0002 { continue; }
         var color = over;
         var solid = 1.0;
         if glitter_grain_map_named {

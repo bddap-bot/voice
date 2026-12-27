@@ -1447,6 +1447,8 @@ mod tests {
         tangent: Option<[f32; 4]>,
         uv: [f32; 2],
         second_uv: [f32; 2],
+        /// How far the first UV runs across each quad.
+        spread: f32,
         turn: Quat,
         back: bool,
         seconds: f64,
@@ -1456,7 +1458,7 @@ mod tests {
 
     impl Default for View<'_> {
         fn default() -> Self {
-            View { normals: [[Vec3::Z; 2]; 2], tangent: None, uv: [0.5; 2], second_uv: [-0.5; 2], turn: Quat::IDENTITY, back: false, seconds: 0.0, heard: None, shader: AVATAR_SHADER.clone() }
+            View { normals: [[Vec3::Z; 2]; 2], tangent: None, uv: [0.5; 2], second_uv: [-0.5; 2], spread: 0.0, turn: Quat::IDENTITY, back: false, seconds: 0.0, heard: None, shader: AVATAR_SHADER.clone() }
         }
     }
 
@@ -1496,12 +1498,17 @@ mod tests {
 
         /// The middle of each quad.
         fn seen(&self, view: &View) -> [[u8; 4]; 2] {
+            let pixels = self.pixels(view);
+            [8, 24].map(|x| pixel(&pixels, 64, x, 16))
+        }
+
+        fn pixels(&self, view: &View) -> Vec<u8> {
             let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
             let corners = |left: f32| [[left, 0.0], [left + 1.0, 0.0], [left + 1.0, 1.0], [left, 1.0]];
             let back = view.turn.inverse();
             let position = builder.accessor("VEC3", &[-1.0, 0.0].iter().flat_map(|&left| corners(left)).flat_map(|[x, y]| (back * Vec3::new(x, y, 0.0)).to_array()).collect::<Vec<_>>());
             let normal = builder.accessor("VEC3", &view.normals.iter().flat_map(|&[left, right]| [left, right, right, left]).flat_map(|normal| (back * normal).to_array()).collect::<Vec<_>>());
-            let (uv, second_uv) = (builder.accessor("VEC2", &view.uv.repeat(8)), builder.accessor("VEC2", &view.second_uv.repeat(8)));
+            let (uv, second_uv) = (builder.accessor("VEC2", &[-1.0, 0.0].iter().flat_map(|&left| corners(left).map(|[x, y]| [view.uv[0] + (x - left) * view.spread, view.uv[1] + y * view.spread])).flatten().collect::<Vec<_>>()), builder.accessor("VEC2", &view.second_uv.repeat(8)));
             let mut attributes = serde_json::json!({"POSITION": position, "NORMAL": normal, "TEXCOORD_0": uv, "TEXCOORD_1": second_uv});
             if let Some(tangent) = view.tangent {
                 attributes["TANGENT"] = builder.accessor("VEC4", &tangent.repeat(8)).into();
@@ -1530,8 +1537,7 @@ mod tests {
                 appearance.hear(heard);
             }
             renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 32).unwrap();
-            let pixels = renderer.read().unwrap();
-            [8, 24].map(|x| pixel(&pixels, 64, x, 16))
+            renderer.read().unwrap()
         }
     }
 
@@ -2417,6 +2423,21 @@ mod tests {
                     assert_eq!(shown, nearest < size, "a grain of {size} reaches {point:?} from any cell around it: {nearest}");
                 }
             }
+        }
+        // Many cells to a pixel, the grains cover as much as every cell around each point says.
+        let nearest = |at: usize| {
+            let point = [at as f32 * 7.317, at as f32 * 3.771].map(|value| value % 500.0);
+            let [column, row] = point.map(f32::floor);
+            (0..9).map(|cell| { let [x, y] = [column + (cell % 3) as f32 - 1.0, row + (cell / 3) as f32 - 1.0]; let [a, b] = grain([x, y]); (x + a - point[0]).hypot(y + b - point[1]) }).fold(f32::MAX, f32::min)
+        };
+        for size in [0.3_f32, 0.5] {
+            let covers = |at: usize| { let [here, right, down] = [0, 1, 2].map(|by| nearest(at * 3 + by)); ((size - here) / ((right - here).abs() + (down - here).abs()).clamp(1e-4, 1.0)).clamp(0.0, 1.0) };
+            let expected = (0..5000).map(covers).sum::<f32>() / 5000.0;
+            let far = Surface::flat([0; 3]).with(|surface| (surface.features.glitter, surface.look.glitter) = (true, look::Glitter { sizes: [size; 2], bias: 1.0, brightness: 0.5, frequency: 997.0, ..whole }));
+            let pixels = far.pixels(&View { spread: 0.37, ..View::default() });
+            let lit: Vec<f32> = (2..30).flat_map(|y| (2..14).map(move |x| (x, y))).map(|(x, y)| linear(pixel(&pixels, 64, x, y)[0]) / 0.5).collect();
+            let shown = lit.iter().sum::<f32>() / lit.len() as f32;
+            assert!((shown / expected - 1.0).abs() < 0.2, "grains of {size} cover {expected} of a surface far off, not {shown}");
         }
         let turning = |seconds: f64| seen(look::Glitter { turn: 60.0, speed: 10.0, contrast: 30.0, ..whole }, &View { seconds, ..View::default() }, &|_| ());
         assert!((1..8).map(|at| turning(at as f64)).any(|seen| seen != turning(0.0)), "a turning grain glints by the clock");

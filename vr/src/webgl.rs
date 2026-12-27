@@ -70,7 +70,7 @@ fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: b
         (|features| features.glitter = false, &[Map::GlitterColor, Map::GlitterGrain]),
         (|features| features.matcap_normals = 0, &[Map::MatcapNormal0, Map::MatcapNormal1, Map::MatcapNormal2, Map::MatcapNormal3]),
         // Last, for a cutout's depth pass keeps its distortion.
-        (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow, Map::PartMasks]),
+        (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow]),
     ];
     for (drop, read) in PARTS {
         // Beside its maps: the matcaps, the cubes, and the palette a scrolling emission is placed by.
@@ -80,6 +80,7 @@ fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: b
         }
         drop(&mut features);
         read.iter().for_each(|&map| maps[map as usize] = false);
+        maps[Map::PartMasks as usize] &= features.parallax || features.glitter || features.distortion || features.distorted_normal;
     }
     (features, maps)
 }
@@ -433,6 +434,12 @@ mod tests {
         assert_eq!(within_units(every, few, true, false), (every, few), "sixteen fit: twelve maps, the base, the matcaps, the cubes and the palette");
         let (features, maps) = within_units(every, naming(&[&parts[..], &plain, &[Map::Rim0]].concat()), true, true);
         assert_eq!((features, maps), (Features { parallax: false, glitter: false, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "eighteen drop the parallax, then the glitter");
+        let still = Features { distortion: false, ..every };
+        let normals = [Map::MatcapNormal0, Map::MatcapNormal1];
+        let (features, maps) = within_units(still, naming(&[&parts[..3], &plain, &normals, &[Map::PartMasks]].concat()), true, true);
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, ..still }, naming(&[&plain[..], &normals].concat())), "the masks they shared go with the last that read them");
+        let (features, maps) = within_units(every, naming(&[&parts[..], &plain, &normals, &[Map::Rim0]].concat()), true, true);
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, matcap_normals: 0, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "the matcaps' normals go before the distortion");
         let (features, _) = within_units(every, [true; MAPS], true, true);
         assert_eq!(features, Features { parallax: false, glitter: false, distortion: false, matcap_normals: 0, ..every });
     }

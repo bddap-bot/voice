@@ -1429,6 +1429,8 @@ mod tests {
     #[derive(Clone)]
     struct Surface {
         albedo: [u8; 4],
+        /// In place of the albedo.
+        base: Option<Image>,
         alpha: Alpha,
         blend: (BlendFactor, BlendFactor),
         look: Look,
@@ -1466,7 +1468,7 @@ mod tests {
     impl Surface {
         /// Lit by the angles to the overlay's lights.
         fn lit(rgb: [u8; 3]) -> Surface {
-            Surface { albedo: [rgb[0], rgb[1], rgb[2], 255], alpha: Alpha::Opaque, blend: (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha), look: Look::plain(), features: Features::default(), maps: Vec::new(), matcaps: Vec::new(), cubes: Vec::new() }
+            Surface { albedo: [rgb[0], rgb[1], rgb[2], 255], base: None, alpha: Alpha::Opaque, blend: (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha), look: Look::plain(), features: Features::default(), maps: Vec::new(), matcaps: Vec::new(), cubes: Vec::new() }
         }
 
         /// Lit by white light whichever way it faces, so it draws its colour as it is.
@@ -1510,7 +1512,7 @@ mod tests {
             builder.set("meshes", serde_json::json!([{"primitives": [{"attributes": attributes, "indices": indices, "material": 0}]}]));
             builder.set("materials", serde_json::json!([{"doubleSided": view.back, "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0]}}]));
             let mut model = Model::parse(&builder.glb()).unwrap();
-            model.images.push(one(self.albedo));
+            model.images.push(self.base.clone().unwrap_or_else(|| one(self.albedo)));
             let material = &mut model.materials[0];
             (material.base_image, material.shade_image) = (Some(0), Some(0));
             (*material.look, material.features, material.alpha, material.blend) = (self.look, self.features, self.alpha, self.blend);
@@ -2546,6 +2548,14 @@ mod tests {
             near(flowing(2.0), turned(1.0), "until its pan moves it");
         }
         near(seen(first, [255, 128, 0, 0], 0, 0.0), square, "or its mask leaves it out");
+        let halves = Surface { base: Some(halved()), ..Surface::flat([0; 3]) };
+        for (distorts, expected) in [(false, [0.0; 3]), (true, [1.0; 3])] {
+            let drawn = halves.with(|surface| {
+                (surface.features.distortion, surface.look.distortion) = (distorts, look::Distortion { st: look::PLAIN_ST, second_st: look::PLAIN_ST, ..first });
+                surface.maps.push((Map::Flow, one([255, 128, 0, 0]), false));
+            });
+            close(drawn.seen(&View { uv: [0.25, 0.5], ..View::default() })[0], expected, "the colour, by its own switch");
+        }
         near(seen(look::Distortion { strengths: [0.0, 1.0], ..first }, [0, 0, 255, 128], 255, 0.0), turned(1.0), "as the second does by its own strength");
         near(seen(look::Distortion { strengths: [1.0, 1.0], ..first }, [255, 128, 0, 128], 255, 0.0), square, "the two undoing each other");
     }

@@ -387,10 +387,11 @@ fn suffix(slot: usize) -> String {
 struct NormalMap {
     map: &'static str,
     scale: &'static str,
+    uv: &'static str,
 }
 
 impl NormalMap {
-    const BUMP: NormalMap = NormalMap { map: "_BumpMap", scale: "_BumpScale" };
+    const BUMP: NormalMap = NormalMap { map: "_BumpMap", scale: "_BumpScale", uv: "_BumpMapUV" };
 
     /// Poiyomi's mask of colours, naming no texture, covers all of the surface, so the last of its normal maps takes the
     /// first one's place.
@@ -399,14 +400,14 @@ impl NormalMap {
         if !m.poiyomi() || !m.compiled("VIGNETTE", "_RGBMaskEnabled") || m.count("_RGBMaskType", 0) != 0 || m.texture("_RGBMask").is_some() {
             return NormalMap::BUMP;
         }
-        let colors = [("_RgbNormalA", "_RgbNormalAScale", "Alpha"), ("_RgbNormalB", "_RgbNormalBScale", "Blue"), ("_RgbNormalG", "_RgbNormalGScale", "Green"), ("_RgbNormalR", "_RgbNormalRScale", "Red")];
-        let shown = colors.into_iter().find(|(map, scale, color)| {
+        let colors = [("_RgbNormalA", "_RgbNormalAScale", "_RgbNormalAUV", "Alpha"), ("_RgbNormalB", "_RgbNormalBScale", "_RgbNormalBUV", "Blue"), ("_RgbNormalG", "_RgbNormalGScale", "_RgbNormalGUV", "Green"), ("_RgbNormalR", "_RgbNormalRScale", "_RgbNormalRUV", "Red")];
+        let shown = colors.into_iter().find(|(map, scale, _, color)| {
             // Poiyomi switches the four on together, and from 9 on each with its colour.
             let own = format!("_RGBA{color}Enable");
             let on = m.on(if m.number(&own).is_some() { &own } else { "_RgbNormalsEnabled" });
             on && m.texture(map).is_some() && m.float(scale, 0.0) > 0.0 && !m.on(&format!("_RgbNormal{color}BlendMode"))
         });
-        shown.map_or(NormalMap::BUMP, |(map, scale, _)| NormalMap { map, scale })
+        shown.map_or(NormalMap::BUMP, |(map, scale, uv, _)| NormalMap { map, scale, uv })
     }
 }
 
@@ -1056,7 +1057,7 @@ impl<'a> Properties<'a> {
         const DISTORTED: u32 = 7;
         let other = ["_DistortionUvToDistort", "_DistortionFlowTextureUV", "_DistortionFlowTexture1UV", "_DistortionMaskUV"];
         let on = self.poiyomi() && self.compiled("USER_LUT", "_EnableDistortion") && !other.iter().any(|name| self.on(name));
-        ["_MainTexUV", "_BumpMapUV"].map(|name| on && self.count(name, 0) == DISTORTED)
+        ["_MainTexUV", self.normal.uv].map(|name| on && self.count(name, 0) == DISTORTED)
     }
 
     fn distortion(&self) -> Option<Distortion> {
@@ -2195,6 +2196,9 @@ mod tests {
         });
         let blue = [("_RgbNormalB", named(Some(2), [1.0; 2])), ("_RgbNormalBScale", Float(1.0))];
         read(&poiyomi(&[&on[..], &blue].concat()), |m| assert_eq!(m.normal.map, "_RgbNormalB"));
+        for (uv, distorts) in [("_BumpMapUV", false), ("_RgbNormalRUV", true)] {
+            read(&poiyomi(&[&on[..], &[("_EnableDistortion", Float(1.0)), (uv, Float(7.0))]].concat()), |m| assert_eq!(m.distorted(), [false, distorts], "{uv}"));
+        }
         for (more, why) in [(("_RGBMask", named(Some(3), [1.0; 2])), "under a mask of its own"), (("_RgbNormalsEnabled", Float(0.0)), "its normals off"), (("_RgbNormalRScale", Float(0.0)), "of no scale"), (("_RgbNormalRedBlendMode", Float(1.0)), "blended over it")] {
             read(&poiyomi(&[&on[..], &[more]].concat()), |m| assert_eq!(m.normal.map, "_BumpMap", "{why}"));
         }

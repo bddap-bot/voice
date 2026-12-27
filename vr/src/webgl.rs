@@ -68,8 +68,9 @@ fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: b
     const PARTS: [(fn(&mut Features), &[Map]); 4] = [
         (|features| features.parallax = false, &[Map::Parallax]),
         (|features| features.glitter = false, &[Map::GlitterColor, Map::GlitterGrain]),
-        (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow, Map::PartMasks]),
         (|features| features.matcap_normals = 0, &[Map::MatcapNormal0, Map::MatcapNormal1, Map::MatcapNormal2, Map::MatcapNormal3]),
+        // Last, for a cutout's depth pass keeps its distortion.
+        (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow, Map::PartMasks]),
     ];
     for (drop, read) in PARTS {
         // Beside its maps: the matcaps, the cubes, and the palette a scrolling emission is placed by.

@@ -105,6 +105,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             let local = quad.inverse();
             puppet.draw(&posed, local.mat4() * body);
             let eyes = [-EYES, EYES].map(|x| eye_projection(local.apply([HEAD[0] + x, HEAD[1], HEAD[2]]).into(), QUAD / 2.0, QUAD / 2.0));
+            renderer.bake(&mut puppet.drawn);
             renderer.render(&puppet.drawn, eyes, glam::Mat4::IDENTITY, renderer.made())?;
             let touched = puppet.mover.reach.iter().any(|reach| reach.gap < 0.0);
             work.push(started.elapsed());
@@ -390,6 +391,7 @@ fn stand(puppet: &mut crate::Puppet, renderer: &mut Renderer, distance: f32, spa
         let seen = eyes.map(|eye| local.apply(eye));
         let depth = seen[0][2].min(seen[1][2]);
         let texels = renderer.density.settle(renderer.texels(2.0 * half, depth) as f32);
+        renderer.bake(&mut puppet.drawn);
         last = Some(renderer.render(&puppet.drawn, seen.map(|eye| eye_projection(eye.into(), half, half)), to_window, texels)?);
         work += started.elapsed();
         shown = (texels, renderer.texels(2.0 * half, depth));

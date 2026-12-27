@@ -25,14 +25,63 @@ pub struct Shader {
 impl Shader {
     pub fn parse(text: &str) -> Shader {
         let module = naga::front::wgsl::parse_str(text).unwrap_or_else(|error| panic!("{}", error.emit_to_string(text)));
-        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::PUSH_CONSTANT).validate(&module).unwrap_or_else(|error| panic!("{error:?}"));
-        Shader { module, info }
+        Shader::checked(module).unwrap_or_else(|error| panic!("{error:?}"))
     }
 
     /// The shader with its override constants set, which every backend's writer takes.
     pub fn set(&self, stage: naga::ShaderStage, entry: &str, constants: &naga::back::PipelineConstants) -> Result<(std::borrow::Cow<'_, naga::Module>, std::borrow::Cow<'_, naga::valid::ModuleInfo>), String> {
         naga::back::pipeline_constants::process_overrides(&self.module, &self.info, Some((stage, entry)), constants).map_err(|error| format!("{entry}: {error:?}"))
     }
+
+    /// The figure shader with one material's numbers as constants, so all that they leave unused folds away.
+    pub fn baked(&self, material: &MaterialData, look: &Look) -> Result<Shader, String> {
+        let mut bytes = vec![0; MATERIAL_STRIDE];
+        put(&mut bytes, 0, material);
+        put(&mut bytes, LOOK_AT, look);
+        let mut module = self.module.clone();
+        for (name, from) in [("drawn_material", 0), ("drawn_look", LOOK_AT)] {
+            let (global, ty) = module.global_variables.iter().find(|(_, global)| global.name.as_deref() == Some(name)).map(|(at, global)| (at, global.ty)).ok_or(name)?;
+            let value = constant(&mut module, ty, &bytes[from..])?;
+            let global = module.global_variables.get_mut(global);
+            (global.space, global.binding, global.init) = (naga::AddressSpace::Private, None, Some(value));
+        }
+        Shader::checked(module).map_err(|error| format!("baked: {error:?}"))
+    }
+
+    fn checked(module: naga::Module) -> Result<Shader, naga::WithSpan<naga::valid::ValidationError>> {
+        let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::PUSH_CONSTANT).validate(&module)?;
+        Ok(Shader { module, info })
+    }
+}
+
+/// `bytes` as a constant of the type `ty` in `module`.
+fn constant(module: &mut naga::Module, ty: naga::Handle<naga::Type>, bytes: &[u8]) -> Result<naga::Handle<naga::Expression>, String> {
+    use naga::{ArraySize, Expression, Literal, ScalarKind, Span, TypeInner};
+    let word = |scalar: naga::Scalar, at: usize| {
+        let word: [u8; 4] = bytes[at..at + 4].try_into().unwrap();
+        Ok(Expression::Literal(match scalar.kind {
+            ScalarKind::Float => Literal::F32(f32::from_le_bytes(word)),
+            ScalarKind::Uint => Literal::U32(u32::from_le_bytes(word)),
+            ScalarKind::Sint => Literal::I32(i32::from_le_bytes(word)),
+            kind => return Err(format!("no constant of {kind:?}")),
+        }))
+    };
+    let parts: Vec<(naga::Handle<naga::Type>, usize)> = match module.types[ty].inner {
+        TypeInner::Scalar(scalar) => {
+            let value = word(scalar, 0)?;
+            return Ok(module.global_expressions.append(value, Span::UNDEFINED));
+        }
+        TypeInner::Vector { size, scalar } => {
+            let words = (0..size as usize).map(|at| word(scalar, 4 * at)).collect::<Result<Vec<_>, String>>()?;
+            let components = words.into_iter().map(|word| module.global_expressions.append(word, Span::UNDEFINED)).collect();
+            return Ok(module.global_expressions.append(Expression::Compose { ty, components }, Span::UNDEFINED));
+        }
+        TypeInner::Array { base, size: ArraySize::Constant(count), stride } => (0..count.get() as usize).map(|at| (base, at * stride as usize)).collect(),
+        TypeInner::Struct { ref members, .. } => members.iter().map(|member| (member.ty, member.offset as usize)).collect(),
+        ref other => return Err(format!("no constant of {other:?}")),
+    };
+    let components = parts.into_iter().map(|(ty, at)| constant(module, ty, &bytes[at..])).collect::<Result<_, _>>()?;
+    Ok(module.global_expressions.append(Expression::Compose { ty, components }, Span::UNDEFINED))
 }
 
 /// The particle shader, its resources declared by `bindings`.
@@ -529,6 +578,11 @@ impl Scene {
         // A float that is not negative sorts as its bits do.
         shown.sort_by_cached_key(|drawn| (drawn.run, drawn.centre.map(|(joint, at)| std::cmp::Reverse(self.palette[joint as usize].transform_point3(at).distance_squared(camera).to_bits()))));
         shown.iter().filter_map(|drawn| Some((*drawn, drawn.depth?))).chain(shown.iter().map(|drawn| (*drawn, drawn.pipeline))).collect()
+    }
+
+    /// The pipelines that colour what `material` fills, by their places in `keys`.
+    pub fn colouring(&self, material: usize) -> std::collections::BTreeSet<usize> {
+        self.drawn.iter().filter(|drawn| drawn.material == material).map(|drawn| drawn.pipeline).collect()
     }
 
     /// Every material's, `MATERIAL_STRIDE` apart.

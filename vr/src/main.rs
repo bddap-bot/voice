@@ -813,6 +813,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             tracing::info!("puppet {state} at {:.2} m above the floor, size {size:.2}: a {:.2} m quad seen from {depth:.2} m, {texels} texels per eye of a {}x{} target where the display shows {shown}, the budget drawing {:.2} of that", held.t[1], 2.0 * half, target[0], target[1], renderer.density.scale());
         }
         let part = texels as f32 / target[0] as f32;
+        renderer.bake(&mut puppet.drawn);
         overlay.present(|| renderer.render(&puppet.drawn, seen.map(|eye| eye_projection(eye.into(), half, half)), to_window, texels), &place, 2.0 * half, part)?;
         // The image given in this frame is the last frame's.
         ready = interval + (drawn - started);

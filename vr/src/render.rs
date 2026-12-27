@@ -2434,10 +2434,12 @@ mod tests {
             let covers = |at: usize| { let [here, right, down] = [0, 1, 2].map(|by| nearest(at * 3 + by)); ((size - here) / ((right - here).abs() + (down - here).abs()).clamp(1e-4, 1.0)).clamp(0.0, 1.0) };
             let expected = (0..5000).map(covers).sum::<f32>() / 5000.0;
             let far = Surface::flat([0; 3]).with(|surface| (surface.features.glitter, surface.look.glitter) = (true, look::Glitter { sizes: [size; 2], bias: 1.0, brightness: 0.5, frequency: 997.0, ..whole }));
-            let pixels = far.pixels(&View { spread: 0.37, ..View::default() });
-            let lit: Vec<f32> = (2..30).flat_map(|y| (2..14).map(move |x| (x, y))).map(|(x, y)| linear(pixel(&pixels, 64, x, y)[0]) / 0.5).collect();
+            let lit: Vec<f32> = (0..8).flat_map(|at| {
+                let pixels = far.pixels(&View { uv: [at as f32 * 0.713, at as f32 * 0.291], spread: 0.37, ..View::default() });
+                (7..28).flat_map(|y| (2..14).map(move |x| (x, y))).map(|(x, y)| linear(pixel(&pixels, 64, x, y)[0]) / 0.5).collect::<Vec<_>>()
+            }).collect();
             let shown = lit.iter().sum::<f32>() / lit.len() as f32;
-            assert!((shown / expected - 1.0).abs() < 0.2, "grains of {size} cover {expected} of a surface far off, not {shown}");
+            assert!((shown / expected - 1.0).abs() < 0.12, "grains of {size} cover {expected} of a surface far off, not {shown}");
         }
         let turning = |seconds: f64| seen(look::Glitter { turn: 60.0, speed: 10.0, contrast: 30.0, ..whole }, &View { seconds, ..View::default() }, &|_| ());
         assert!((1..8).map(|at| turning(at as f64)).any(|seen| seen != turning(0.0)), "a turning grain glints by the clock");

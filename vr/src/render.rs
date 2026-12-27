@@ -2385,7 +2385,7 @@ mod tests {
     fn glitter_shines_where_its_grains_lie_and_turn_to_the_view() {
         let whole = look::Glitter { color: [1.0; 4], color_st: look::PLAIN_ST, sizes: [9.0; 2], frequency: 4.0, layers: 1, contrast: 1.0, brightness: 0.25, sineless: 1, ..Default::default() };
         let seen = |glitter: look::Glitter, view: &View, alter: &dyn Fn(&mut Surface)| Surface::flat([0; 3]).with(|surface| {
-            (surface.features.glitter, surface.features.wide_glitter, surface.look.glitter) = ((1 << glitter.layers) - 1, true, glitter);
+            (surface.features.glitter, surface.look.glitter) = (true, glitter);
             alter(surface);
         }).seen(view)[0];
         let plain = |glitter: look::Glitter| seen(glitter, &View::default(), &|_| ());
@@ -2406,26 +2406,23 @@ mod tests {
             let [on, off, panned] = [at(0.0, 0.0, [0.0; 2]), at(0.04, 0.0, [0.0; 2]), at(0.04, 20.0, [-0.01, 0.0])];
             assert!(on > 100 && off == 0 && panned > 100, "a grain lies at {cell:?} {x} {y}, and moves by its pan: {on} {off} {panned}");
         }
-        let near = |size: f32, uv: [f32; 2], wide: bool| seen(look::Glitter { sizes: [size; 2], ..whole }, &View { uv, ..View::default() }, &|surface| surface.features.wide_glitter = wide)[0];
-        let places: Vec<([f32; 2], f32, f32)> = (0..10_000).map(|at| {
-            let point = [1.02 + (at % 100) as f32 / 10.0, 2.02 + (at / 100) as f32 / 10.0];
-            let [column, row] = point.map(f32::floor);
-            let away = |x: i32, y: i32| { let [a, b] = grain([column + x as f32, row + y as f32]); (column + x as f32 + a - point[0]).hypot(row + y as f32 + b - point[1]) };
-            let nearest = |cells: &dyn Fn(i32, i32) -> bool| (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))).filter(|&(x, y)| cells(x, y)).map(|(x, y)| away(x, y)).fold(f32::MAX, f32::min);
-            let toward = [0, 1].map(|axis| if point[axis].fract() < 0.5 { -1 } else { 1 });
-            ([point[0] / 4.0, 1.0 - point[1] / 4.0], nearest(&|x, y| (x == 0 || x == toward[0]) && (y == 0 || y == toward[1])), nearest(&|_, _| true))
-        }).collect();
-        for &(uv, _, nearest) in places.iter().filter(|(.., nearest)| (nearest - 0.5).abs() > 0.02).step_by(173) {
-            assert_eq!([near(0.5, uv, false), near(0.5, uv, true)].map(|seen| seen > 0), [nearest < 0.5; 2], "the four cells nearest hold every grain that reaches {uv:?}: {nearest}");
+        for size in [0.45_f32, 0.62] {
+            for at in (0..10_000).step_by(173) {
+                let point = [1.02 + (at % 100) as f32 / 10.0, 2.02 + (at / 100) as f32 / 10.0];
+                let [column, row] = point.map(f32::floor);
+                let away = |x: i32, y: i32| { let [a, b] = grain([column + x as f32, row + y as f32]); (column + x as f32 + a - point[0]).hypot(row + y as f32 + b - point[1]) };
+                let nearest = (-1..=1).flat_map(|x| (-1..=1).map(move |y| (x, y))).map(|(x, y)| away(x, y)).fold(f32::MAX, f32::min);
+                if (nearest - size).abs() > 0.01 {
+                    let shown = seen(look::Glitter { sizes: [size; 2], ..whole }, &View { uv: [point[0] / 4.0, 1.0 - point[1] / 4.0], ..View::default() }, &|_| ())[0] > 0;
+                    assert_eq!(shown, nearest < size, "a grain of {size} reaches {point:?} from any cell around it: {nearest}");
+                }
+            }
         }
-        let &(uv, four, nine) = places.iter().max_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2))).unwrap();
-        let size = (four + nine) / 2.0;
-        assert!(size > 0.5 && near(size, uv, true) > 0 && near(size, uv, false) == 0, "a wider grain reaches from the cells beyond them: {four} {nine}");
         let turning = |seconds: f64| seen(look::Glitter { turn: 60.0, speed: 10.0, contrast: 30.0, ..whole }, &View { seconds, ..View::default() }, &|_| ());
         assert!((1..8).map(|at| turning(at as f64)).any(|seen| seen != turning(0.0)), "a turning grain glints by the clock");
-        close(Surface::flat([128; 3]).with(|surface| (surface.features.glitter, surface.look.glitter) = (1, look::Glitter { base_mix: 1.0, ..whole })).drawn(), [linear(128) * (1.0 + 0.25 * toward); 3], "tinted by the surface");
+        close(Surface::flat([128; 3]).with(|surface| (surface.features.glitter, surface.look.glitter) = (true, look::Glitter { base_mix: 1.0, ..whole })).drawn(), [linear(128) * (1.0 + 0.25 * toward); 3], "tinted by the surface");
         let slant = [0.3, -0.4, 0.85];
-        let by_map = Surface::flat([0; 3]).mapped(Map::Normal, [218, 128, 218, 255], false).with(|surface| (surface.features.normal, surface.features.glitter, surface.look.glitter) = (true, 1, look::Glitter { normal: 1.0, ..whole }));
+        let by_map = Surface::flat([0; 3]).mapped(Map::Normal, [218, 128, 218, 255], false).with(|surface| (surface.features.normal, surface.features.glitter, surface.look.glitter) = (true, true, look::Glitter { normal: 1.0, ..whole }));
         close(by_map.seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..View::default() })[0], [0.25 * Vec3::new(0.71, 0.0, 0.704).normalize().dot(middles()[0].1); 3], "facing as the normal map does");
         let at = |x: f32, y: f32| [x / 4.0, 1.0 - y / 4.0];
         let share = |[x, y]: [f32; 2]| {
@@ -2593,7 +2590,7 @@ mod tests {
     fn a_part_that_is_off_leaves_the_surface_as_it_is() {
         let plain = Surface::lit(BROWN).drawn();
         let off = Surface::lit(BROWN).with(|surface| {
-            surface.features = look::Features { scroll: true, light_emission: true, glitter: 0b1111, anisotropy: true, parallax: true, distortion: true, subsurface: true, emissions: 1, ..surface.features };
+            surface.features = look::Features { scroll: true, light_emission: true, glitter: true, anisotropy: true, parallax: true, distortion: true, subsurface: true, emissions: 1, ..surface.features };
         });
         assert_eq!(off.drawn(), plain);
         assert_eq!(off.seen(&View { tangent: Some([1.0, 0.0, 0.0, 1.0]), ..View::default() })[0], plain);

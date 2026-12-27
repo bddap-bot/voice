@@ -65,7 +65,7 @@ const UNITS: usize = 16;
 fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: bool, shade_textured: bool) -> (Features, [bool; MAPS]) {
     const PARTS: [(fn(&mut Features), &[Map]); 4] = [
         (|features| features.parallax = false, &[Map::Parallax]),
-        (|features| (features.glitter, features.wide_glitter) = (0, false), &[Map::GlitterColor, Map::GlitterGrain]),
+        (|features| features.glitter = false, &[Map::GlitterColor, Map::GlitterGrain]),
         (|features| features.matcap_normals = 0, &[Map::MatcapNormal0, Map::MatcapNormal1, Map::MatcapNormal2, Map::MatcapNormal3]),
         // Last, for a cutout's depth pass keeps its distortion.
         (|features| (features.distortion, features.distorted_normal) = (false, false), &[Map::Flow]),
@@ -78,7 +78,7 @@ fn within_units(mut features: Features, mut maps: [bool; MAPS], base_textured: b
         }
         drop(&mut features);
         read.iter().for_each(|&map| maps[map as usize] = false);
-        maps[Map::PartMasks as usize] &= features.parallax || features.glitter != 0 || features.distortion || features.distorted_normal;
+        maps[Map::PartMasks as usize] &= features.parallax || features.glitter || features.distortion || features.distorted_normal;
     }
     (features, maps)
 }
@@ -411,21 +411,21 @@ mod tests {
 
     #[test]
     fn a_material_of_more_textures_than_a_browser_gives_drops_its_smaller_parts() {
-        let every = Features { matcaps: 0b1111, matcap_normals: 0b1111, glitter: 0b11, distortion: true, parallax: true, brdf: true, scroll: true, ..Features::default() };
+        let every = Features { matcaps: 0b1111, matcap_normals: 0b1111, glitter: true, distortion: true, parallax: true, brdf: true, scroll: true, ..Features::default() };
         let naming = |maps: &[Map]| std::array::from_fn(|at| maps.iter().any(|&map| map as usize == at));
         let parts = [Map::Parallax, Map::GlitterColor, Map::GlitterGrain, Map::Flow, Map::PartMasks];
         let plain = [Map::Normal, Map::Adjust, Map::Decal0, Map::DecalMasks, Map::Emission0, Map::EmissionMasks, Map::MatcapMasks];
         let few = naming(&[&parts[..], &plain].concat());
         assert_eq!(within_units(every, few, true, false), (every, few), "sixteen fit: twelve maps, the base, the matcaps, the cubes and the palette");
         let (features, maps) = within_units(every, naming(&[&parts[..], &plain, &[Map::Rim0]].concat()), true, true);
-        assert_eq!((features, maps), (Features { parallax: false, glitter: 0, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "eighteen drop the parallax, then the glitter");
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "eighteen drop the parallax, then the glitter");
         let still = Features { distortion: false, ..every };
         let normals = [Map::MatcapNormal0, Map::MatcapNormal1];
         let (features, maps) = within_units(still, naming(&[&parts[..3], &plain, &normals, &[Map::PartMasks]].concat()), true, true);
-        assert_eq!((features, maps), (Features { parallax: false, glitter: 0, ..still }, naming(&[&plain[..], &normals].concat())), "the masks they shared go with the last that read them");
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, ..still }, naming(&[&plain[..], &normals].concat())), "the masks they shared go with the last that read them");
         let (features, maps) = within_units(every, naming(&[&parts[..], &plain, &normals, &[Map::Rim0]].concat()), true, true);
-        assert_eq!((features, maps), (Features { parallax: false, glitter: 0, matcap_normals: 0, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "the matcaps' normals go before the distortion");
+        assert_eq!((features, maps), (Features { parallax: false, glitter: false, matcap_normals: 0, ..every }, naming(&[&parts[3..], &plain, &[Map::Rim0]].concat())), "the matcaps' normals go before the distortion");
         let (features, _) = within_units(every, [true; MAPS], true, true);
-        assert_eq!(features, Features { parallax: false, glitter: 0, distortion: false, matcap_normals: 0, ..every });
+        assert_eq!(features, Features { parallax: false, glitter: false, distortion: false, matcap_normals: 0, ..every });
     }
 }

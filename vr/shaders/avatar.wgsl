@@ -545,6 +545,9 @@ fn grain_color(place: vec2<f32>, g: ptr<function, Glitter>) -> vec3<f32> {
     return mix((*g).values.x, (*g).values.y, random.y) * mix(vec3<f32>(1.0), pure(shade), mix((*g).saturations.x, (*g).saturations.y, random.x));
 }
 
+// A cell and those around it, from the nearest quarter's: two bits each way for each, less one.
+const AROUND = vec2<u32>(9369u, 147621u);
+
 // What Poiyomi's glitter adds to the light over the colour `base`.
 fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<f32>, view: vec3<f32>, lit: f32) -> vec3<f32> {
     var g = drawn_look.glitter;
@@ -554,21 +557,24 @@ fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<
     let sineless = g.sineless != 0u;
     let over = themed(g.color, g.theme).rgb * mix(vec3<f32>(1.0), base, g.base_mix) * glitter_color_map_at(placed(uv, g.color_st)).rgb;
     let share = part_masks_map_at(uv).r * mix(1.0, lit, g.light_mask) * g.color.a * g.brightness;
-    let facing = mix(mesh_normal, normal, g.normal);
+    let facing = normalize(mix(mesh_normal, normal, g.normal));
     let dx = dpdx(uv);
     let dy = dpdy(uv);
     var glow = vec3<f32>(0.0);
-    // A grain no wider than its cell reaches a point from the four cells nearest it alone.
+    // A grain no wider than its cell reaches a point from the four cells nearest it alone. Where a pixel spans half a
+    // cell, single grains no longer show, and one that repeats from cell to cell stands for them all.
+    let coarse = length(fwidth(at)) > 0.5;
+    let cells = select(select(4u, 9u, max(g.sizes.x, g.sizes.y) > 0.5), 1u, coarse);
     let toward = select(vec2<f32>(-1.0), vec2<f32>(1.0), within >= vec2<f32>(0.5));
-    for (var layer = 0u; layer < 4u; layer++) {
-        if (glitter_layers & (1u << layer)) == 0u || layer >= g.layers { continue; }
+    for (var layer = 0u; layer < g.layers; layer++) {
         var squared = 100.0;
         var place = vec2<f32>(0.0);
         var from_grain = vec2<f32>(0.0);
-        for (var k = 0u; k < select(4u, 9u, glitter_wide); k++) {
-            let neighbour = select(vec2<f32>(f32(k & 1u), f32(k >> 1u)) * toward, vec2<f32>(f32(k % 3u), f32(k / 3u)) - 1.0, glitter_wide);
+        for (var k = 0u; k < cells; k++) {
+            let neighbour = (vec2<f32>(f32((AROUND.x >> (k * 2u)) & 3u), f32((AROUND.y >> (k * 2u)) & 3u)) - 1.0) * toward;
             let point = scattered(cell + neighbour + f32(layer) * 0.5141, sineless);
-            let apart = neighbour + point - within;
+            var apart = neighbour + point - within;
+            if coarse { apart -= round(apart); }
             let far = dot(apart, apart);
             if far < squared {
                 squared = far;
@@ -580,8 +586,8 @@ fn glitter(uv: vec2<f32>, base: vec3<f32>, mesh_normal: vec3<f32>, normal: vec3<
         let size = mix(g.sizes.x, g.sizes.y, select(sine_hash(place, vec2<f32>(12.9898, 78.2383)), sineless_share(place), sineless));
         let cover = saturate((size - nearest) / clamp(fwidth(nearest), 0.0001, 1.0));
         if cover <= 0.0 { continue; }
-        let mirror = normalize(turned_about(facing, grain_turn(place, &g)));
-        let shine = g.least * cover * cover + pow(saturate(dot(mix(mirror, view, g.bias), view)), g.contrast);
+        let shine = g.least * cover * cover + pow(saturate(mix(dot(turned_about(facing, grain_turn(place, &g)), view), 1.0, g.bias)), g.contrast);
+        if shine < 0.0001 { continue; }
         var color = over;
         var solid = 1.0;
         if glitter_grain_map_named {
@@ -1127,7 +1133,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     let levels = levels();
     glow += matcaps(&dressed, input.uv, mesh_normal, normal, tangents, view, light_mask, levels);
     glow += rims(&dressed, input.uv, mesh_normal, normal, view, masks.g, light_mask, toward);
-    if glitter_layers != 0u { glow += glitter(input.uv, dressed.color, mesh_normal, normal, view, lit); }
+    if glitters { glow += glitter(input.uv, dressed.color, mesh_normal, normal, view, lit); }
     if parallax_reached && (*l).parallax.layers != 0u {
         dressed.color = parallax(input.uv, dressed.color, vec3<f32>(dot(view, tangents.along), dot(view, tangents.across), dot(view, mesh_normal)));
     }

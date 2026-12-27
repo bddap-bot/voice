@@ -380,7 +380,6 @@ pub fn read(avatar: &avatar_core::Avatar, mut records: Vec<Record>, still: impl 
             let mut features = drawn.features();
             let wide = |state: &Properties| state.outline().is_some_and(|(width, ..)| width > 0.0);
             let mut hulled = wide(&drawn);
-            let mut regrained = false;
             still.discards |= drawn.cutoff(still.alpha) > 0.0;
             // A state that leaves a property to its default shows it as it was saved.
             let over = |base: &Record, held: &Vec<(&str, f32)>| {
@@ -392,13 +391,8 @@ pub fn read(avatar: &avatar_core::Avatar, mut records: Vec<Record>, still: impl 
             for state in states.chain(left.clone()).chain(avatar.model.materials.get(at).map(|saved| Record { shader: record.shader, ..saved.clone() })) {
                 let state = Properties { record: &state, renamed: &renamed, normal, known: None };
                 features = features | state.features();
-                regrained |= state.grains() != drawn.grains();
                 hulled |= wide(&state);
                 still.discards |= state.cutoff(still.alpha) > 0.0;
-            }
-            if features.glitter != 0 && regrained {
-                // Clips meet in more states than these, and a curve overshoots its keys.
-                (features.glitter, features.wide_glitter) = (0b1111, true);
             }
             still.features = features;
             textures.load(&drawn, &mut still);
@@ -693,8 +687,7 @@ impl<'a> Properties<'a> {
             matcap_normals: slots(&mut look.matcaps.iter().map(|matcap| matcap.on != 0 && matcap.own_normal != 0)),
             scroll: look.emissions.iter().any(|emission| emission.on != 0 && emission.scrolls != 0),
             light_emission: look.emissions.iter().any(|emission| emission.on != 0 && (emission.fluorescence != 0.0 || emission.glows != [1.0; 2])),
-            glitter: (1 << look.glitter.layers) - 1,
-            wide_glitter: look.glitter.layers != 0 && look.glitter.sizes[0].max(look.glitter.sizes[1]) > 0.5,
+            glitter: look.glitter.layers != 0,
             anisotropy,
             parallax: look.parallax.layers != 0,
             distortion,
@@ -1062,11 +1055,6 @@ impl<'a> Properties<'a> {
             glows: if in_dark { [float("_GITDEMinEmissionMultiplier", 1.0), float("_GITDEMaxEmissionMultiplier", 0.0)] } else { [1.0; 2] },
             ..Emission::default()
         })
-    }
-
-    /// What sets the size of the glitter's grains and how many layers they lie in, whether or not it is on.
-    fn grains(&self) -> ([f32; 3], [f32; 2]) {
-        (["_GlitterSize", "_GlitterRandomSize", "_GlitterLayers"].map(|name| self.float(name, f32::NEG_INFINITY)), self.pair("_GlitterMinMaxSize", [f32::NEG_INFINITY; 2]))
     }
 
     /// Poiyomi's glitter of round grains that reflect the view, added to the light, over the first UV.
@@ -1691,7 +1679,7 @@ impl Textures<'_> {
                 maps[Map::DissolveNoise as usize] = self.whole(m, "_DissolveNoiseTexture", false);
                 maps[Map::DissolveDetail as usize] = self.whole(m, "_DissolveDetailNoise", false);
             }
-            if features.glitter != 0 {
+            if features.glitter {
                 maps[Map::GlitterColor as usize] = self.whole(m, "_GlitterColorMap", true);
                 maps[Map::GlitterGrain as usize] = self.whole(m, "_GlitterTexture", true);
             }
@@ -1797,7 +1785,7 @@ impl Textures<'_> {
         coat.iter_mut().flatten().filter_map(|cover| cover.slot.as_mut()).for_each(|slot| slot.st = PLAIN_ST);
         let distorts = features.distortion || features.distorted_normal;
         let parts = [
-            of(features.glitter != 0, "_GlitterMask", true),
+            of(features.glitter, "_GlitterMask", true),
             of(distorts, "_DistortionMask", false),
             of(features.parallax, "_ParallaxInternalMapMask", false),
             None,
@@ -2312,16 +2300,14 @@ mod tests {
             read(&record, |m| (m.look(), m.features()))
         };
         let features = read_with(&[]).1;
-        assert!(!(features.glitter != 0 || features.anisotropy || features.parallax || features.distortion || features.subsurface));
+        assert!(!(features.glitter || features.anisotropy || features.parallax || features.distortion || features.subsurface));
 
         let glitter = [("_GlitterEnable", Float(1.0)), ("_GlitterSize", Float(0.2)), ("_GlitterFrequency", Float(50.0)), ("_GlitterMinMaxSize", Vector([0.1, 0.4, 0.0, 0.0])), ("_GlitterUVPanning", Vector([1.0, 2.0, 0.0, 0.0]))];
         let (look, features) = read_with(&glitter);
-        assert_eq!((features.glitter, look.glitter.sizes, look.glitter.frequency, look.glitter.pan, look.glitter.sineless), (0b11, [0.2; 2], 50.0, [1.0, 2.0], 0));
+        assert_eq!((features.glitter, look.glitter.sizes, look.glitter.frequency, look.glitter.pan, look.glitter.sineless), (true, [0.2; 2], 50.0, [1.0, 2.0], 0));
         let (look, _) = read_with(&[&glitter[..], &[("_GlitterRandomSize", Float(1.0)), ("_UzumoreEnabled", Float(0.0))]].concat());
         assert_eq!((look.glitter.sizes, look.glitter.sineless), ([0.1, 0.4], 1), "sizes at random, scattered as 9.2.80 does");
-        assert_eq!(read_with(&[&glitter[..], &[("_GlitterMode", Float(1.0))]].concat()).1.glitter, 0, "another mode is not drawn");
-        let wide = |size: f32| read_with(&[&glitter[..], &[("_GlitterSize", Float(size))]].concat()).1.wide_glitter;
-        assert!(!wide(0.5) && wide(0.6), "a grain wider than its cell is looked for in every cell around");
+        assert!(!read_with(&[&glitter[..], &[("_GlitterMode", Float(1.0))]].concat()).1.glitter, "another mode is not drawn");
         let bumped = [&glitter[..], &[("_BumpMap", named(Some(0), [1.0; 2]))]].concat();
         assert!(!read_with(&bumped).1.normal, "nothing turns with the normal");
         for name in ["_GlitterUseNormals", "_GlitterHideInShadow"] {

@@ -5,7 +5,7 @@
 use super::look::*;
 use super::{srgb_to_linear, Alpha, Image, Material, Outline, OutlineWidth};
 use avatar_core::model::{material_channel, BlendFactor, Material as Record, MaterialProperty, ShaderFamily};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
@@ -241,9 +241,61 @@ fn unwritten(avatar: &avatar_core::Avatar) -> HashMap<usize, Vec<(&str, f32)>> {
     held
 }
 
-/// What a record's properties read as, by the names already read: a clip rebuilds its material every frame, and a
-/// record's own maps hold thousands of names.
-type Known = RefCell<HashMap<String, Option<MaterialProperty>>>;
+/// The parts of a Poiyomi look that read properties of their own, a slot's past the first counted on from it.
+#[derive(Clone, Copy)]
+enum Part {
+    Glitter,
+    Anisotropy,
+    Parallax,
+    Distortion,
+    Subsurface,
+    Post,
+    Hull,
+    Multilayer,
+    CubeMap,
+    Coat,
+    Dissolve,
+    Brdf,
+    Heard,
+    Decal,
+    Matcap = Part::Decal as isize + 4,
+    Emission = Part::Matcap as isize + 4,
+    Theme = Part::Emission as isize + 4,
+    Rim = Part::Theme as isize + 4,
+}
+
+impl Part {
+    fn bit(self, slot: usize) -> u32 {
+        1 << (self as usize + slot)
+    }
+}
+
+/// What a style's last look read, for a clip rebuilds its material every frame, and a record's own maps hold thousands
+/// of names.
+#[derive(Clone)]
+struct Known {
+    /// Properties by the names read, each with the parts that read it.
+    properties: RefCell<HashMap<String, (Option<MaterialProperty>, u32)>>,
+    look: RefCell<Look>,
+    /// The part being read.
+    part: Cell<u32>,
+    /// The parts a property has moved since `look`.
+    stale: Cell<u32>,
+}
+
+impl Default for Known {
+    fn default() -> Known {
+        Known { properties: RefCell::default(), look: RefCell::new(Look::plain()), part: Cell::new(0), stale: Cell::new(u32::MAX) }
+    }
+}
+
+impl Known {
+    fn forget(&mut self, name: &str) {
+        if let Some((_, parts)) = self.properties.get_mut().remove(name) {
+            *self.stale.get_mut() |= parts;
+        }
+    }
+}
 
 /// A record as its material is drawn, whose properties a clip may move.
 #[derive(Clone)]
@@ -279,13 +331,17 @@ impl Style {
         let moved = set(&mut self.record, bound, value);
         if moved {
             let (name, _) = material_channel(bound);
-            let known = self.known.get_mut();
+            let known = &mut self.known;
             for read in std::iter::once(name).chain(name.strip_suffix("_ST")) {
-                known.remove(read);
+                known.forget(read);
                 // A renamed property is read under its name up to one of its underscores.
                 for (end, _) in read.match_indices('_') {
-                    known.remove(&read[..end]);
+                    known.forget(&read[..end]);
                 }
+            }
+            // AudioLink's terms are read past `Properties`.
+            if name.contains("AL") || name.contains("AudioLink") {
+                *known.stale.get_mut() |= Part::Heard.bit(0);
             }
         }
         moved
@@ -428,12 +484,26 @@ impl<'a> Properties<'a> {
             self.record.declared.get(self.read_under(name)).or_else(|| self.record.properties.get(name)).cloned()
         };
         let Some(known) = self.known else { return read() };
-        if let Some(property) = known.borrow().get(name) {
+        let mut properties = known.properties.borrow_mut();
+        if let Some((property, parts)) = properties.get_mut(name) {
+            *parts |= known.part.get();
             return property.clone();
         }
         let property = read();
-        known.borrow_mut().insert(name.to_owned(), property.clone());
+        properties.insert(name.to_owned(), (property.clone(), known.part.get()));
         property
+    }
+
+    /// `read`'s value, or the last look's where no property that part of it read has moved since.
+    fn part<T>(&self, part: Part, slot: usize, last: impl FnOnce(&Look) -> T, read: impl FnOnce() -> T) -> T {
+        let Some(known) = self.known else { return read() };
+        if known.stale.get() & part.bit(slot) == 0 {
+            return last(&known.look.borrow());
+        }
+        known.part.set(part.bit(slot));
+        let value = read();
+        known.part.set(0);
+        value
     }
 
     fn read_under<'n>(&'n self, name: &'n str) -> &'n str {
@@ -677,7 +747,11 @@ impl<'a> Properties<'a> {
             let [r, g, b, _] = self.color("_EmissionColor", [0.0; 4]);
             look.emissions[0] = Emission { color: [r, g, b, 1.0], st: look.st, on: 1, opaque: 1, ..look.emissions[0] };
         }
-        look.brdf = self.brdf().unwrap_or(look.brdf);
+        look.brdf = self.part(Part::Brdf, 0, |last| last.brdf, || self.brdf().unwrap_or(look.brdf));
+        if let Some(known) = self.known {
+            *known.look.borrow_mut() = look;
+            known.stale.set(0);
+        }
         look
     }
 
@@ -693,18 +767,18 @@ impl<'a> Properties<'a> {
 
     fn poiyomi_look(&self, look: &mut Look) {
         look.normal_pan = self.pan(self.normal.map);
-        look.glitter = self.glitter().unwrap_or_default();
-        look.anisotropy = self.anisotropy().unwrap_or_default();
-        look.parallax = self.parallax().unwrap_or_default();
-        look.distortion = self.distortion().unwrap_or_default();
-        look.subsurface = self.subsurface().unwrap_or_default();
+        look.glitter = self.part(Part::Glitter, 0, |last| last.glitter, || self.glitter().unwrap_or_default());
+        look.anisotropy = self.part(Part::Anisotropy, 0, |last| last.anisotropy, || self.anisotropy().unwrap_or_default());
+        look.parallax = self.part(Part::Parallax, 0, |last| last.parallax, || self.parallax().unwrap_or_default());
+        look.distortion = self.part(Part::Distortion, 0, |last| last.distortion, || self.distortion().unwrap_or_default());
+        look.subsurface = self.part(Part::Subsurface, 0, |last| last.subsurface, || self.subsurface().unwrap_or_default());
         look.light_floor = self.float("_LightingMinLightBrightness", 0.0);
         look.light_cap = if self.float("_LightingCapEnabled", 1.0) != 0.0 { self.float("_LightingCap", 1.0) } else { f32::MAX };
         look.monochrome = self.float("_LightingMonochromatic", 0.0);
         look.weighed = (!self.legacy() && self.count("_LightingColorMode", 0) == 0) as u32;
         look.emission_scale = self.float("_PPEmissionMultiplier", 1.0);
-        look.post = self.post();
-        look.hull = self.hull();
+        look.post = self.part(Part::Post, 0, |last| last.post, || self.post());
+        look.hull = self.part(Part::Hull, 0, |last| last.hull, || self.hull());
         if self.on("_MainColorAdjustToggle") {
             look.adjust_st = self.st("_MainColorAdjustTexture");
             if self.on("_MainHueShiftToggle") {
@@ -726,15 +800,15 @@ impl<'a> Properties<'a> {
             look.dropped = (0..16).fold(0, |bits, tile| bits | (self.on(&format!("_UDIMDiscardRow{}_{}", tile / 4, tile % 4)) as u32) << tile);
         }
         for slot in 0..4 {
-            look.decals[slot] = self.decal(slot).unwrap_or_default();
-            look.matcaps[slot] = self.matcap(slot).unwrap_or(look.matcaps[slot]);
-            look.emissions[slot] = self.emission(slot).unwrap_or(look.emissions[slot]);
-            look.themes[slot] = self.theme(slot);
+            look.decals[slot] = self.part(Part::Decal, slot, |last| last.decals[slot], || self.decal(slot).unwrap_or_default());
+            look.matcaps[slot] = self.part(Part::Matcap, slot, |last| last.matcaps[slot], || self.matcap(slot).unwrap_or(look.matcaps[slot]));
+            look.emissions[slot] = self.part(Part::Emission, slot, |last| last.emissions[slot], || self.emission(slot).unwrap_or(look.emissions[slot]));
+            look.themes[slot] = self.part(Part::Theme, slot, |last| last.themes[slot], || self.theme(slot));
         }
         for slot in 0..2 {
-            look.rims[slot] = self.rim(slot).unwrap_or_default();
+            look.rims[slot] = self.part(Part::Rim, slot, |last| last.rims[slot], || self.rim(slot).unwrap_or_default());
         }
-        look.multilayer = self.multilayer();
+        look.multilayer = self.part(Part::Multilayer, 0, |last| last.multilayer, || self.multilayer());
         look.ramp = Ramp {
             start: self.color("_LightingStartColor", [1.0; 4]),
             end: self.color("_LightingEndColor", [1.0; 4]),
@@ -747,10 +821,17 @@ impl<'a> Properties<'a> {
             kind: self.count("_LightingType", 1),
             ..Ramp::default()
         };
-        look.cube_map = self.cube_map().unwrap_or(look.cube_map);
-        look.coat = self.coat().unwrap_or(look.coat);
-        look.dissolve = self.dissolve().unwrap_or_default();
-        look.heard = self.heard(look).unwrap_or_default();
+        look.cube_map = self.part(Part::CubeMap, 0, |last| last.cube_map, || self.cube_map().unwrap_or(look.cube_map));
+        look.coat = self.part(Part::Coat, 0, |last| last.coat, || self.coat().unwrap_or(look.coat));
+        look.dissolve = self.part(Part::Dissolve, 0, |last| last.dissolve, || self.dissolve().unwrap_or_default());
+        if let Some(known) = self.known {
+            // It holds the terms of the slots drawn alone.
+            let slots = 0xf * (Part::Matcap.bit(0) | Part::Emission.bit(0));
+            if known.stale.get() & slots != 0 {
+                known.stale.set(known.stale.get() | Part::Heard.bit(0));
+            }
+        }
+        look.heard = self.part(Part::Heard, 0, |last| last.heard, || self.heard(look).unwrap_or_default());
     }
 
     fn hull(&self) -> Hull {
@@ -2313,6 +2394,19 @@ mod tests {
             assert!(*drawn.look == *fresh.look && drawn.base == fresh.base, "{bound}");
             assert!(*drawn.look != *before.look || drawn.base != before.base, "{bound} moves what is drawn");
             before = drawn;
+        }
+        let toggles = ["_EnableEmission", "_EnableEmission2", "_MatcapEnable", "_Matcap2Enable", "_EnableRimLighting", "_GlitterEnable", "_EnableAniso", "_SubsurfaceScattering", "_PostProcess", "_OutlineHueShift", "_DecalEnabled", "_DecalEnabled1", "_EnableAudioLink", "_EmissionAL0Enabled", "_Matcap0ALEnabled", "_EnableDistortion", "_CubeMapEnabled"];
+        let numbers = ["_EmissionStrength", "_EmissionStrength2", "_MatcapIntensity", "_Matcap2Intensity", "_RimLightingInvert", "_GlitterSize", "_Aniso0Power", "_SSSStrength", "_PPSaturation", "_OutlineHue", "_DecalRotation", "_DecalRotation1", "_AudioLinkAnimToggle", "_DistortionStrength", "_ShadowStrength", "_CubeMapIntensity", "_LightingCap"];
+        let declared: Vec<(&str, MaterialProperty)> = [("_LightingMode", Float(5.0)), ("_MainTexUV", Float(7.0))].into_iter().chain(toggles.map(|name| (name, Float(1.0)))).chain(numbers.map(|name| (name, Float(0.5)))).collect();
+        let record = poiyomi(&declared);
+        let mut style = Style { renamed: record.renamed(), record, ..style };
+        style.known = Known::default();
+        style.material();
+        for bound in numbers.into_iter().chain(toggles).chain(toggles).chain(numbers) {
+            let held = style.record.declared[bound] == Float(0.0);
+            assert!(style.set(bound, held as u32 as f32));
+            let fresh = Style { known: Known::default(), ..style.clone() }.material();
+            assert!(*style.material().look == *fresh.look, "{bound}");
         }
     }
 

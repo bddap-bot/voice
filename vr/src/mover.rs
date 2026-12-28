@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use glam::{Mat4, Vec3};
 
 use crate::builtins;
-use crate::evaluated::{Evaluated, Inputs, Unbuilt};
+use crate::evaluated::{Evaluated, Inputs};
 use crate::gaze::Gaze;
 use crate::menu::Act;
 use crate::motion::Animator;
@@ -102,8 +102,7 @@ pub struct Aimed {
 
 impl Mover {
     /// Moves `model`, `height` tall at its rest.
-    pub fn new(model: Model, core: Unbuilt, height: f32) -> Result<Mover, String> {
-        let core = core.build()?;
+    pub fn new(model: Model, core: Evaluated, height: f32) -> Result<Mover, String> {
         let skinned = model.skinned()?;
         let fit = Fit::new(&model, &skinned, height);
         let particles = Particles::new(&model.particles, core.evaluator());

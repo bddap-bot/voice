@@ -13,6 +13,8 @@ pub struct Runtime {
     overlay: &'static sys::VR_IVROverlay_FnTable,
     compositor: &'static sys::VR_IVRCompositor_FnTable,
     render_models: &'static sys::VR_IVRRenderModels_FnTable,
+    /// Held while SteamVR uses the queue of the device it is given images of.
+    pub turn: std::sync::Arc<std::sync::Mutex<()>>,
     /// Render models loaded while others of the same device still load, kept so a slow one does not send the rest back to loading.
     loaded: std::cell::RefCell<std::collections::HashMap<CString, *mut sys::RenderModel_t>>,
 }
@@ -44,6 +46,21 @@ pub enum Signal {
     Eyes,
 }
 
+/// A frame of the scene application as the compositor timed it.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneFrame {
+    pub index: u32,
+    /// When, on the compositor's clock, in seconds.
+    pub at: f64,
+    /// Extra refreshes the frame before it stayed up.
+    pub dropped: u32,
+    /// How many refreshes it was shown at other than the one it was drawn for.
+    pub late: u32,
+    pub scene_gpu: std::time::Duration,
+    pub compositor_gpu: std::time::Duration,
+    pub total_gpu: std::time::Duration,
+}
+
 /// Pixels per radian of a target `width` pixels across a field from the tangent `left` to the tangent `right`.
 fn per_radian(width: u32, left: f32, right: f32) -> f32 {
     width as f32 / (right.atan() - left.atan())
@@ -64,7 +81,7 @@ impl Runtime {
         if error != 0 {
             return Err(init_error(error));
         }
-        Ok(Runtime { system: table(sys::IVRSystem_Version)?, overlay: table(sys::IVROverlay_Version)?, compositor: table(sys::IVRCompositor_Version)?, render_models: table(sys::IVRRenderModels_Version)?, loaded: Default::default() })
+        Ok(Runtime { system: table(sys::IVRSystem_Version)?, overlay: table(sys::IVROverlay_Version)?, compositor: table(sys::IVRCompositor_Version)?, render_models: table(sys::IVRRenderModels_Version)?, turn: Default::default(), loaded: Default::default() })
     }
 
     pub fn instance_extensions(&self) -> Vec<CString> {
@@ -187,6 +204,25 @@ impl Runtime {
         let (mut left, mut right, mut top, mut bottom) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
         call!(self.system, GetProjectionRaw, sys::EVREye_Eye_Left, &mut left, &mut right, &mut top, &mut bottom);
         per_radian(width, left, right)
+    }
+
+    /// The compositor's frame timings of the scene application, oldest first, none where no scene runs.
+    pub fn scene_frames(&self) -> Vec<SceneFrame> {
+        const KEPT: usize = 128;
+        let mut timings: Vec<sys::Compositor_FrameTiming> = vec![unsafe { std::mem::zeroed() }; KEPT];
+        timings[0].m_nSize = std::mem::size_of::<sys::Compositor_FrameTiming>() as u32;
+        let filled = call!(self.compositor, GetFrameTimings, timings.as_mut_ptr(), KEPT as u32);
+        let ms = |ms: f32| std::time::Duration::from_secs_f32(ms.max(0.0) / 1e3);
+        // The compositor counts frames with no application running too.
+        timings[..(filled as usize).min(KEPT)].iter().filter(|timing| timing.m_flClientFrameIntervalMs > 0.0).map(|timing| SceneFrame {
+            index: timing.m_nFrameIndex,
+            at: timing.m_flSystemTimeInSeconds,
+            dropped: timing.m_nNumDroppedFrames,
+            late: timing.m_nNumMisPresented,
+            scene_gpu: ms(timing.m_flPreSubmitGpuMs + timing.m_flPostSubmitGpuMs),
+            compositor_gpu: ms(timing.m_flCompositorRenderGpuMs),
+            total_gpu: ms(timing.m_flTotalRenderGpuMs),
+        }).collect()
     }
 
     pub fn hand_index(&self, hand: Hand) -> Option<u32> {
@@ -531,6 +567,7 @@ impl Overlay<'_> {
 
     pub fn texture(&self, texture: &mut sys::VRVulkanTextureData_t) -> Result<(), String> {
         let mut texture = sys::Texture_t { handle: texture as *mut _ as *mut std::ffi::c_void, eType: sys::ETextureType_TextureType_Vulkan, eColorSpace: sys::EColorSpace_ColorSpace_Auto };
+        let _turn = self.runtime.turn.lock().unwrap();
         let error = call!(self.runtime.overlay, SetOverlayTexture, self.handle, &mut texture);
         if error != 0 {
             return Err(format!("SetOverlayTexture failed with {error}"));

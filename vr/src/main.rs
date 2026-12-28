@@ -17,6 +17,7 @@ mod menu;
 mod session;
 mod settings;
 mod speaker;
+mod stage;
 mod telemetry;
 mod touch;
 mod turn;
@@ -42,6 +43,7 @@ mod render;
 mod relay;
 mod reveal;
 mod wake;
+mod wardrobe;
 mod wear;
 #[cfg(test)]
 #[allow(dead_code)]
@@ -53,7 +55,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use openvr::{Place, Runtime, Signal};
+use openvr::{Runtime, Signal};
 use board::{Board, Press};
 use placement::{beside, facing, local_tip, marker, under_controller, window, Anchor, Glide, Hand, HandPose, Pose, Vec3, TIP};
 use gaze::Gaze;
@@ -62,8 +64,10 @@ use motion::{Animator, Clip, Random, IDLE};
 use gesture::{Recognizer, Templates};
 use relay::{Relay, Token};
 use reveal::Reveal;
+use stage::{Stage, Stand};
 use voice::Voice;
-use render::{eye_projection, Appearance, Renderer};
+use wardrobe::Wardrobe;
+use render::{Appearance, Renderer};
 use vrm::hands;
 use vrm::{Model, Skinned};
 
@@ -79,14 +83,15 @@ const FULL_HEIGHT: [f32; 2] = [0.5, 2.5];
 const DORMANT_POLL: Duration = Duration::from_micros(11_111);
 const SPOTTER_RETRY: Duration = Duration::from_secs(10);
 
-fn grown_window(skinned: &Skinned, hidden: &HashSet<usize>, worlds: &[glam::Mat4], body: glam::Mat4, head: &Pose, eyes: &[Vec3], view: f32) -> (Pose, f32) {
+fn grown_window(skinned: &mut Skinned, hidden: &HashSet<usize>, worlds: &[glam::Mat4], body: glam::Mat4, head: &Pose, eyes: &[Vec3], view: f32) -> (Pose, f32) {
     window(&posed_corners(skinned, hidden, worlds, body, head), head, eyes, view)
 }
 
 /// The posed mesh's bounds in the view's axes, with room for its outline. A bone's reach sphere can spend most of the
 /// texture on empty space around the figure.
-fn posed_corners(skinned: &Skinned, hidden: &HashSet<usize>, worlds: &[glam::Mat4], body: glam::Mat4, head: &Pose) -> Vec<Vec3> {
-    let (low, high) = skinned.bounds(&skinned.palette(worlds, head.inverse().mat4() * body), hidden);
+fn posed_corners(skinned: &mut Skinned, hidden: &HashSet<usize>, worlds: &[glam::Mat4], body: glam::Mat4, head: &Pose) -> Vec<Vec3> {
+    let palette = skinned.palette(worlds, head.inverse().mat4() * body);
+    let (low, high) = skinned.bounds(&palette, hidden);
     (0..8).map(|corner| {
         let point = std::array::from_fn(|axis| if corner & (1 << axis) == 0 { low[axis] - MARGIN } else { high[axis] + MARGIN });
         head.apply(point)
@@ -103,54 +108,6 @@ fn directory(variable: &str, fallback: &str) -> PathBuf {
     std::env::var_os(variable).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(fallback)).join("voice-vr")
 }
 
-/// What a frame's work goes to, in order: input, posing and springs, bounding the window, writing the GPU's buffers (after the
-/// previous frame's drawing is done with them), and handing the previous frame's image to SteamVR and submitting this one's.
-const PHASES: [&str; 4] = ["animate", "window", "draw", "present"];
-
-#[derive(Default)]
-struct Meter {
-    window: Option<Instant>,
-    interval: Vec<Duration>,
-    work: Vec<Duration>,
-    phases: [Vec<Duration>; PHASES.len()],
-    gpu: Vec<Duration>,
-    density: Vec<f32>,
-    texels: Option<u32>,
-    resized: usize,
-}
-
-fn summary(samples: &mut [Duration]) -> String {
-    samples.sort();
-    let mean = samples.iter().sum::<Duration>().as_secs_f64() * 1e3 / samples.len() as f64;
-    let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)].as_secs_f64() * 1e3;
-    format!("mean {mean:.1} p95 {p95:.1} ms")
-}
-
-impl Meter {
-    /// `marks` are when each phase ended, from `started`.
-    fn frame(&mut self, interval: Duration, started: Instant, marks: [Instant; PHASES.len()], renderer: &Renderer, texels: u32) {
-        self.gpu.extend(renderer.drawing);
-        self.density.push(renderer.density.scale());
-        self.resized += usize::from(self.texels.replace(texels).is_some_and(|last| last != texels));
-        let now = Instant::now();
-        let window = *self.window.get_or_insert(now);
-        self.interval.push(interval);
-        self.work.push(now - started);
-        for (phase, (from, to)) in self.phases.iter_mut().zip(std::iter::once(started).chain(marks).zip(marks)) {
-            phase.push(to - from);
-        }
-        let elapsed = now - window;
-        if elapsed >= Duration::from_secs(5) {
-            let rate = self.interval.len() as f64 / elapsed.as_secs_f64();
-            let phases: Vec<String> = PHASES.iter().zip(&mut self.phases).map(|(name, samples)| format!("{name} {}", summary(samples))).collect();
-            let gpu = if self.gpu.is_empty() { "untimed".to_owned() } else { summary(&mut self.gpu) };
-            let density = self.density.iter().fold(f32::INFINITY, |least, &scale| least.min(scale));
-            tracing::info!("overlay {rate:.1} fps; frame interval {}; work {}; {}; gpu {gpu}; least density {density:.2}; texels changed on {} frames", summary(&mut self.interval), summary(&mut self.work), phases.join("; "), self.resized);
-            *self = Meter { window: Some(now), texels: self.texels, ..Meter::default() };
-        }
-    }
-}
-
 struct Puppet {
     mover: Mover,
     /// Its own height over the hand-held `HEIGHT`: how much it grows set down on the floor.
@@ -159,16 +116,18 @@ struct Puppet {
     /// What the hands reached at each step: its touches and near passes so far.
     contacts: hands::Contacts,
     drawn: Appearance,
+    /// Whether it is worn from an exporter file.
+    exporter: bool,
 }
 
 /// How far into a point its hand makes VRChat's pointing gesture.
 const POINTED: f32 = 0.5;
 
-/// An appearance as the server holds it now, with its played clips: everything a pick needs before the frame loop dresses it.
+/// An appearance as the server holds it now, with its played clips: everything a pick needs to be dressed.
 struct Fetched {
     model: Model,
     clips: HashMap<String, Clip>,
-    core: evaluated::Unbuilt,
+    core: evaluated::Evaluated,
     /// Whether it was read from the exporter file the catalog serves for it, rather than its `.vrm`.
     exporter: bool,
 }
@@ -196,10 +155,10 @@ fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
 }
 
 /// A figure in a file of its own, as the overlay wears it, without the catalog's clips: `label` names it in errors.
-fn worn(bytes: &[u8], label: &str, renderer: &mut Renderer) -> Result<Puppet, String> {
+fn worn(bytes: &[u8], label: &str, renderer: &Renderer) -> Result<Puppet, String> {
     let (model, core) = Model::worn(bytes).map_err(|error| format!("{label}: {error}"))?;
     let core = core.ok_or_else(|| format!("{label}: no figure the core's evaluator moves"))?;
-    dressed(Fetched { model, clips: Default::default(), core, exporter: false }, label, renderer, &Default::default())
+    dressed(Fetched { model, clips: Default::default(), core, exporter: false }, label, &renderer.tailor)
 }
 
 /// The catalog clips the overlay plays on `model`, read for it; the digest of those an arm spread is measured against, named by the catalog whether or not each read; and those of them that did not read.
@@ -233,35 +192,19 @@ fn played_clips(entries: &[relay::ClipEntry], mut read: impl FnMut(&relay::ClipE
     Ok((clips, vrm::arms::clips_digest(sources.iter().map(|(name, source)| (name.as_str(), source.as_str()))), unread))
 }
 
-/// A picked appearance on its way: its catalog index, when it was picked, and its fetch.
-struct Picking {
-    index: usize,
-    picked: Instant,
-    fetched: std::sync::mpsc::Receiver<Result<Fetched, String>>,
-}
-
 /// AudioLink's analysis of what the voice plays, while `model` draws a material that reads it.
 fn listen(model: &Model, voice: &Voice) -> Option<audio_link::Listener> {
     model.materials.iter().any(|material| material.features.audio_link).then(|| audio_link::Listener::start(voice.ring()))
 }
 
-/// Fetches appearance `id` on a thread of its own, so the frame loop keeps drawing while it arrives.
-fn fetch_aside(connect: impl FnOnce() -> Result<Relay, String> + Send + 'static, id: &str) -> std::sync::mpsc::Receiver<Result<Fetched, String>> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    let id = id.to_owned();
-    std::thread::spawn(move || {
-        let _ = sender.send(connect().and_then(|mut relay| fetch(&mut relay, &id)));
-    });
-    receiver
+fn load(relay: &mut Relay, id: &str, renderer: &Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
+    let mut puppet = dressed(fetch(relay, id)?, id, &renderer.tailor)?;
+    puppet.mover.core.restore(remembered);
+    Ok(puppet)
 }
 
-fn load(relay: &mut Relay, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
-    dressed(fetch(relay, id)?, id, renderer, remembered)
-}
-
-/// A puppet of a fetched figure, as `id`, its menu as `remembered` left it.
-fn dressed(Fetched { model, mut clips, core, .. }: Fetched, id: &str, renderer: &mut Renderer, remembered: &vrm::expressions::Configuration) -> Result<Puppet, String> {
-    // Built before the upload: the file it is built from is let go before the figure's textures are copied to the GPU.
+/// A puppet of a fetched figure, as `id`, its menu as the file has it.
+fn dressed(Fetched { model, mut clips, core, exporter }: Fetched, id: &str, tailor: &render::Tailor) -> Result<Puppet, String> {
     let mut mover = Mover::new(model, core, HEIGHT)?;
     clips.insert(motion::WALK.to_owned(), Clip::parse(vrm::arms::WALK, mover.model.rest_hips())?);
     let idles = clips.keys().filter(|name| motion::family(name) == IDLE).count();
@@ -269,10 +212,9 @@ fn dressed(Fetched { model, mut clips, core, .. }: Fetched, id: &str, renderer: 
     tracing::info!("appearance {} with {idles} standing idle clips, other clips {:?}, own expressions {own:?}, {} PhysBone tips", id, clips.keys().filter(|name| motion::family(name) != IDLE).collect::<Vec<_>>(), mover.core.tips.len());
     let height = (HEIGHT / mover.fit.scale).clamp(FULL_HEIGHT[0], FULL_HEIGHT[1]);
     tracing::info!("appearance {} stands {height:.2} m full size", id);
-    let drawn = renderer.appearance(&mover.model, &mover.skinned)?;
+    let drawn = tailor.appearance(&mover.model, &mover.skinned)?;
     mover.let_images_go();
-    mover.core.restore(remembered);
-    Ok(Puppet { mover, full: height / HEIGHT, animator: Animator::new(clips, own, Random::seeded()), contacts: hands::Contacts::default(), drawn })
+    Ok(Puppet { mover, full: height / HEIGHT, animator: Animator::new(clips, own, Random::seeded()), contacts: hands::Contacts::default(), drawn, exporter })
 }
 
 impl Puppet {
@@ -403,8 +345,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut recognizer = Recognizer::new(templates);
     let gpu = Rc::new(vulkan::Gpu::new(Some(runtime))?);
     let runtime = gpu.vr.as_ref().expect("the overlay's device was made for SteamVR");
-    let mut renderer = Renderer::for_growing_window(gpu.clone(), QUAD, HEIGHT / render::PAGE_HEIGHT)?;
-    tracing::info!("display {:.0} px/rad: at {} m the puppet takes {} texels per eye, an object {}", runtime.display_density(), render::NEAREST, renderer.texels(QUAD, render::NEAREST), renderer.texels(object::QUAD, render::NEAREST));
+    let mut stage = Stage::new(&gpu, "voice.puppet", "Puppet")?;
+    tracing::info!("display {:.0} px/rad: at {} m the puppet takes {} texels per eye, an object {}", runtime.display_density(), render::NEAREST, stage.renderer.texels(QUAD, render::NEAREST), stage.renderer.texels(object::QUAD, render::NEAREST));
     let cache = state.join("assets");
     let give_up = Instant::now() + session::CONNECT_PATIENCE;
     let mut quit = false;
@@ -427,15 +369,14 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let catalog = relay.catalog()?;
     let active = chosen::read(&cache, &catalog.avatars)?;
     let mut settings = settings::Settings::read(state);
-    let mut puppet = load(&mut relay, &catalog.avatars[active].id, &mut renderer, &settings.of(&catalog.avatars[active].id))?;
+    let mut puppet = load(&mut relay, &catalog.avatars[active].id, &mut stage.renderer, &settings.of(&catalog.avatars[active].id))?;
     let mut previews = None;
     let mut board = Board::new(catalog.avatars.len(), active);
     board.wear(puppet.menu(), puppet.settings());
     let mut kept_at = Instant::now();
-    let mut picking: Option<Picking> = None;
+    let mut wardrobe = Wardrobe::new(stage.renderer.tailor.clone());
     let mut reveal = Reveal::new(HEIGHT);
     let mut board_image = vulkan::Flat::new(gpu.clone());
-    let mut overlay = runtime.handoff("voice.puppet", "Puppet", QUAD)?;
     let mut board_overlay = runtime.create_overlay("voice.board", "Board", board::WIDTH, false)?;
     let mut marker_overlay = runtime.create_overlay("voice.marker", "Fingertip", board::MARKER_WIDTH, false)?;
     marker_overlay.above_others();
@@ -446,10 +387,6 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut card: Option<panel::Card> = None;
     let mut objects: object::Shelf<openvr::Overlay> = object::Shelf::default();
     let mut pointing = point::Pointing::default();
-    let (mut eye_offsets, mut view) = runtime.eyes();
-    tracing::info!("the eyes see {:.0}° off the head's axis at the widest", view.atan().to_degrees());
-    let mut meter = Meter::default();
-    let mut window = placement::Window::default();
     let epoch = Instant::now();
     let mut last = epoch;
     let mut pressing: Option<(u32, Vec3)> = None;
@@ -473,7 +410,6 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut spotter: Option<wake::Spotter> = None;
     let mut spotter_retry = epoch;
     tracing::info!("dormant");
-    let mut ready = Duration::ZERO;
     loop {
         match runtime.poll() {
             Some(Signal::Quit) => {
@@ -482,8 +418,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 return Ok(());
             }
             Some(Signal::Eyes) => {
-                (eye_offsets, view) = runtime.eyes();
-                tracing::info!("the eyes moved: {:.1} mm apart, seeing {:.0}° off the head's axis at the widest", 1e3 * (eye_offsets[1].t[0] - eye_offsets[0].t[0]), view.atan().to_degrees());
+                stage.look();
             }
             None => {}
         }
@@ -492,35 +427,26 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 board.preview(index, image);
             }
         }
-        if let Some(Picking { index, picked, fetched }) = picking.take() {
-            match fetched.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => picking = Some(Picking { index, picked, fetched }),
-                arrived => {
-                    let id = &catalog.avatars[index].id;
-                    let dressing = Instant::now();
-                    match arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())).and_then(|fetched| dressed(fetched, id, &mut renderer, &settings.of(id))) {
-                        Ok(loaded) => {
-                            puppet = loaded;
-                            listener = listen(&puppet.mover.model, &voice);
-                            if let Anchor::Grounded(floor) = &mut anchor {
-                                *floor = placement::Floor::new(floor.pose);
-                            }
-                            board.active = index;
-                            board.wear(puppet.menu(), puppet.settings());
-                            tracing::info!("appearance {id} shown {:.2} s after its pick, the frame loop held {:.2} s", picked.elapsed().as_secs_f64(), dressing.elapsed().as_secs_f64());
-                        }
-                        Err(error) => tracing::warn!("appearance {id} not shown: {error}"),
-                    }
-                    board.pending = None;
-                    board.mark();
+        if let Some((index, arrived)) = wardrobe.arrived() {
+            if let Ok(mut arrived) = arrived {
+                arrived.mover.core.restore(&settings.of(&catalog.avatars[index].id));
+                wardrobe.take_off(std::mem::replace(&mut puppet, arrived));
+                listener = listen(&puppet.mover.model, &voice);
+                if let Anchor::Grounded(floor) = &mut anchor {
+                    *floor = placement::Floor::new(floor.pose);
                 }
+                board.active = index;
+                board.wear(puppet.menu(), puppet.settings());
             }
+            board.pending = None;
+            board.mark();
         }
+        stage.watch();
         let started = Instant::now();
         let interval = started - last;
         last = started;
         let now = runtime.poses(Duration::ZERO);
-        let poses = runtime.poses(runtime.seen_in(ready));
+        let poses = runtime.poses(runtime.seen_in(stage.ready));
         let head = runtime.head(&poses);
         let hands = runtime.hands(&poses);
         let hand = |which| hands.iter().find(|hand| hand.hand == which).map(|hand| hand.pose);
@@ -567,14 +493,14 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             spotter = None;
             voice.summon();
             awaiting_spawn = true;
-            tracing::info!("summon: head {:.4?}, left {:.4?}, right {:.4?}, overlay handles and sort orders {:?}", runtime.head(&now), hand_now(Hand::Left), hand_now(Hand::Right), overlay.sort_orders());
+            tracing::info!("summon: head {:.4?}, left {:.4?}, right {:.4?}, overlay handles and sort orders {:?}", runtime.head(&now), hand_now(Hand::Left), hand_now(Hand::Right), stage.overlay.sort_orders());
             puppet.mover.gaze = Gaze::default();
             board.reset();
             board.muted = false;
             card = None;
             objects.clear("summoned");
             pointing.stop();
-            meter = Meter::default();
+            stage.meter = Default::default();
         }
         voice.step();
         while let Some(action) = voice.take_action() {
@@ -586,7 +512,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             } else {
                 objects.clear("the session ended");
             }
-            overlay.hide();
+            stage.overlay.hide();
             board_overlay.hide();
             marker_overlay.hide();
             display_overlay.hide();
@@ -652,7 +578,6 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         }
         let held = anchor.stand(started, &left, head.t);
         let (stand, size) = glide.step(started, held, if anchor.grounded() { puppet.full } else { 1.0 });
-        let figure = facing(stand.apply([0.0, -FLOOR * size, 0.0]), head.t);
         board.tick(started);
         let in_puppet = hand(Hand::Right).filter(|_| size == 1.0).map(|right| local_tip(&stand, &right, tip));
         if reveal.hold(started, in_puppet) {
@@ -747,7 +672,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                     board_overlay.show();
                 }
                 let (token, cache) = (token.clone(), cache.clone());
-                picking = Some(Picking { index, picked: Instant::now(), fetched: fetch_aside(move || Relay::connect(&token, &cache), &avatar.id) });
+                wardrobe.pick(index, &avatar.id, move || Relay::connect(&token, &cache));
             }
             Some(Press::Defaults) => {
                 if let Err(error) = settings.forget(&catalog.avatars[board.active].id) {
@@ -795,50 +720,20 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             Some((device, Shaped::Fitted(balls))) if runtime.hand_index(which) == Some(*device) => balls,
             _ => &[],
         }), voice.mouth(), &mut pointing, started, |name| objects.locate(name));
-        objects.step(started, &object::View { stand, size, head, eyes: eye_offsets, tip: right.map(|(right, _)| right.apply(tip)) });
-        let animated = Instant::now();
-        let eye_points = eye_offsets.map(|eye: Pose| head.then(&eye).t);
-        let (quad, half) = match anchor {
-            _ if size <= 1.0 => (figure, QUAD / 2.0),
-            Anchor::Stuck(_) | Anchor::Grounded(_) => window.fit(&posed_corners(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head), &head, &eye_points, view),
-            _ => grown_window(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eye_points, view),
+        objects.step(started, &object::View { stand, size, head, eyes: stage.eyes, tip: right.map(|(right, _)| right.apply(tip)) });
+        let carried = match anchor {
+            Anchor::Stuck(_) | Anchor::Grounded(_) => None,
+            _ => Some((device, left)),
         };
-        let bounded = Instant::now();
-        let local = quad.inverse();
-        let (skin, to_window) = lit(&quad, &figure, body);
-        puppet.draw(&posed, skin);
-        if let Some(listener) = &listener {
-            listener.step(delta);
-            if let Some(texture) = listener.take() {
-                puppet.drawn.hear(&texture);
-            }
-        }
-        let drawn = Instant::now();
-        let place = match anchor {
-            Anchor::Stuck(_) | Anchor::Grounded(_) => Place::World(quad),
-            _ => Place::On(device, left.inverse().then(&quad)),
-        };
-        renderer.outline_scale = HEIGHT * size / render::PAGE_HEIGHT;
-        renderer.density.budget = runtime.drawing_budget();
-        let seen = eye_points.map(|eye| local.apply(eye));
-        let depth = seen[0][2].min(seen[1][2]);
-        let shown = renderer.texels(2.0 * half, depth);
-        let texels = renderer.density.settle(shown as f32);
-        let target = renderer.target_for(texels);
+        let drawn = stage.draw(&mut puppet, listener.as_ref(), Stand { started, interval, head, pose: stand, size, carried }, &posed, body)?;
         if awaiting_spawn {
             awaiting_spawn = false;
-            tracing::info!("spawn: head {head:.4?}, left {device} {left:.4?}, right {:.4?}, stand {stand:.4?}, size {size:.3}, quad {quad:.4?}, width {:.4} m, eye depths {:.4?} m, controller relative {}", hand(Hand::Right), 2.0 * half, seen.map(|eye| eye[2]), matches!(place, Place::On(..)));
+            tracing::info!("spawn: head {head:.4?}, left {device} {left:.4?}, right {:.4?}, stand {stand:.4?}, size {size:.3}, quad {:.4?}, width {:.4} m, eye depths {:.4?} m, controller relative {}", hand(Hand::Right), drawn.quad, drawn.width, drawn.depths, carried.is_some());
         }
         if anchored || std::mem::replace(&mut was_full, size == puppet.full) != (size == puppet.full) {
             let state = match anchor { Anchor::Riding => "riding", Anchor::Settling(_) => "settling", Anchor::Stuck(_) => "set down", Anchor::Grounded(_) => "standing on the floor" };
-            tracing::info!("puppet {state} at {:.2} m above the floor, size {size:.2}: a {:.2} m quad seen from {depth:.2} m, {texels} texels per eye of a {}x{} target where the display shows {shown}, the budget drawing {:.2} of that", held.t[1], 2.0 * half, target[0], target[1], renderer.density.scale());
+            tracing::info!("puppet {state} at {:.2} m above the floor, size {size:.2}: {drawn}", held.t[1]);
         }
-        let part = texels as f32 / target[0] as f32;
-        renderer.bake(&mut puppet.drawn);
-        overlay.present(|| renderer.render(&puppet.drawn, seen.map(|eye| eye_projection(eye.into(), half, half)), to_window, texels), &place, 2.0 * half, part)?;
-        // The image given in this frame is the last frame's.
-        ready = interval + (drawn - started);
-        meter.frame(interval, started, [animated, bounded, drawn, Instant::now()], &renderer, texels);
         runtime.wait_frames(started);
     }
 }
@@ -1028,6 +923,9 @@ fn run() -> Result<(), String> {
     if args.get(1).is_some_and(|mode| mode == "load") {
         return measure::run(&Token::decode(&token)?, &state, &args[2..]);
     }
+    if args.get(1).is_some_and(|mode| mode == "stage") {
+        return stage::run(&Token::decode(&token)?, &state, &args[2..]);
+    }
     if args.get(1).is_some_and(|mode| mode == "menu") {
         return dress::run(&Token::decode(&token)?, &state, &args[2..]);
     }
@@ -1058,7 +956,8 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
+    use crate::render::eye_projection;
     use super::*;
     use crate::relay::Avatar;
     use crate::placement::sub;
@@ -1095,6 +994,7 @@ mod tests {
         let body = glam::Mat4::from_scale(glam::Vec3::splat(size)) * fitted;
         let eye = head.apply([-0.032, 0.0, 0.0]);
         let field = Pose { t: head.apply([0.0, 0.0, -1.0]), ..head };
+        let (window, half) = grown_window(&mut skinned, &HashSet::new(), &worlds, body, &head, &[eye, head.apply([0.032, 0.0, 0.0])], FIELD);
         let draw = |window: &Pose, half: f32, texels: u32| {
             let mut renderer = Renderer::new(gpu.clone(), [texels; 2], HEIGHT / render::PAGE_HEIGHT).unwrap();
             renderer.outline_scale = HEIGHT * size / render::PAGE_HEIGHT;
@@ -1105,7 +1005,6 @@ mod tests {
             left_eye(&renderer.read().unwrap(), texels)
         };
         let direct = draw(&field, FIELD, SEEN);
-        let (window, half) = grown_window(&skinned, &HashSet::new(), &worlds, body, &head, &[eye, head.apply([0.032, 0.0, 0.0])], FIELD);
         let texels = render::eye_texels(render::OFF_HEADSET_DENSITY, QUAD, render::NEAREST);
         let quad = draw(&window, half, texels);
         let to_window = window.inverse();
@@ -1162,17 +1061,17 @@ mod tests {
     #[test]
     fn turning_the_head_in_place_does_not_relight_a_grown_puppet() {
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
-        let skinned = model.skinned().unwrap();
+        let mut skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, HEIGHT);
         let (worlds, fitted) = fit.stand(&model, &mut model.pose(&model.standing()), 0.0);
         let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fitted;
         let at = [0.3, 1.6, 2.0];
         let figure = facing([0.0, -FLOOR * 1.7 / HEIGHT, 0.0], at);
-        let drawn = |yaw: f32, pitch: f32| {
+        let mut drawn = |yaw: f32, pitch: f32| {
             let (s, c) = yaw.sin_cos();
             let head = Pose::from_axes([c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c], at).then(&pitched([0.0; 3], pitch));
             let eyes = [-0.032, 0.032].map(|x| head.apply([x, 0.0, 0.0]));
-            let (window, _) = grown_window(&skinned, &HashSet::new(), &worlds, body, &head, &eyes, FIELD);
+            let (window, _) = grown_window(&mut skinned, &HashSet::new(), &worlds, body, &head, &eyes, FIELD);
             let (skin, to_window) = lit(&window, &figure, body);
             assert!((to_window * skin).abs_diff_eq(window.inverse().mat4() * body, 1e-4), "the window still shows the figure where it stands");
             skin
@@ -1189,13 +1088,13 @@ mod tests {
     #[test]
     fn a_floor_puppets_window_does_not_spend_its_resolution_on_empty_bone_reach() {
         let model = Model::parse(include_bytes!("../golden/figure.vrm")).unwrap();
-        let skinned = model.skinned().unwrap();
+        let mut skinned = model.skinned().unwrap();
         let fit = Fit::new(&model, &skinned, HEIGHT);
         let (worlds, fitted) = fit.stand(&model, &mut model.pose(&model.standing()), 0.0);
         let body = glam::Mat4::from_scale(glam::Vec3::splat(1.7 / HEIGHT)) * fitted;
         let head = pitched([0.0, 1.6, 3.0], 0.0);
         let eyes = [-0.032, 0.032].map(|x| head.apply([x, 0.0, 0.0]));
-        let (quad, half) = grown_window(&skinned, &HashSet::new(), &worlds, body, &head, &eyes, FIELD);
+        let (quad, half) = grown_window(&mut skinned, &HashSet::new(), &worlds, body, &head, &eyes, FIELD);
         assert!(2.0 * half < 2.0, "the 1.7 m fixture, including its projected depth and outline margin, fits two metres: {} m", 2.0 * half);
         let depth = quad.inverse().apply(head.t)[2];
         assert!(render::eye_texels(render::OFF_HEADSET_DENSITY, 2.0 * half, depth) <= render::eye_texels(render::OFF_HEADSET_DENSITY, QUAD, render::NEAREST), "at three metres the full display density fits the target");
@@ -1222,7 +1121,7 @@ mod tests {
     }
 
     /// A server whose catalog serves `figure.vrm` as appearance "a" now, with no clips.
-    fn republished(cache: &std::path::Path) -> (String, Relay) {
+    pub fn republished(cache: &std::path::Path) -> (String, Relay) {
         serving(cache, &vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())])))
     }
 
@@ -1292,21 +1191,5 @@ mod tests {
             std::fs::remove_dir_all(&cache).ok();
             assert!(fetched.as_ref().err().is_some_and(|error| error.contains("exporter file") && error.contains(refusal)), "{refusal}: {:?}", fetched.err());
         }
-    }
-
-    #[test]
-    fn a_pick_leaves_the_frame_loop_free_while_its_appearance_arrives() {
-        let cache = std::env::temp_dir().join(format!("voice-vr-aside-{}", std::process::id()));
-        let (_, relay) = republished(&cache);
-        let (open, gate) = std::sync::mpsc::channel::<()>();
-        let fetched = fetch_aside(move || {
-            gate.recv().unwrap();
-            Ok(relay)
-        }, "a");
-        assert!(matches!(fetched.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "returned before the server answered");
-        open.send(()).unwrap();
-        let arrived = fetched.recv().unwrap();
-        std::fs::remove_dir_all(&cache).unwrap();
-        assert!(arrived.is_ok(), "{:?}", arrived.err());
     }
 }

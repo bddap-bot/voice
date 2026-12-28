@@ -649,7 +649,7 @@ mod tests {
         let (model, live) = Model::worn(&bytes).unwrap();
         let mut core = Core::with(&bytes, file).unwrap();
         let avatar = crate::vrm::core_avatar(&bytes).unwrap();
-        let mut targets = live.unwrap().build().unwrap().targets;
+        let mut targets = live.unwrap().targets;
         assert!(targets.all_reached(), "every blendshape the animator binds reaches a morph target");
         // What Unity held each material property a clip moves, and each material slot, at, by frame.
         let values = file("values.tsv").unwrap();

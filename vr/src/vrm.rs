@@ -7,6 +7,7 @@ use serde_json::Value;
 pub mod arms;
 pub mod bends;
 pub mod expressions;
+mod extents;
 pub mod look;
 pub mod material_records;
 pub mod menu_records;
@@ -364,6 +365,7 @@ pub struct Skinned {
     stamps: Vec<u32>,
     stamp: u32,
     spans: HashMap<usize, std::ops::Range<usize>>,
+    extents: extents::Extents,
 }
 
 #[derive(Clone, Default)]
@@ -946,8 +948,8 @@ impl Model {
         Ok(Model::read(bytes, false, false)?.0)
     }
 
-    /// A figure to wear, with what builds the core's evaluator that moves it.
-    pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
+    /// A figure to wear, with the core's evaluator that moves it.
+    pub fn worn(bytes: &[u8]) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
         Model::read(bytes, false, true)
     }
 
@@ -956,7 +958,7 @@ impl Model {
         Ok(Model::read(bytes, true, false)?.0)
     }
 
-    fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Unbuilt>), String> {
+    fn read(bytes: &[u8], object: bool, moved: bool) -> Result<(Model, Option<crate::evaluated::Evaluated>), String> {
         let (text, binary) = glb(bytes)?;
         let json: Value = serde_json::from_slice(text).map_err(|error| error.to_string())?;
         let vrm = is_vrm(&json);
@@ -1241,8 +1243,7 @@ impl Model {
         model.settle_rest();
         let worn = match exported.filter(|_| moved) {
             Some(avatar) => {
-                let humanoid = model.humanoid.iter().map(|(_, node)| node).collect();
-                Some(crate::evaluated::Unbuilt::new(avatar, styles, humanoid)?)
+                Some(crate::evaluated::Evaluated::new(&avatar, styles, model.humanoid.iter().map(|(_, node)| node))?)
             }
             None => None,
         };
@@ -1378,8 +1379,7 @@ impl Model {
     /// and the renderers it shows, which its nodes then hold in place of what the file holds.
     pub fn standing_drawn(bytes: &[u8]) -> Result<Model, String> {
         let (mut model, core) = Model::worn(bytes)?;
-        let Some(core) = core else { return Ok(model) };
-        let mut core = core.build()?;
+        let Some(mut core) = core else { return Ok(model) };
         let standing = model.pose_spread(&model.standing(), 0.0);
         let mut pose = standing.clone();
         let mut hidden = HashSet::new();
@@ -1644,8 +1644,11 @@ impl Model {
             let reach = morph.deltas.iter().fold(0.0f32, |reach, delta| reach.max(shares[delta.slot as usize] as f32 * (delta.position.length() / UNSEEN_MOVE).max(delta.normal.length() / UNSEEN_TURN)));
             morph.unseen_step = 1.0 / reach;
         }
-        let mut skinned = Skinned { vertices, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans };
+        let extents = extents::Extents::new(&spans);
+        let mut skinned = Skinned { extents, vertices, indices, draws, joints, applied: vec![0.0; morphs.len()], stamps: vec![0; touched.len()], morphs, touched, stamp: 0, spans };
         skinned.morph(&self.rest().weights);
+        // Read here, where the figure is prepared, or the first frame that bounds it would.
+        skinned.extents.read(&skinned.vertices);
         Ok(skinned)
     }
 }
@@ -1665,21 +1668,9 @@ impl Skinned {
         }
     }
 
-    /// The bounds of `positions`, skinned across the cores: the frame loop bounds every vertex of the posed figure.
-    pub fn bounds(&self, palette: &[Mat4], hidden: &HashSet<usize>) -> (Vec3, Vec3) {
-        let mut visible = vec![true; self.vertices.len()];
-        for span in hidden.iter().filter_map(|node| self.spans.get(node)) {
-            visible[span.clone()].fill(false);
-        }
-        let empty = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
-        let chunk = self.vertices.len().div_ceil(std::thread::available_parallelism().map_or(1, |cores| cores.get())).max(4096);
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = self.vertices.chunks(chunk).zip(visible.chunks(chunk)).map(|(vertices, visible)| scope.spawn(move || vertices.iter().zip(visible).filter(|(_, visible)| **visible).fold(empty, |(low, high), (vertex, _)| {
-                let point = skin(vertex, palette);
-                (low.min(point), high.max(point))
-            }))).collect();
-            parts.into_iter().map(|part| part.join().expect("a bounding thread panicked")).fold(empty, |(low, high), (part_low, part_high)| (low.min(part_low), high.max(part_high)))
-        })
+    /// Bounds that hold all of `positions`, and little more, without skinning a vertex.
+    pub fn bounds(&mut self, palette: &[Mat4], hidden: &HashSet<usize>) -> (Vec3, Vec3) {
+        self.extents.of(&self.vertices, palette, hidden)
     }
 
     pub fn positions(&self, palette: &[Mat4], hidden: &HashSet<usize>) -> Vec<Vec3> {
@@ -1724,6 +1715,7 @@ impl Skinned {
                 }
             }
         }
+        self.extents.stale(&updated);
         updated
     }
 
@@ -2153,16 +2145,6 @@ pub mod tests {
     }
 
     #[test]
-    fn bounding_across_threads_bounds_what_positions_skins() {
-        let model = Model::parse(&figure(Version::One)).unwrap();
-        let skinned = model.skinned().unwrap();
-        let mut pose = model.rest();
-        pose.rotations[1] = Quat::from_rotation_z(0.7);
-        let palette = skinned.palette(&model.worlds(&pose), Mat4::from_translation(Vec3::new(0.3, -0.2, 1.0)));
-        assert_eq!(skinned.bounds(&palette, &HashSet::new()), bounds(&skinned.positions(&palette, &HashSet::new())));
-    }
-
-    #[test]
     fn the_rest_pose_skins_vertices_where_the_file_put_them() {
         let model = Model::parse(&figure(Version::One)).unwrap();
         let skinned = model.skinned().unwrap();
@@ -2486,6 +2468,7 @@ pub mod tests {
         let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(3));
         let indices = builder.indices(&[0, 1, 2]);
         let primitive = |material: usize| serde_json::json!({ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": material });
+        builder.set("scenes", serde_json::json!([{ "nodes": [0] }]));
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [primitive(0), primitive(1)] }]));
         builder.set("materials", Value::from([skin, hair].map(|color| serde_json::json!({ "pbrMetallicRoughness": { "baseColorFactor": color }, "extensions": { "VRMC_materials_mtoon": {} } }))));
@@ -2987,7 +2970,7 @@ pub mod tests {
     fn an_exporter_file_rests_as_its_evaluator_draws_it_standing() {
         let bytes = exporter_fixture();
         let (file, core) = Model::worn(&bytes).unwrap();
-        let mut core = core.unwrap().build().unwrap();
+        let mut core = core.unwrap();
         let standing = file.pose_spread(&file.standing(), 0.0);
         let (mut drawn, mut hidden) = (standing.clone(), HashSet::new());
         for _ in 0..crate::mover::SETTLE {

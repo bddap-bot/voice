@@ -129,8 +129,27 @@ pub fn morph_target(avatar: &avatar_core::Avatar, node: usize, name: &str) -> Op
     (target < avatar.gltf["meshes"][mesh]["primitives"][0]["targets"].as_array()?.len()).then_some((mesh, target))
 }
 
+/// The core's evaluator, moved between threads whole.
+struct Whole(Evaluator);
+
+// Safety: its counted references count only what it holds itself, and none is handed out.
+unsafe impl Send for Whole {}
+
+impl std::ops::Deref for Whole {
+    type Target = Evaluator;
+    fn deref(&self) -> &Evaluator {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Whole {
+    fn deref_mut(&mut self) -> &mut Evaluator {
+        &mut self.0
+    }
+}
+
 pub struct Evaluated {
-    evaluator: Evaluator,
+    evaluator: Whole,
     pub targets: Targets,
     /// The humanoid bones the overlay poses, parents first.
     posed: Vec<usize>,
@@ -175,27 +194,6 @@ impl Default for Inputs {
 
 /// Colours across a radial's bar, enough that each authored step of a stepped one shows.
 const SWATCHES: usize = 48;
-
-/// An exporter file read for wearing, everything but its evaluator, which holds what one thread alone may use: the
-/// figure is read aside and its evaluator built where it is drawn.
-pub struct Unbuilt {
-    avatar: avatar_core::Avatar,
-    styles: Vec<Style>,
-    humanoid: Vec<usize>,
-    strips: HashMap<String, Vec<[u8; 4]>>,
-}
-
-impl Unbuilt {
-    /// `styles` are the figure's materials, in record order; `humanoid` the nodes the overlay poses. Its menu's swatches are read here, from an evaluator of their own.
-    pub fn new(avatar: avatar_core::Avatar, styles: Vec<Style>, humanoid: Vec<usize>) -> Result<Unbuilt, String> {
-        let strips = swatches(&avatar, SWATCHES)?;
-        Ok(Unbuilt { avatar, styles, humanoid, strips })
-    }
-
-    pub fn build(self) -> Result<Evaluated, String> {
-        Ok(Evaluated { strips: self.strips, ..Evaluated::new(&self.avatar, self.styles, self.humanoid.into_iter())? })
-    }
-}
 
 impl crate::vrm::expressions::Parameters for Evaluated {
     fn get(&self, name: &str) -> f32 {
@@ -256,7 +254,7 @@ impl Evaluated {
             })
             .collect();
         let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
-        Ok(Evaluated { evaluator, targets, posed, lips, visemes, tips, bones, clear: Vec::new(), given: Vec::new(), defaults, strips: HashMap::new(), motion: Motion::default() })
+        Ok(Evaluated { evaluator: Whole(evaluator), targets, posed, lips, visemes, tips, bones, clear: Vec::new(), given: Vec::new(), defaults, strips: swatches(avatar, SWATCHES)?, motion: Motion::default() })
     }
 
     /// Sets every saved expression parameter as `remembered` keeps it, the rest at the file's value.
@@ -534,7 +532,7 @@ mod tests {
 
     fn worn(bytes: &[u8]) -> (Model, Option<Evaluated>) {
         let (model, worn) = Model::worn(bytes).unwrap();
-        (model, worn.map(|worn| worn.build().unwrap()))
+        (model, worn)
     }
 
     fn reference(bytes: &[u8]) -> Evaluated {
@@ -824,9 +822,8 @@ mod tests {
         let bytes = unity_fixture();
         let mut last = HashSet::new();
         for still_first in [false, true] {
-            let (model, unbuilt) = Model::worn(&bytes).unwrap();
-            let mut unbuilt = unbuilt.unwrap();
-            let avatar = &mut unbuilt.avatar.model;
+            let mut file = crate::vrm::core_avatar(&bytes).unwrap();
+            let avatar = &mut file.model;
             let reddens = |curve: &avatar_core::model::Curve| matches!(&curve.binding, Binding::MaterialProperty { property, .. } if property == "_Color.r");
             let curve = avatar.clips.iter().find_map(|clip| clip.curves.iter().find(|curve| reddens(curve)).cloned()).expect("the fixture's clips recolour a renderer");
             let Binding::MaterialProperty { node: body, .. } = curve.binding else { unreachable!() };
@@ -839,7 +836,12 @@ mod tests {
             for clip in avatar.clips.iter_mut().filter(|clip| clip.curves.iter().any(reddens)) {
                 clip.curves.insert(if still_first { 0 } else { clip.curves.len() }, still.clone());
             }
-            let mut live = unbuilt.build().unwrap();
+            let (model, whole) = worn(&bytes);
+            let moved = whole.unwrap().targets.styles;
+            let mut styles = vec![moved[0].1.clone(); file.model.materials.len()];
+            moved.into_iter().for_each(|(at, style)| styles[at] = style);
+            // Built from the edited record as it is: a file read has its shared materials parted.
+            let mut live = Evaluated::new(&file, styles, model.humanoid.iter().map(|(_, node)| node)).unwrap();
             for hue in [0.0, 0.5, 1.0] {
                 live.evaluator.set("Hue", hue);
                 for _ in 0..90 {

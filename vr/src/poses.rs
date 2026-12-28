@@ -66,7 +66,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut animator = Animator::new(clips, mover.model.own_expressions(), Random::from_seed(script.seed));
     let rows: Vec<f32> = read(rows)?.chunks_exact(4).map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap())).collect();
     let mut drawing = script.picture.as_ref().map(|picture| {
-        let mut renderer = Renderer::new(Rc::new(Gpu::new(None)?), [picture.size; 2], 1.0)?;
+        let renderer = Renderer::new(Rc::new(Gpu::new(None)?), [picture.size; 2], 1.0)?;
         let drawn = renderer.appearance(&mover.model, &mover.skinned)?;
         Ok::<_, String>((renderer, drawn, picture))
     }).transpose()?;

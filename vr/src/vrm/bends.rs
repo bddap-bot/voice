@@ -50,6 +50,7 @@ impl Bends {
             skinned.vertices[at as usize] = vertex;
             changed.push(at);
         }
+        skinned.extents.stale(&changed);
         changed.append(&mut skinned.morph(weights));
         let bends = &evaluator.output().plugs;
         if self.runs.iter().all(|run| bends[run.plug].is_none()) {
@@ -83,7 +84,9 @@ impl Bends {
                 vertex.position = into.transform_point3(place).into();
                 (vertex.joints, vertex.weights) = ([run.joint; 4], [1.0, 0.0, 0.0, 0.0]);
             }
+            let before = changed.len();
             changed.extend(run.straight.iter().map(|&(at, _)| at));
+            skinned.extents.stale(&changed[before..]);
         }
         changed
     }
@@ -118,8 +121,12 @@ mod tests {
             for vertex in &mut skinned.vertices[first..first + count] {
                 (vertex.joints, vertex.weights) = ([run.joint, other, 0, 0], [0.75, 0.25, 0.0, 0.0]);
             }
+            let every: Vec<u32> = (0..skinned.vertices.len() as u32).collect();
+            skinned.extents.stale(&every);
             let (straight, rest) = (skinned.vertices.clone(), model.rest());
             let worlds = model.worlds(&rest);
+            let unbent = skinned.palette(&worlds, Mat4::IDENTITY);
+            let stood = skinned.bounds(&unbent, &Default::default());
             evaluator.evaluate(&Input { dt: 1.0 / 60.0, root, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
             let changed = bends.morph(&mut skinned, &rest.weights, &evaluator, &worlds);
             let (plug, bend) = (&evaluator.plugs()[0], evaluator.output().plugs[0].as_ref().expect("the fixture's mesh bends"));
@@ -129,6 +136,9 @@ mod tests {
             let toward = |vertex: &Vertex, own: Vec3| {
                 (0..4).map(|at| Mat3::from_mat4(palette[vertex.joints[at] as usize]) * own * vertex.weights[at]).sum::<Vec3>().normalize()
             };
+            let (low, high) = crate::vrm::bounds(&skinned.positions(&palette, &Default::default()));
+            let (under, over) = skinned.bounds(&palette, &Default::default());
+            assert!((low - under).min_element() > -1e-4 && (over - high).min_element() > -1e-4, "bounds {under} {over} leave out the bent {low} {high}");
             let mut farthest = 0.0f32;
             for of in 0..count {
                 let (at, bent) = (first + of, plug.bent(bend, of).unwrap());
@@ -147,6 +157,7 @@ mod tests {
             let unstepped = Evaluator::new(&crate::vrm::core_avatar(bytes).unwrap()).unwrap();
             let changed = bends.morph(&mut skinned, &rest.weights, &unstepped, &worlds);
             assert!(skinned.vertices == straight && changed.len() == count, "and none bent stands as it was");
+            assert_eq!(skinned.bounds(&palette, &Default::default()), stood, "and so do its bounds");
         }
     }
 

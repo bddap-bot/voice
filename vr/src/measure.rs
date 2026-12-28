@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 use crate::relay::{Catalog, Relay, Token};
 use crate::render::{Renderer, PAGE_HEIGHT};
 use crate::vulkan::Gpu;
-use crate::{dressed, fetch_aside, preview, HEIGHT, QUAD};
+use crate::wardrobe::Wardrobe;
+use crate::{preview, HEIGHT, QUAD};
 
-/// Picks each appearance of the catalog the host started with, or of `--catalog <file>`, as the host's library does: fetched aside, then dressed on this thread as the frame loop dresses it.
-/// Prints one JSON line per pick: whether it was shown, the seconds from the pick to shown, how long the frame loop was held, and the error of one not shown;
+/// Picks each appearance of the catalog the host started with, or of `--catalog <file>`, as the host's library does.
+/// Prints one JSON line per pick: whether it was shown, the seconds from the pick to shown, the longest the frame loop was held, and the error of one not shown;
 /// and whether the catalog serves an exporter file for it and, for one shown, whether it was worn from that file.
 /// With `--previews` it runs the library's preview thread instead and prints when each image arrived.
 pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
@@ -38,27 +39,29 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    let mut renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
+    let renderer = Renderer::for_window(gpu, QUAD, HEIGHT / PAGE_HEIGHT)?;
+    let mut wardrobe = Wardrobe::new(renderer.tailor.clone());
+    let mut worn = None;
     for avatar in startup.avatars.iter().filter(|avatar| wanted(&avatar.id)) {
         let started = Instant::now();
         let (aside, aside_cache) = (token.clone(), cache.clone());
-        let fetched = fetch_aside(move || Relay::connect(&aside, &aside_cache), &avatar.id);
-        let mut waiting = Duration::ZERO;
-        let arrived = loop {
-            let polled = Instant::now();
-            match fetched.try_recv() {
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                arrived => break arrived.unwrap_or_else(|_| Err("its fetch ended without an answer".into())),
+        wardrobe.pick(0, &avatar.id, move || Relay::connect(&aside, &aside_cache));
+        let mut blocked = Duration::ZERO;
+        let shown = loop {
+            let turn = Instant::now();
+            let shown = wardrobe.arrived().map(|(_, arrived)| arrived.map(|puppet| {
+                let exporter = puppet.exporter;
+                if let Some(before) = worn.replace(puppet) {
+                    wardrobe.take_off(before);
+                }
+                exporter
+            }));
+            blocked = blocked.max(turn.elapsed());
+            if let Some(shown) = shown {
+                break shown;
             }
-            waiting += polled.elapsed();
             std::thread::sleep(Duration::from_millis(2));
         };
-        let dressing = Instant::now();
-        let shown = arrived.and_then(|fetched| {
-            let worn = fetched.exporter;
-            dressed(fetched, &avatar.id, &mut renderer, &Default::default()).map(|_| worn)
-        });
-        let blocked = dressing.elapsed() + waiting;
         let exporter = serde_json::json!({"served": avatar.exporter.is_some(), "worn": shown.as_ref().ok()});
         println!("{}", serde_json::json!({"id": avatar.id, "shown": shown.is_ok(), "exporter": exporter, "seconds": started.elapsed().as_secs_f64(), "blocked": blocked.as_secs_f64(), "error": shown.err()}));
     }

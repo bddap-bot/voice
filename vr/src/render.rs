@@ -4,13 +4,14 @@ use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_push, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, Push, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, Texels, ANISOTROPY, BASE, CUBES, LOOK_AT, MATCAPS, MATERIAL_STRIDE, OUTLINE_WIDTH, SHADE};
 pub use crate::drawing::{Lights, PAGE_HEIGHT};
 use crate::vrm::look::{Look, Map, MaterialData};
 use crate::vrm::particles::{Blend, Instance, Particles, MAX_PARTICLES};
 use crate::vrm::{Cull, Model, Skinned, Vertex};
-use crate::vulkan::{vk_error, Gpu};
+use crate::vulkan::{vk_error, Buffer, Device, Gpu};
 
 pub const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
@@ -25,7 +26,7 @@ pub const OFF_HEADSET_DENSITY: f32 = 2160.0 / (110.0 * std::f32::consts::PI / 18
 pub const NEAREST: f32 = 0.35;
 
 const BINDINGS: &str = include_str!("../shaders/avatar.vulkan.wgsl");
-static AVATAR_SHADER: std::sync::LazyLock<std::sync::Arc<Shader>> = std::sync::LazyLock::new(|| std::sync::Arc::new(Lights::PAGE.shader(BINDINGS)));
+static AVATAR_SHADER: std::sync::LazyLock<Arc<Shader>> = std::sync::LazyLock::new(|| Arc::new(Lights::PAGE.shader(BINDINGS)));
 static PARTICLE_SHADER: std::sync::LazyLock<Shader> = std::sync::LazyLock::new(|| particle_shader(include_str!("../shaders/particles.vulkan.wgsl")));
 
 fn spirv(shader: &Shader, stage: naga::ShaderStage, entry: &str, constants: &naga::back::PipelineConstants) -> Result<Vec<u32>, String> {
@@ -64,11 +65,28 @@ struct Texture {
     view: vk::ImageView,
 }
 
+struct Fence {
+    gpu: Arc<Device>,
+    fence: vk::Fence,
+}
+
+impl Fence {
+    fn wait(&self) -> Result<(), String> {
+        unsafe { self.gpu.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vk_error("vkWaitForFences"))
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        unsafe { self.gpu.device.destroy_fence(self.fence, None) };
+    }
+}
+
 struct Target {
     texture: Texture,
     framebuffer: vk::Framebuffer,
     commands: vk::CommandBuffer,
-    fence: vk::Fence,
+    fence: Arc<Fence>,
     frame: Buffer,
     set: vk::DescriptorSet,
     /// What `commands` were recorded to draw, as `Renderer::recording` lists it; empty when they must be recorded anew.
@@ -77,19 +95,16 @@ struct Target {
 
 /// Good until `RING - 1` more drawings are submitted: the one after reuses its target and fence.
 pub struct Drawing {
-    gpu: Rc<Gpu>,
-    fence: vk::Fence,
+    fence: Arc<Fence>,
     texture: openvr_sys::VRVulkanTextureData_t,
 }
 
 impl Drawing {
     pub fn drawn(self) -> Result<openvr_sys::VRVulkanTextureData_t, String> {
-        unsafe { self.gpu.device.wait_for_fences(&[self.fence], true, u64::MAX) }.map_err(vk_error("vkWaitForFences"))?;
+        self.fence.wait()?;
         Ok(self.texture)
     }
 }
-
-type Buffer = (vk::Buffer, vk::DeviceMemory, *mut u8);
 
 struct SetLayout {
     layout: vk::DescriptorSetLayout,
@@ -115,6 +130,19 @@ impl SetLayout {
     }
 }
 
+/// Makes appearances for a renderer to draw, on any thread.
+pub struct Tailor {
+    gpu: Arc<Device>,
+    maker: Maker,
+    set_layout: SetLayout,
+    pipelines: Mutex<HashMap<PipelineKey, vk::Pipeline>>,
+    sampler: vk::Sampler,
+    edge_sampler: vk::Sampler,
+    particle_set_layout: SetLayout,
+    particle_layout: vk::PipelineLayout,
+    particle_pipelines: Mutex<HashMap<Blend, vk::Pipeline>>,
+}
+
 pub struct Renderer {
     gpu: Rc<Gpu>,
     pub eye: [u32; 2],
@@ -123,16 +151,12 @@ pub struct Renderer {
     targets: Vec<Target>,
     depth: Texture,
     samples: Texture,
-    maker: Maker,
+    pub tailor: Arc<Tailor>,
     baker: Option<Baker>,
-    set_layout: SetLayout,
     frame_layout: SetLayout,
     frame_sets: vk::DescriptorPool,
-    pipelines: HashMap<PipelineKey, vk::Pipeline>,
     recording: Vec<u64>,
     recordings: usize,
-    sampler: vk::Sampler,
-    edge_sampler: vk::Sampler,
     pub outline_scale: f32,
     next: usize,
     last: Option<(usize, u32)>,
@@ -142,9 +166,6 @@ pub struct Renderer {
     pub density: Density,
     /// How long the GPU took over the last drawing it finished.
     pub drawing: Option<std::time::Duration>,
-    particle_set_layout: SetLayout,
-    particle_layout: vk::PipelineLayout,
-    particle_pipelines: HashMap<Blend, vk::Pipeline>,
 }
 
 /// The ratio between neighbouring densities. A window's texels move in whole steps, because each change of them
@@ -255,7 +276,7 @@ impl Density {
 }
 
 pub struct Appearance {
-    gpu: Rc<Gpu>,
+    gpu: Arc<Device>,
     /// Distinct for every appearance made, so that a target's kept commands never pass for another's whose buffers
     /// took the freed handles of the first.
     id: u64,
@@ -278,16 +299,17 @@ pub struct Appearance {
     baked: u64,
     arrivals: (std::sync::mpsc::Sender<(usize, Bake)>, std::sync::mpsc::Receiver<(usize, Bake)>),
     /// How often each material's numbers have changed.
-    moves: std::sync::Arc<[AtomicU32]>,
+    moves: Arc<[AtomicU32]>,
     /// AudioLink's texture, read by texel alone, so a buffer stands in for it, then whether a world sends it.
     audio_link: Buffer,
     /// The fence of the last frame drawn from these buffers, which `update` waits on before it rewrites them.
-    drawing: std::cell::Cell<Option<vk::Fence>>,
+    drawing: std::cell::Cell<Option<Arc<Fence>>>,
     particles: Option<ParticleBuffers>,
 }
 
 struct ParticleBuffers {
-    gpu: Rc<Gpu>,
+    gpu: Arc<Device>,
+    pipelines: HashMap<Blend, vk::Pipeline>,
     vertices: Buffer,
     indices: Buffer,
     instances: Buffer,
@@ -313,9 +335,9 @@ impl Drop for ParticleBuffers {
     }
 }
 
-fn upload(gpu: &Gpu, bytes: &[u8], usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
+fn upload(gpu: &Device, bytes: &[u8], usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
     let buffer = gpu.host_buffer(bytes.len() as u64, usage)?;
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.2, bytes.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.2.0, bytes.len()) };
     Ok(buffer)
 }
 
@@ -355,7 +377,7 @@ struct Maker {
     device: ash::Device,
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
-    shader: std::sync::Arc<Shader>,
+    shader: Arc<Shader>,
 }
 
 impl Maker {
@@ -483,14 +505,14 @@ impl Order {
 /// The thread that bakes materials, in the order they are asked for.
 struct Baker {
     orders: Option<std::sync::mpsc::Sender<Order>>,
-    ended: std::sync::Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Baker {
     fn new(maker: Maker) -> Baker {
         let (orders, taken) = std::sync::mpsc::channel::<Order>();
-        let ended = std::sync::Arc::new(AtomicBool::new(false));
+        let ended = Arc::new(AtomicBool::new(false));
         let over = ended.clone();
         let thread = std::thread::spawn(move || {
             for order in taken {
@@ -513,6 +535,178 @@ impl Drop for Baker {
         self.ended.store(true, Relaxed);
         self.orders = None;
         let _ = self.thread.take().unwrap().join();
+    }
+}
+
+impl Tailor {
+    /// Holds up whoever makes an appearance.
+    #[cfg(test)]
+    pub fn busy(&self) -> impl Drop + '_ {
+        self.pipelines.lock().unwrap()
+    }
+
+    pub fn appearance(&self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
+        let scene = Scene::new(model, skinned);
+        let pipelines = self.pipelines(&scene.keys)?;
+
+        let gpu = &self.gpu;
+        let device = &gpu.device;
+        let set_count = model.materials.len() as u32;
+        let descriptors = self.set_layout.pool(device, set_count)?;
+        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut appearance = Appearance {
+            id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            gpu: gpu.clone(),
+            descriptors,
+            textures: Vec::new(),
+            vertices: upload(gpu, bytes_of(&skinned.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?,
+            indices: upload(gpu, bytes_of(&skinned.indices), vk::BufferUsageFlags::INDEX_BUFFER)?,
+            palette: gpu.host_buffer((scene.palette.len().max(1) * std::mem::size_of::<Mat4>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            materials: upload(gpu, &scene.uniforms(), vk::BufferUsageFlags::UNIFORM_BUFFER)?,
+            pipelines,
+            sets: Vec::new(),
+            rematerialed: Vec::new(),
+            bakes: scene.data.iter().map(|_| None).collect(),
+            fits: vec![false; scene.data.len()],
+            still: vec![0; scene.data.len()],
+            baked: 0,
+            arrivals: std::sync::mpsc::channel(),
+            moves: scene.data.iter().map(|_| AtomicU32::new(0)).collect(),
+            scene,
+            audio_link: upload(gpu, &[0; (avatar_core::audio_link::TEXELS + 1) * 4], vk::BufferUsageFlags::STORAGE_BUFFER)?,
+            drawing: Default::default(),
+            particles: None,
+        };
+        for picture in pictures(model)? {
+            appearance.textures.push(texture(gpu, &picture)?);
+        }
+        let layouts = vec![self.set_layout.layout; model.materials.len()];
+        let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
+        for (at, (material, &set)) in model.materials.iter().zip(&sets).enumerate() {
+            let views: Vec<(u32, [vk::DescriptorImageInfo; 1])> = textures(model, material).into_iter().map(|(binding, picture)| (binding, [vk::DescriptorImageInfo::default().image_view(appearance.textures[picture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])).collect();
+            let [sampler, edge_sampler] = [self.sampler, self.edge_sampler].map(|sampler| [vk::DescriptorImageInfo::default().sampler(sampler)]);
+            let [palette, audio_link] = [&appearance.palette, &appearance.audio_link].map(|buffer| [vk::DescriptorBufferInfo::default().buffer(buffer.0).range(vk::WHOLE_SIZE)]);
+            let [numbers, look] = [(0, std::mem::size_of::<MaterialData>()), (LOOK_AT, std::mem::size_of::<Look>())].map(|(from, size)| [vk::DescriptorBufferInfo::default().buffer(appearance.materials.0).offset((MATERIAL_STRIDE * at + from) as u64).range(size as u64)]);
+            let to = |binding: u32, kind: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(kind);
+            let mut writes = vec![
+                to(2, vk::DescriptorType::SAMPLER).image_info(&sampler),
+                to(4, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&palette),
+                to(5, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&numbers),
+                to(6, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&look),
+                to(7, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
+                to(10, vk::DescriptorType::SAMPLER).image_info(&edge_sampler),
+            ];
+            writes.extend(views.iter().map(|(binding, view)| to(*binding, vk::DescriptorType::SAMPLED_IMAGE).image_info(view)));
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+        appearance.sets = sets;
+        if !model.particles.systems.is_empty() {
+            let blends: Vec<Blend> = model.particles.systems.iter().flat_map(|system| system.choices.iter().map(|choice| choice.material.blend)).collect();
+            let pipelines = self.particle_pipelines(&blends)?;
+            appearance.particles = Some(self.particle_buffers(&model.particles, pipelines, &mut appearance.textures)?);
+        }
+        Ok(appearance)
+    }
+
+    fn particle_buffers(&self, definition: &crate::vrm::particles::Definition, pipelines: HashMap<Blend, vk::Pipeline>, textures: &mut Vec<Texture>) -> Result<ParticleBuffers, String> {
+        let gpu = &self.gpu;
+        let device = &gpu.device;
+        let ParticleMeshes { vertices, indices, draws } = ParticleMeshes::new(definition);
+        let first_texture = textures.len();
+        textures.push(texture(gpu, &Picture::white())?);
+        for image in &definition.images {
+            textures.push(texture(gpu, &Picture::of(image, Texels::Srgb))?);
+        }
+        let set_count = 1 + definition.images.len() as u32;
+        let none = (vk::Buffer::null(), vk::DeviceMemory::null(), crate::vulkan::Mapped(std::ptr::null_mut()));
+        let mut buffers = ParticleBuffers { gpu: gpu.clone(), pipelines, vertices: none, indices: none, instances: none, systems: none, descriptors: vk::DescriptorPool::null(), sets: Vec::new(), draws, shown: Vec::new(), space: Mat4::IDENTITY };
+        buffers.vertices = upload(gpu, bytes_of(&vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        buffers.indices = upload(gpu, bytes_of(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
+        buffers.instances = gpu.host_buffer((MAX_PARTICLES * std::mem::size_of::<Instance>()) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        buffers.systems = gpu.host_buffer((definition.systems.len() * std::mem::size_of::<SystemData>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        buffers.descriptors = self.particle_set_layout.pool(device, set_count)?;
+        let layouts = vec![self.particle_set_layout.layout; set_count as usize];
+        buffers.sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(buffers.descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
+        for (at, &set) in buffers.sets.iter().enumerate() {
+            let systems = [vk::DescriptorBufferInfo::default().buffer(buffers.systems.0).range(vk::WHOLE_SIZE)];
+            let image = [vk::DescriptorImageInfo::default().image_view(textures[first_texture + at].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
+            let writes = [
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&systems),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
+            ];
+            unsafe { device.update_descriptor_sets(&writes, &[]) };
+        }
+        Ok(buffers)
+    }
+
+    /// The pipeline of each of `blends`; each not yet made is kept as it is made, so it is freed whatever fails after.
+    fn particle_pipelines(&self, blends: &[Blend]) -> Result<HashMap<Blend, vk::Pipeline>, String> {
+        let mut made = self.particle_pipelines.lock().unwrap();
+        if blends.iter().all(|blend| made.contains_key(blend)) {
+            return Ok(made.clone());
+        }
+        let gpu = &self.gpu;
+        let no_constants = naga::back::PipelineConstants::default();
+        let (vertex, fragment) = (Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Vertex, "vertex", &no_constants)?)?, Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Fragment, "fragment", &no_constants)?)?);
+        let bindings = [
+            vk::VertexInputBindingDescription::default().binding(0).stride(20).input_rate(vk::VertexInputRate::VERTEX),
+            vk::VertexInputBindingDescription::default().binding(1).stride(std::mem::size_of::<Instance>() as u32).input_rate(vk::VertexInputRate::INSTANCE),
+        ];
+        let mut attributes = vec![
+            vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
+            vk::VertexInputAttributeDescription::default().location(1).binding(0).format(vk::Format::R32G32_SFLOAT).offset(12),
+        ];
+        attributes.extend((0..5).map(|at| vk::VertexInputAttributeDescription::default().location(2 + at).binding(1).format(vk::Format::R32G32B32A32_SFLOAT).offset(16 * at)));
+        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
+        let stages = [
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex.module).name(c"vertex"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment.module).name(c"fragment"),
+        ];
+        for &blend in blends {
+            if made.contains_key(&blend) {
+                continue;
+            }
+            let attachment = [blending(particle_blends(blend))];
+            let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
+            let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(blend.solid()).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+            let pipeline = self.maker.pipeline(self.particle_layout, &stages, &input, &raster, &depth, &color)?;
+            made.insert(blend, pipeline);
+        }
+        Ok(made.clone())
+    }
+
+    /// The pipeline of each of `keys`; each not yet made is kept as it is made, so it is freed whatever fails after.
+    fn pipelines(&self, keys: &[PipelineKey]) -> Result<Vec<vk::Pipeline>, String> {
+        let mut made = self.pipelines.lock().unwrap();
+        let mut modules = HashMap::new();
+        for &key in keys {
+            if let std::collections::hash_map::Entry::Vacant(unmade) = made.entry(key) {
+                unmade.insert(self.maker.figure(key, &self.maker.shader, &mut modules)?);
+            }
+        }
+        Ok(keys.iter().map(|key| made[key]).collect())
+    }
+}
+
+impl Drop for Tailor {
+    fn drop(&mut self) {
+        let device = &self.gpu.device;
+        unsafe {
+            let (figures, particles) = (self.pipelines.get_mut().unwrap_or_else(PoisonError::into_inner), self.particle_pipelines.get_mut().unwrap_or_else(PoisonError::into_inner));
+            for &pipeline in figures.values().chain(particles.values()) {
+                device.destroy_pipeline(pipeline, None);
+            }
+            device.destroy_pipeline_layout(self.particle_layout, None);
+            device.destroy_descriptor_set_layout(self.particle_set_layout.layout, None);
+            device.destroy_sampler(self.sampler, None);
+            device.destroy_sampler(self.edge_sampler, None);
+            device.destroy_pipeline_layout(self.maker.layout, None);
+            device.destroy_descriptor_set_layout(self.set_layout.layout, None);
+            device.destroy_render_pass(self.maker.render_pass, None);
+        }
     }
 }
 
@@ -558,10 +752,10 @@ impl Renderer {
     }
 
     pub fn with_lights(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, lights: Lights) -> Result<Renderer, String> {
-        Renderer::shaded(gpu, eye, outline_scale, std::sync::Arc::new(lights.shader(BINDINGS)))
+        Renderer::shaded(gpu, eye, outline_scale, Arc::new(lights.shader(BINDINGS)))
     }
 
-    fn shaded(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, shader: std::sync::Arc<Shader>) -> Result<Renderer, String> {
+    fn shaded(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, shader: Arc<Shader>) -> Result<Renderer, String> {
         let device = &gpu.device;
         let attachments = [
             vk::AttachmentDescription::default()
@@ -637,6 +831,17 @@ impl Renderer {
         let particle_push = [vk::PushConstantRange::default().stage_flags(both).size(std::mem::size_of::<ParticlePush>() as u32)];
         let particle_layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&particle_set_layouts).push_constant_ranges(&particle_push), None) }.map_err(vk_error("vkCreatePipelineLayout"))?;
         let maker = Maker { device: device.clone(), render_pass, layout, shader };
+        let tailor = Arc::new(Tailor {
+            gpu: gpu.shared.clone(),
+            maker,
+            set_layout,
+            pipelines: Default::default(),
+            sampler,
+            edge_sampler,
+            particle_set_layout,
+            particle_layout,
+            particle_pipelines: Default::default(),
+        });
         let mut renderer = Renderer {
             depth: null_texture(),
             samples: null_texture(),
@@ -644,16 +849,12 @@ impl Renderer {
             eye,
             made: eye,
             targets: Vec::new(),
-            maker,
+            tailor,
             baker: None,
-            set_layout,
             frame_layout,
             frame_sets,
-            pipelines: HashMap::new(),
             recording: Vec::new(),
             recordings: 0,
-            sampler,
-            edge_sampler,
             outline_scale,
             next: 0,
             last: None,
@@ -661,9 +862,6 @@ impl Renderer {
             timed: [false; RING],
             density: Density::new(eye[0].min(eye[1])),
             drawing: None,
-            particle_set_layout,
-            particle_layout,
-            particle_pipelines: HashMap::new(),
         };
         if renderer.gpu.timestamp.is_some() {
             renderer.timestamps = Some(unsafe { renderer.gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * RING as u32), None) }.map_err(vk_error("vkCreateQueryPool"))?);
@@ -677,6 +875,7 @@ impl Renderer {
         for _ in 0..RING {
             let commands = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.gpu.pool).command_buffer_count(1)) }.map_err(vk_error("vkAllocateCommandBuffers"))?[0];
             let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None) }.map_err(vk_error("vkCreateFence"))?;
+            let fence = Arc::new(Fence { gpu: self.gpu.shared.clone(), fence });
             let frame = self.gpu.host_buffer(std::mem::size_of::<Frame>() as u64, vk::BufferUsageFlags::UNIFORM_BUFFER)?;
             let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.frame_sets).set_layouts(&[self.frame_layout.layout])) }.map_err(vk_error("vkAllocateDescriptorSets"))?[0];
             let info = [vk::DescriptorBufferInfo::default().buffer(frame.0).range(vk::WHOLE_SIZE)];
@@ -695,8 +894,8 @@ impl Renderer {
     /// Frees every image the targets draw into, once the GPU is idle; their fences and command buffers stay.
     fn release_images(&mut self) {
         let device = &self.gpu.device;
+        self.gpu.idle();
         unsafe {
-            let _ = device.device_wait_idle();
             for target in &mut self.targets {
                 target.recorded.clear();
                 device.destroy_framebuffer(std::mem::replace(&mut target.framebuffer, vk::Framebuffer::null()), None);
@@ -731,150 +930,8 @@ impl Renderer {
         Ok(())
     }
 
-    pub fn appearance(&mut self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
-        let scene = Scene::new(model, skinned);
-        self.pipelines(&scene.keys)?;
-
-        let gpu = &self.gpu;
-        let device = &gpu.device;
-        let set_count = model.materials.len() as u32;
-        let descriptors = self.set_layout.pool(device, set_count)?;
-        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let mut appearance = Appearance {
-            id: MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            gpu: gpu.clone(),
-            descriptors,
-            textures: Vec::new(),
-            vertices: upload(gpu, bytes_of(&skinned.vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?,
-            indices: upload(gpu, bytes_of(&skinned.indices), vk::BufferUsageFlags::INDEX_BUFFER)?,
-            palette: gpu.host_buffer((scene.palette.len().max(1) * std::mem::size_of::<Mat4>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            materials: upload(gpu, &scene.uniforms(), vk::BufferUsageFlags::UNIFORM_BUFFER)?,
-            pipelines: scene.keys.iter().map(|key| self.pipelines[key]).collect(),
-            sets: Vec::new(),
-            rematerialed: Vec::new(),
-            bakes: scene.data.iter().map(|_| None).collect(),
-            fits: vec![false; scene.data.len()],
-            still: vec![0; scene.data.len()],
-            baked: 0,
-            arrivals: std::sync::mpsc::channel(),
-            moves: scene.data.iter().map(|_| AtomicU32::new(0)).collect(),
-            scene,
-            audio_link: upload(gpu, &[0; (avatar_core::audio_link::TEXELS + 1) * 4], vk::BufferUsageFlags::STORAGE_BUFFER)?,
-            drawing: Default::default(),
-            particles: None,
-        };
-        for picture in pictures(model)? {
-            appearance.textures.push(texture(gpu, &picture)?);
-        }
-        let layouts = vec![self.set_layout.layout; model.materials.len()];
-        let sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
-        for (at, (material, &set)) in model.materials.iter().zip(&sets).enumerate() {
-            let views: Vec<(u32, [vk::DescriptorImageInfo; 1])> = textures(model, material).into_iter().map(|(binding, picture)| (binding, [vk::DescriptorImageInfo::default().image_view(appearance.textures[picture].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)])).collect();
-            let [sampler, edge_sampler] = [self.sampler, self.edge_sampler].map(|sampler| [vk::DescriptorImageInfo::default().sampler(sampler)]);
-            let [palette, audio_link] = [&appearance.palette, &appearance.audio_link].map(|buffer| [vk::DescriptorBufferInfo::default().buffer(buffer.0).range(vk::WHOLE_SIZE)]);
-            let [numbers, look] = [(0, std::mem::size_of::<MaterialData>()), (LOOK_AT, std::mem::size_of::<Look>())].map(|(from, size)| [vk::DescriptorBufferInfo::default().buffer(appearance.materials.0).offset((MATERIAL_STRIDE * at + from) as u64).range(size as u64)]);
-            let to = |binding: u32, kind: vk::DescriptorType| vk::WriteDescriptorSet::default().dst_set(set).dst_binding(binding).descriptor_type(kind);
-            let mut writes = vec![
-                to(2, vk::DescriptorType::SAMPLER).image_info(&sampler),
-                to(4, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&palette),
-                to(5, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&numbers),
-                to(6, vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&look),
-                to(7, vk::DescriptorType::STORAGE_BUFFER).buffer_info(&audio_link),
-                to(10, vk::DescriptorType::SAMPLER).image_info(&edge_sampler),
-            ];
-            writes.extend(views.iter().map(|(binding, view)| to(*binding, vk::DescriptorType::SAMPLED_IMAGE).image_info(view)));
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
-        appearance.sets = sets;
-        if !model.particles.systems.is_empty() {
-            let blends: Vec<Blend> = model.particles.systems.iter().flat_map(|system| system.choices.iter().map(|choice| choice.material.blend)).filter(|blend| !self.particle_pipelines.contains_key(blend)).collect();
-            self.particle_pipelines(&blends)?;
-            appearance.particles = Some(self.particle_buffers(&model.particles, &mut appearance.textures)?);
-        }
-        Ok(appearance)
-    }
-
-    fn particle_buffers(&self, definition: &crate::vrm::particles::Definition, textures: &mut Vec<Texture>) -> Result<ParticleBuffers, String> {
-        let gpu = &self.gpu;
-        let device = &gpu.device;
-        let ParticleMeshes { vertices, indices, draws } = ParticleMeshes::new(definition);
-        let first_texture = textures.len();
-        textures.push(texture(gpu, &Picture::white())?);
-        for image in &definition.images {
-            textures.push(texture(gpu, &Picture::of(image, Texels::Srgb))?);
-        }
-        let set_count = 1 + definition.images.len() as u32;
-        let none = (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut());
-        let mut buffers = ParticleBuffers { gpu: gpu.clone(), vertices: none, indices: none, instances: none, systems: none, descriptors: vk::DescriptorPool::null(), sets: Vec::new(), draws, shown: Vec::new(), space: Mat4::IDENTITY };
-        buffers.vertices = upload(gpu, bytes_of(&vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        buffers.indices = upload(gpu, bytes_of(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
-        buffers.instances = gpu.host_buffer((MAX_PARTICLES * std::mem::size_of::<Instance>()) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        buffers.systems = gpu.host_buffer((definition.systems.len() * std::mem::size_of::<SystemData>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        buffers.descriptors = self.particle_set_layout.pool(device, set_count)?;
-        let layouts = vec![self.particle_set_layout.layout; set_count as usize];
-        buffers.sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(buffers.descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
-        for (at, &set) in buffers.sets.iter().enumerate() {
-            let systems = [vk::DescriptorBufferInfo::default().buffer(buffers.systems.0).range(vk::WHOLE_SIZE)];
-            let image = [vk::DescriptorImageInfo::default().image_view(textures[first_texture + at].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
-            let writes = [
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&systems),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
-            ];
-            unsafe { device.update_descriptor_sets(&writes, &[]) };
-        }
-        Ok(buffers)
-    }
-
-    /// Makes a pipeline for each blend of `blends` not yet made, keeping each as it is made so the renderer frees it
-    /// whatever fails after.
-    fn particle_pipelines(&mut self, blends: &[Blend]) -> Result<(), String> {
-        if blends.is_empty() {
-            return Ok(());
-        }
-        let gpu = self.gpu.clone();
-        let no_constants = naga::back::PipelineConstants::default();
-        let (vertex, fragment) = (Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Vertex, "vertex", &no_constants)?)?, Module::new(&gpu.device, &spirv(&PARTICLE_SHADER, naga::ShaderStage::Fragment, "fragment", &no_constants)?)?);
-        let bindings = [
-            vk::VertexInputBindingDescription::default().binding(0).stride(20).input_rate(vk::VertexInputRate::VERTEX),
-            vk::VertexInputBindingDescription::default().binding(1).stride(std::mem::size_of::<Instance>() as u32).input_rate(vk::VertexInputRate::INSTANCE),
-        ];
-        let mut attributes = vec![
-            vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32B32_SFLOAT).offset(0),
-            vk::VertexInputAttributeDescription::default().location(1).binding(0).format(vk::Format::R32G32_SFLOAT).offset(12),
-        ];
-        attributes.extend((0..5).map(|at| vk::VertexInputAttributeDescription::default().location(2 + at).binding(1).format(vk::Format::R32G32B32A32_SFLOAT).offset(16 * at)));
-        let input = vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(vk::CullModeFlags::NONE).line_width(1.0);
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vertex.module).name(c"vertex"),
-            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fragment.module).name(c"fragment"),
-        ];
-        for &blend in blends {
-            if self.particle_pipelines.contains_key(&blend) {
-                continue;
-            }
-            let attachment = [blending(particle_blends(blend))];
-            let color = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
-            let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(blend.solid()).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
-            let pipeline = self.maker.pipeline(self.particle_layout, &stages, &input, &raster, &depth, &color)?;
-            self.particle_pipelines.insert(blend, pipeline);
-        }
-        Ok(())
-    }
-
-    /// Makes a pipeline for each key of `keys` not yet made, keeping each as it is made so the renderer frees it
-    /// whatever fails after.
-    fn pipelines(&mut self, keys: &[PipelineKey]) -> Result<(), String> {
-        let maker = self.maker.clone();
-        let mut modules = HashMap::new();
-        for &key in keys {
-            if !self.pipelines.contains_key(&key) {
-                self.pipelines.insert(key, maker.figure(key, &maker.shader, &mut modules)?);
-            }
-        }
-        Ok(())
+    pub fn appearance(&self, model: &Model, skinned: &Skinned) -> Result<Appearance, String> {
+        self.tailor.appearance(model, skinned)
     }
 
     /// Draws each material whose numbers have stood still for `STILL` calls by pipelines of its own that
@@ -895,7 +952,7 @@ impl Renderer {
         for material in 0..appearance.still.len() {
             appearance.still[material] = appearance.still[material].saturating_add(1);
             if appearance.still[material] == STILL && !appearance.fits[material] {
-                let baker = self.baker.get_or_insert_with(|| Baker::new(self.maker.clone()));
+                let baker = self.baker.get_or_insert_with(|| Baker::new(self.tailor.maker.clone()));
                 baker.ask(appearance.order(material));
             }
         }
@@ -922,7 +979,7 @@ impl Renderer {
     fn images(&self) -> Result<(Texture, vk::Framebuffer), String> {
         let texture = self.attachment(FORMAT, vk::SampleCountFlags::TYPE_1, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR)?;
         let views = [self.samples.view, self.depth.view, texture.view];
-        match unsafe { self.gpu.device.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.maker.render_pass).attachments(&views).width(self.eye[0] * 2).height(self.eye[1]).layers(1), None) } {
+        match unsafe { self.gpu.device.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.tailor.maker.render_pass).attachments(&views).width(self.eye[0] * 2).height(self.eye[1]).layers(1), None) } {
             Ok(framebuffer) => Ok((texture, framebuffer)),
             Err(error) => {
                 destroy(&self.gpu, &texture);
@@ -951,15 +1008,13 @@ impl Renderer {
         if eye != self.eye {
             self.resize(eye)?;
         }
-        let device = &self.gpu.device;
-        let target = &self.targets[self.next];
-        unsafe { device.wait_for_fences(&[target.fence], true, u64::MAX) }.map_err(vk_error("vkWaitForFences"))?;
+        self.targets[self.next].fence.wait()?;
         self.time_drawing(self.next)?;
         let [width, height] = self.eye;
         assert!(texels <= width && texels <= height, "{texels} texels per eye overflow the {width}x{height} target");
         let frame = appearance.scene.frame(eyes, space, self.outline_scale);
         let target = &mut self.targets[self.next];
-        unsafe { (target.frame.2 as *mut Frame).write(frame) };
+        unsafe { (target.frame.2.0 as *mut Frame).write(frame) };
         // Particles are drawn from push constants that change every frame, so a figure showing any records anew.
         let particles = appearance.particles.as_ref().is_some_and(|particles| !particles.shown.is_empty());
         let camera = eyes.iter().flatten().map(|&projection| camera(projection * space)).sum::<Vec3>() / eyes.iter().flatten().count().max(1) as f32;
@@ -979,16 +1034,13 @@ impl Renderer {
         }
         let device = &self.gpu.device;
         let target = &self.targets[self.next];
-        unsafe {
-            let buffers = [target.commands];
-            device.reset_fences(&[target.fence]).map_err(vk_error("vkResetFences"))?;
-            device.queue_submit(self.gpu.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], target.fence).map_err(vk_error("vkQueueSubmit"))?;
-        }
-        appearance.drawing.set(Some(target.fence));
+        unsafe { device.reset_fences(&[target.fence.fence]) }.map_err(vk_error("vkResetFences"))?;
+        self.gpu.submit(target.commands, target.fence.fence)?;
+        appearance.drawing.set(Some(target.fence.clone()));
         self.timed[self.next] = self.timestamps.is_some();
         self.last = Some((self.next, texels));
         self.next = (self.next + 1) % RING;
-        Ok(Drawing { gpu: self.gpu.clone(), fence: target.fence, texture: self.gpu.texture_data(target.texture.image, width * 2, height, FORMAT) })
+        Ok(Drawing { fence: target.fence.clone(), texture: self.gpu.texture_data(target.texture.image, width * 2, height, FORMAT) })
     }
 
     fn record(&mut self, appearance: &Appearance, draws: &[(&DrawCall, vk::Pipeline)], eyes: [Option<Mat4>; 2], space: Mat4, texels: u32) -> Result<(), String> {
@@ -1005,7 +1057,7 @@ impl Renderer {
             }
             device.cmd_begin_render_pass(
                 target.commands,
-                &vk::RenderPassBeginInfo::default().render_pass(self.maker.render_pass).framebuffer(target.framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: texels * 2, height: texels } }).clear_values(&clear),
+                &vk::RenderPassBeginInfo::default().render_pass(self.tailor.maker.render_pass).framebuffer(target.framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: texels * 2, height: texels } }).clear_values(&clear),
                 vk::SubpassContents::INLINE,
             );
             {
@@ -1020,8 +1072,8 @@ impl Renderer {
                         let push = drawn.push(side as u32);
                         let bytes = std::slice::from_raw_parts(&push as *const Push as *const u8, std::mem::size_of::<Push>());
                         device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.maker.layout, 0, &[appearance.sets[drawn.material], target.set], &[]);
-                        device.cmd_push_constants(target.commands, self.maker.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.tailor.maker.layout, 0, &[appearance.sets[drawn.material], target.set], &[]);
+                        device.cmd_push_constants(target.commands, self.tailor.maker.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                         device.cmd_draw_indexed(target.commands, drawn.count, 1, drawn.first, 0, 0);
                     }
                     let Some(particles) = &appearance.particles else { continue };
@@ -1032,9 +1084,9 @@ impl Renderer {
                         let (first, count) = particles.draws[shown.system];
                         let push = particle_push(at, view_projection);
                         let bytes = std::slice::from_raw_parts(&push as *const ParticlePush as *const u8, std::mem::size_of::<ParticlePush>());
-                        device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_pipelines[&shown.blend]);
-                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_layout, 0, &[particles.sets[shown.image.map_or(0, |image| image + 1)]], &[]);
-                        device.cmd_push_constants(target.commands, self.particle_layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
+                        device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, particles.pipelines[&shown.blend]);
+                        device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.tailor.particle_layout, 0, &[particles.sets[shown.image.map_or(0, |image| image + 1)]], &[]);
+                        device.cmd_push_constants(target.commands, self.tailor.particle_layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                         device.cmd_draw_indexed(target.commands, count, shown.instances.len() as u32, first, 0, shown.instances.start);
                     }
                 }
@@ -1089,25 +1141,25 @@ fn blending(factors: Option<[avatar_core::model::BlendFactor; 4]>) -> vk::Pipeli
 }
 
 impl Appearance {
-    fn settled(&self) {
+    pub fn settled(&self) {
         if let Some(fence) = self.drawing.take() {
-            unsafe { self.gpu.device.wait_for_fences(&[fence], true, u64::MAX) }.expect("vkWaitForFences");
+            fence.wait().unwrap();
         }
     }
 
     pub fn update(&mut self, skinned: &Skinned, worlds: &[Mat4], placement: Mat4, changed: &[u32]) {
         self.settled();
         self.scene.place(skinned, worlds, placement);
-        unsafe { std::ptr::copy_nonoverlapping(self.scene.palette.as_ptr(), self.palette.2 as *mut Mat4, self.scene.palette.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(self.scene.palette.as_ptr(), self.palette.2.0 as *mut Mat4, self.scene.palette.len()) };
         for index in self.rematerialed.drain(..) {
             let (material, look) = self.scene.data[index];
             unsafe {
-                let place = self.materials.2.add(MATERIAL_STRIDE * index);
+                let place = self.materials.2.0.add(MATERIAL_STRIDE * index);
                 place.cast::<MaterialData>().write(material);
                 place.add(LOOK_AT).cast::<Look>().write(look);
             }
         }
-        let target = self.vertices.2 as *mut Vertex;
+        let target = self.vertices.2.0 as *mut Vertex;
         for &vertex in changed {
             unsafe { target.add(vertex as usize).write(skinned.vertices[vertex as usize]) };
         }
@@ -1119,7 +1171,7 @@ impl Appearance {
     /// sends none.
     pub fn hear(&mut self, texture: &[f32; avatar_core::audio_link::TEXELS]) {
         self.settled();
-        let texels = self.audio_link.2 as *mut f32;
+        let texels = self.audio_link.2.0 as *mut f32;
         unsafe {
             std::ptr::copy_nonoverlapping(texture.as_ptr(), texels, texture.len());
             texels.add(texture.len()).cast::<u32>().write(1);
@@ -1146,7 +1198,7 @@ impl Appearance {
 
     fn order(&self, material: usize) -> Order {
         let keys = self.scene.colouring(material).into_iter().map(|place| (place, self.scene.keys[place])).collect();
-        Order { material, data: self.scene.data[material], keys, to: self.arrivals.0.clone(), moves: (std::sync::Arc::downgrade(&self.moves), self.moves[material].load(Relaxed)) }
+        Order { material, data: self.scene.data[material], keys, to: self.arrivals.0.clone(), moves: (Arc::downgrade(&self.moves), self.moves[material].load(Relaxed)) }
     }
 
     /// Writes the particles the next frame draws; `skin` places the figure as the palette's placement does.
@@ -1156,14 +1208,14 @@ impl Appearance {
         buffers.shown = particle_systems(particles);
         buffers.space = skin;
         assert!(particles.instances.len() <= MAX_PARTICLES);
-        unsafe { std::ptr::copy_nonoverlapping(particles.instances.as_ptr(), buffers.instances.2 as *mut Instance, particles.instances.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(particles.instances.as_ptr(), buffers.instances.2.0 as *mut Instance, particles.instances.len()) };
         for (at, shown) in buffers.shown.iter().enumerate() {
-            unsafe { (buffers.systems.2 as *mut SystemData).add(at).write(shown.data) };
+            unsafe { (buffers.systems.2.0 as *mut SystemData).add(at).write(shown.data) };
         }
     }
 }
 
-fn destroy(gpu: &Gpu, texture: &Texture) {
+fn destroy(gpu: &Device, texture: &Texture) {
     if texture.image == vk::Image::null() {
         return;
     }
@@ -1176,7 +1228,7 @@ fn destroy(gpu: &Gpu, texture: &Texture) {
 
 impl Drop for Appearance {
     fn drop(&mut self) {
-        let _ = unsafe { self.gpu.device.device_wait_idle() };
+        self.settled();
         // Their pipelines go while the device is sure to be there.
         self.bakes.clear();
         while self.arrivals.1.try_recv().is_ok() {}
@@ -1200,7 +1252,6 @@ impl Drop for Renderer {
         let device = &self.gpu.device;
         unsafe {
             for target in &self.targets {
-                device.destroy_fence(target.fence, None);
                 device.free_command_buffers(self.gpu.pool, &[target.commands]);
                 self.gpu.free_buffer(target.frame);
             }
@@ -1209,16 +1260,6 @@ impl Drop for Renderer {
             if let Some(pool) = self.timestamps {
                 device.destroy_query_pool(pool, None);
             }
-            for &pipeline in self.pipelines.values().chain(self.particle_pipelines.values()) {
-                device.destroy_pipeline(pipeline, None);
-            }
-            device.destroy_pipeline_layout(self.particle_layout, None);
-            device.destroy_descriptor_set_layout(self.particle_set_layout.layout, None);
-            device.destroy_sampler(self.sampler, None);
-            device.destroy_sampler(self.edge_sampler, None);
-            device.destroy_pipeline_layout(self.maker.layout, None);
-            device.destroy_descriptor_set_layout(self.set_layout.layout, None);
-            device.destroy_render_pass(self.maker.render_pass, None);
         }
     }
 }
@@ -1227,7 +1268,7 @@ fn null_texture() -> Texture {
     Texture { image: vk::Image::null(), memory: vk::DeviceMemory::null(), view: vk::ImageView::null() }
 }
 
-fn texture(gpu: &Gpu, &Picture { width, height, layers, kind, array, ref texels }: &Picture) -> Result<Texture, String> {
+fn texture(gpu: &Device, &Picture { width, height, layers, kind, array, ref texels }: &Picture) -> Result<Texture, String> {
     let format = match kind {
         Texels::Srgb => FORMAT,
         Texels::Linear => vk::Format::R8G8B8A8_UNORM,
@@ -1250,7 +1291,7 @@ fn texture(gpu: &Gpu, &Picture { width, height, layers, kind, array, ref texels 
             .initial_layout(vk::ImageLayout::UNDEFINED),
     )?;
     let staging = gpu.host_buffer(texels.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-    unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), staging.2, texels.len()) };
+    unsafe { std::ptr::copy_nonoverlapping(texels.as_ptr(), staging.2.0, texels.len()) };
     gpu.once(|commands| unsafe {
         let all = color_range(levels);
         device.cmd_pipeline_barrier(commands, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[barrier(image, all, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE)]);
@@ -1611,7 +1652,7 @@ mod tests {
         back: bool,
         seconds: f64,
         heard: Option<&'a [f32; avatar_core::audio_link::TEXELS]>,
-        shader: std::sync::Arc<Shader>,
+        shader: Arc<Shader>,
     }
 
     impl Default for View<'_> {
@@ -1696,7 +1737,7 @@ mod tests {
             }
             let mut read = |appearance: &Appearance| {
                 renderer.render(appearance, [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Mat4::IDENTITY, 32).unwrap();
-                (renderer.read().unwrap(), renderer.maker.clone())
+                (renderer.read().unwrap(), renderer.tailor.maker.clone())
             };
             let (pixels, maker) = read(&appearance);
             (appearance.bakes[0], appearance.fits[0]) = (Some(appearance.order(0).fill(&maker, &AtomicBool::new(false)).unwrap().unwrap()), true);
@@ -2991,7 +3032,7 @@ mod tests {
         let metal = surface(brdf([1.0, 1.0, 1.0, 0.0], white));
         close(metal.drawn(), [unassigned, 0.0, 0.0], "a smooth red metal reflects the unassigned cube in red alone");
         let dark = Lights { unassigned_reflection: Vec3::ZERO, ..Lights::PAGE };
-        close(metal.seen(&View { shader: std::sync::Arc::new(dark.shader(BINDINGS)), ..View::default() })[0], [0.0; 3], "and reflects the unassigned cube the lights hand it");
+        close(metal.seen(&View { shader: Arc::new(dark.shader(BINDINGS)), ..View::default() })[0], [0.0; 3], "and reflects the unassigned cube the lights hand it");
         close(metal.mapped(Map::Brdf, [255, 255, 128, 255], false).drawn(), [unassigned * 128.0 / 255.0 + lit(0) * (1.0 - 128.0 / 255.0), 0.0, 0.0], "its map scales its reflection, which gives back the light it does not take");
         let reflected = 0.04 * unassigned;
         let kept = |mirror: f32| [lit(0) * 0.96 + mirror, mirror, mirror];
@@ -3063,7 +3104,7 @@ mod tests {
         close(laid([64; 3], whole(ColorBlend::Multiply)).drawn(), std::array::from_fn(|k| grey[k] * (1.0 + ([x, y, z][k] - 1.0) * w)), "or multiplied by it");
         close(laid([64; 3], whole(ColorBlend::Add)).drawn(), std::array::from_fn(|k| grey[k] + [x, y, z][k] * w), "or it added");
         let unlaid = Lights { unassigned_cube_map: Vec4::new(1.0, 1.0, 1.0, 0.0), ..Lights::PAGE };
-        close(laid([64; 3], whole(ColorBlend::Replace)).seen(&View { shader: std::sync::Arc::new(unlaid.shader(BINDINGS)), ..View::default() })[0], grey, "at the alpha the lights hand it");
+        close(laid([64; 3], whole(ColorBlend::Replace)).seen(&View { shader: Arc::new(unlaid.shader(BINDINGS)), ..View::default() })[0], grey, "at the alpha the lights hand it");
         close(laid([64; 3], CubeMap { amount: 1.0, cube: 0, ..layer }).mapped(Map::Masks, [0, 255, 255, 255], false).drawn(), grey, "where its mask covers none it is not laid");
     }
 
@@ -3162,7 +3203,7 @@ mod tests {
     fn a_cube_of_another_size_is_refused_at_upload() {
         let mut model = Model::parse(&figure(Version::One)).unwrap();
         model.looks.cubes = vec![Image { width: 2, height: 2, rgba: vec![0; 16] }];
-        let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
+        let renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         assert!(renderer.appearance(&model, &model.skinned().unwrap()).is_err());
     }
 
@@ -3215,10 +3256,10 @@ mod tests {
         for _ in 0..RING + 1 {
             assert!(alike(&read(&mut renderer, &mut appearance), &green), "one that stays moved is baked again");
         }
-        let late = appearance.order(0).fill(&renderer.maker, &AtomicBool::new(false)).unwrap().unwrap();
+        let late = appearance.order(0).fill(&renderer.tailor.maker, &AtomicBool::new(false)).unwrap().unwrap();
         let order = appearance.order(0);
         show(&mut appearance, &model.materials[0]);
-        assert!(order.fill(&renderer.maker, &AtomicBool::new(false)).unwrap().is_none(), "one for numbers it has left is not made");
+        assert!(order.fill(&renderer.tailor.maker, &AtomicBool::new(false)).unwrap().is_none(), "one for numbers it has left is not made");
         settle(&mut renderer, &mut appearance);
         appearance.arrivals.0.send((0, late)).unwrap();
         renderer.bake(&mut appearance);
@@ -3229,7 +3270,7 @@ mod tests {
     fn a_slot_draws_the_material_a_clip_has_put_in_it() {
         let model = Model::parse(&crate::vrm::tests::exporter_fixture()).unwrap();
         let skinned = model.skinned().unwrap();
-        let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
+        let renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         appearance.scene.hidden.clear();
         let filled = |appearance: &Appearance, slot: (usize, usize)| appearance.scene.draws(Vec3::ZERO).into_iter().filter(|(drawn, pipeline)| drawn.slot == Some(slot) && !drawn.outline && *pipeline == drawn.pipeline).map(|(drawn, _)| drawn.material).collect::<Vec<_>>();
@@ -3276,7 +3317,7 @@ mod tests {
             let (model, live) = Model::worn(&avatar_core::write(&avatar).unwrap()).unwrap();
             let resting = std::array::from_fn(|at| if at < 3 { crate::vrm::srgb_to_linear(saved[at]) } else { saved[at] });
             assert_eq!(model.materials.iter().filter(|material| material.base == resting && material.base_image.is_some()).count(), 2, "the body's skin and cloth rest in {saved:?}");
-            let mut live = live.unwrap().build().unwrap();
+            let mut live = live.unwrap();
             let skinned = model.skinned().unwrap();
             let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
             let mut appearance = renderer.appearance(&model, &skinned).unwrap();

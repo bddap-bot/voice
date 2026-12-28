@@ -383,7 +383,7 @@ fn stand(puppet: &mut crate::Puppet, renderer: &mut Renderer, distance: f32, spa
         let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], Mouth::default(), &mut Pointing::default(), started, |_| None);
         let figure = facing(stand.apply([0.0, -FLOOR * size, 0.0]), head.t);
         let (quad, half) = match stance {
-            Stance::Grounded => grown_window(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),
+            Stance::Grounded => grown_window(&mut puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),
             Stance::Held => (figure, QUAD / 2.0),
         };
         let local = quad.inverse();

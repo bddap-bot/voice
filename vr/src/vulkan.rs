@@ -3,6 +3,8 @@ use ash::vk::Handle;
 use openvr_sys as sys;
 use std::ffi::CString;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
 
 use crate::board::Canvas;
 use crate::openvr::Runtime;
@@ -10,24 +12,48 @@ use crate::openvr::Runtime;
 const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 const RING: usize = 3;
 
-pub struct Gpu {
+/// The device, for any thread.
+pub struct Device {
     _entry: ash::Entry,
     pub instance: ash::Instance,
     pub physical: vk::PhysicalDevice,
     pub device: ash::Device,
-    pub queue: vk::Queue,
-    pub family: u32,
-    pub pool: vk::CommandPool,
+    queue: vk::Queue,
+    /// Held while the queue is used, by SteamVR's client too: Vulkan lets one thread at a time.
+    turn: Arc<Mutex<()>>,
+    family: u32,
     /// The device's widest anisotropic filtering, None where it has none.
     pub anisotropy: Option<f32>,
     /// Nanoseconds per timestamp tick on the queue and the mask of the bits it counts, None where it counts none.
     pub timestamp: Option<(f32, u64)>,
-    allocations: std::cell::Cell<usize>,
+    allocations: AtomicUsize,
+}
+
+/// The device for the thread that draws with it.
+pub struct Gpu {
+    pub pool: vk::CommandPool,
     /// Pixels per radian windows are drawn at: the headset's recommended target over its field, a stand-in with no headset.
     pub density: f32,
     /// SteamVR's client creates Vulkan objects of its own on this device and destroys them when its session closes, so the session lives and dies inside the device.
     pub vr: Option<Runtime>,
+    pub shared: Arc<Device>,
 }
+
+impl std::ops::Deref for Gpu {
+    type Target = Device;
+    fn deref(&self) -> &Device {
+        &self.shared
+    }
+}
+
+/// Where a buffer's memory is mapped.
+#[derive(Clone, Copy)]
+pub struct Mapped(pub *mut u8);
+
+// Safety: the memory is mapped for every thread alike; who writes it when is the writer's to order.
+unsafe impl Send for Mapped {}
+
+pub type Buffer = (vk::Buffer, vk::DeviceMemory, Mapped);
 
 pub fn vk_error(context: &str) -> impl Fn(vk::Result) -> String + '_ {
     move |error| format!("{context}: {error}")
@@ -57,9 +83,28 @@ impl Gpu {
         let features = vk::PhysicalDeviceFeatures::default().sampler_anisotropy(anisotropic);
         let device = unsafe { instance.create_device(physical, &vk::DeviceCreateInfo::default().queue_create_infos(&queues).enabled_extension_names(&device_names).enabled_features(&features), None) }.map_err(vk_error("vkCreateDevice"))?;
         let queue = unsafe { device.get_device_queue(family, 0) };
-        let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(vk_error("vkCreateCommandPool"))?;
         let density = vr.as_ref().map_or(crate::render::OFF_HEADSET_DENSITY, Runtime::display_density);
-        Ok(Gpu { _entry: entry, instance, physical, device, queue, family, pool, anisotropy, timestamp, allocations: Default::default(), density, vr })
+        let turn = vr.as_ref().map(|runtime| runtime.turn.clone()).unwrap_or_default();
+        let shared = Arc::new(Device { _entry: entry, instance, physical, device, queue, turn, family, anisotropy, timestamp, allocations: Default::default() });
+        Ok(Gpu { pool: shared.pool()?, density, vr, shared })
+    }
+}
+
+impl Device {
+    /// Makes a pool for one thread's command buffers.
+    fn pool(&self) -> Result<vk::CommandPool, String> {
+        unsafe { self.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(self.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.map_err(vk_error("vkCreateCommandPool"))
+    }
+
+    pub fn submit(&self, commands: vk::CommandBuffer, fence: vk::Fence) -> Result<(), String> {
+        let _turn = self.turn.lock().unwrap();
+        unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&[commands])], fence) }.map_err(vk_error("vkQueueSubmit"))
+    }
+
+    /// Waits for everything submitted so far, by any thread.
+    pub fn idle(&self) {
+        let _turn = self.turn.lock().unwrap();
+        let _ = unsafe { self.device.device_wait_idle() };
     }
 
     pub fn memory_type(&self, bits: u32, flags: vk::MemoryPropertyFlags) -> Result<u32, String> {
@@ -71,17 +116,17 @@ impl Gpu {
 
     fn allocate(&self, requirements: vk::MemoryRequirements, flags: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let memory = unsafe { self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(requirements.size).memory_type_index(self.memory_type(requirements.memory_type_bits, flags)?), None) }.map_err(vk_error("vkAllocateMemory"))?;
-        self.allocations.set(self.allocations.get() + 1);
+        self.allocations.fetch_add(1, Relaxed);
         Ok(memory)
     }
 
     pub fn free_memory(&self, memory: vk::DeviceMemory) {
         unsafe { self.device.free_memory(memory, None) };
-        self.allocations.set(self.allocations.get() - 1);
+        self.allocations.fetch_sub(1, Relaxed);
     }
 
     pub fn allocations(&self) -> usize {
-        self.allocations.get()
+        self.allocations.load(Relaxed)
     }
 
     /// An image in device memory; a transient attachment's in lazily allocated memory where the device has it, which a
@@ -96,17 +141,17 @@ impl Gpu {
         Ok((image, memory))
     }
 
-    pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
+    pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<Buffer, String> {
         let buffer = unsafe { self.device.create_buffer(&vk::BufferCreateInfo::default().size(size.max(4)).usage(usage), None) }.map_err(vk_error("vkCreateBuffer"))?;
         let requirements = unsafe { self.device.get_buffer_memory_requirements(buffer) };
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
         let memory = self.allocate(requirements, host)?;
         unsafe { self.device.bind_buffer_memory(buffer, memory, 0) }.map_err(vk_error("vkBindBufferMemory"))?;
         let mapped = unsafe { self.device.map_memory(memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }.map_err(vk_error("vkMapMemory"))? as *mut u8;
-        Ok((buffer, memory, mapped))
+        Ok((buffer, memory, Mapped(mapped)))
     }
 
-    pub fn free_buffer(&self, (buffer, memory, _): (vk::Buffer, vk::DeviceMemory, *mut u8)) {
+    pub fn free_buffer(&self, (buffer, memory, _): Buffer) {
         unsafe {
             self.device.unmap_memory(memory);
             self.device.destroy_buffer(buffer, None);
@@ -114,18 +159,22 @@ impl Gpu {
         self.free_memory(memory);
     }
 
+    /// Records and submits commands and waits for them, on any thread.
     pub fn once(&self, record: impl FnOnce(vk::CommandBuffer)) -> Result<(), String> {
-        let commands = unsafe { self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }.map_err(vk_error("vkAllocateCommandBuffers"))?[0];
-        unsafe {
+        let pool = self.pool()?;
+        let run = || unsafe {
+            let commands = self.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).map_err(vk_error("vkAllocateCommandBuffers"))?[0];
             self.device.begin_command_buffer(commands, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).map_err(vk_error("vkBeginCommandBuffer"))?;
             record(commands);
             self.device.end_command_buffer(commands).map_err(vk_error("vkEndCommandBuffer"))?;
-            let buffers = [commands];
-            self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&buffers)], vk::Fence::null()).map_err(vk_error("vkQueueSubmit"))?;
-            self.device.queue_wait_idle(self.queue).map_err(vk_error("vkQueueWaitIdle"))?;
-            self.device.free_command_buffers(self.pool, &buffers);
-        }
-        Ok(())
+            let fence = self.device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(vk_error("vkCreateFence"))?;
+            let done = self.submit(commands, fence).and_then(|()| self.device.wait_for_fences(&[fence], true, u64::MAX).map_err(vk_error("vkWaitForFences")));
+            self.device.destroy_fence(fence, None);
+            done
+        };
+        let done = run();
+        unsafe { self.device.destroy_command_pool(pool, None) };
+        done
     }
 
     pub fn read(&self, image: vk::Image, width: u32, height: u32) -> Result<Vec<u8>, String> {
@@ -135,7 +184,7 @@ impl Gpu {
             let region = vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(vk::Extent3D { width, height, depth: 1 });
             self.device.cmd_copy_image_to_buffer(commands, image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, buffer.0, &[region]);
         })?;
-        let pixels = unsafe { std::slice::from_raw_parts(buffer.2, size as usize) }.to_vec();
+        let pixels = unsafe { std::slice::from_raw_parts(buffer.2.0, size as usize) }.to_vec();
         self.free_buffer(buffer);
         Ok(pixels)
     }
@@ -158,10 +207,15 @@ impl Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        self.idle();
+        drop(self.vr.take());
+        unsafe { self.device.destroy_command_pool(self.pool, None) };
+    }
+}
+
+impl Drop for Device {
+    fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
-            drop(self.vr.take());
-            self.device.destroy_command_pool(self.pool, None);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -206,8 +260,8 @@ impl Flat {
         if self.images.is_empty() {
             return;
         }
+        self.gpu.idle();
         unsafe {
-            let _ = self.gpu.device.device_wait_idle();
             for (image, memory) in self.images.drain(..) {
                 self.gpu.device.destroy_image(image, None);
                 self.gpu.free_memory(memory);
@@ -224,7 +278,7 @@ impl Flat {
         let (image, _) = self.images[self.next];
         self.next = (self.next + 1) % RING;
         let staging = self.gpu.host_buffer(rgba.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
-        unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.2, rgba.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr(), staging.2.0, rgba.len()) };
         let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
         let barrier = |from, to, src, dst| vk::ImageMemoryBarrier::default().old_layout(from).new_layout(to).src_access_mask(src).dst_access_mask(dst).image(image).subresource_range(range);
         let device = &self.gpu.device;

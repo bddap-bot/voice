@@ -29,6 +29,7 @@ The figure is hidden until the gesture or the wake phrase. Turn the left control
 
 | Command | Does |
 | --- | --- |
+| `stage` | Draws catalog figures in SteamVR as the overlay draws them, small, full size and swapping, with no controller or call; its meters go to the log. |
 | `wear` | Wears catalog figures through idles, gestures and touches; writes pictures, clips and frame times. |
 | `menu`, `sweep` | Work a figure's own menu; write pictures. |
 | `walk`, `poses`, `reference` | Write a figure's poses, to compare with another runtime's. |

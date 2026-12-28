@@ -10,7 +10,7 @@ use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
 use crate::builtins::{Gesture, Motion};
-use crate::vrm::hands::{Hand, Reach};
+use crate::vrm::hands::{closest, Hand, Reach, NEAR};
 use crate::vrm::material_records::{self, Style};
 use crate::vrm::{Material, Model, Pose};
 
@@ -18,6 +18,9 @@ use crate::vrm::{Material, Model, Pose};
 const WEARER: u64 = 1;
 /// The wearer's hands the figure feels, each named across frames by its place here, with its contact tags.
 const HANDS: [(&str, &[&str]); 3] = [("left controller", crate::vrm::hands::HAND[0]), ("right controller", crate::vrm::hands::HAND[1]), (crate::mover::FINGERTIP, crate::vrm::hands::FINGER)];
+
+/// How far a bone may come toward a hand in a frame, metres.
+const STIR: f32 = 0.01;
 
 /// Where a PhysBone chain ends, as the core's replay places its tips, with the chain's length to it from its root at
 /// rest.
@@ -138,8 +141,9 @@ pub struct Evaluated {
     pub tips: Vec<Tip>,
     /// Each PhysBone bone as a segment from one node's place to a point on another, with its chain's radius.
     bones: Vec<(usize, usize, Vec3, f32)>,
+    /// Where the last frame had each of the hands' balls, by part, and no more than its gap to the nearest bone then, both as the figure measures.
+    clear: Vec<(usize, Vec3, f32)>,
     pub given: Vec<(usize, Transform)>,
-    senders: Vec<Sender>,
     /// Each expression parameter's value as the file holds it, which the menu's defaults return to.
     defaults: Vec<(String, f32)>,
     /// Along each radial's bar, the colour its parameter gives the materials it recolours, by parameter.
@@ -251,13 +255,8 @@ impl Evaluated {
                 Tip { node: tip.node, at, length }
             })
             .collect();
-        let senders = HANDS
-            .iter()
-            .enumerate()
-            .map(|(id, (_, tags))| Sender { id: id as u64, at: Transform::IDENTITY, shape: ContactShape::Sphere { radius: 0.0 }, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY), tags: tags.iter().map(|tag| tag.to_string()).collect(), owner: Toucher::Other })
-            .collect();
         let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
-        Ok(Evaluated { evaluator, targets, posed, lips, visemes, tips, bones, given: Vec::new(), senders, defaults, strips: HashMap::new(), motion: Motion::default() })
+        Ok(Evaluated { evaluator, targets, posed, lips, visemes, tips, bones, clear: Vec::new(), given: Vec::new(), defaults, strips: HashMap::new(), motion: Motion::default() })
     }
 
     /// Sets every saved expression parameter as `remembered` keeps it, the rest at the file's value.
@@ -288,19 +287,27 @@ impl Evaluated {
         let (scale, rotation, translation) = body.to_scale_rotation_translation();
         let to_own = 1.0 / scale.x;
         let root = Transform { translation: core_vec3(translation * to_own), rotation: core_quat(rotation), scale: core_glam::Vec3::ONE };
+        let onto = body.inverse();
         let mut colliders = Vec::new();
         let mut senders = Vec::new();
         for hand in hands {
-            let Some(id) = HANDS.iter().position(|(name, _)| *name == hand.name) else { continue };
-            let (from, to, radius) = (hand.from * to_own, hand.to * to_own, hand.radius * to_own);
+            let Some((id, (_, tags))) = HANDS.iter().enumerate().find(|(_, (name, _))| *name == hand.name) else { continue };
+            for (place, ball) in hand.balls.iter().enumerate() {
+                let at = Transform { translation: core_vec3(ball.center * to_own), ..Transform::IDENTITY };
+                let radius = ball.radius * to_own;
+                let part = place * HANDS.len() + id;
+                if self.within_reach(part, onto.transform_point3(ball.center), STIR * to_own) {
+                    colliders.push(HandCollider { player: WEARER, part, at, radius, height: 2.0 * radius, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY) });
+                }
+            }
+            // One sender a hand: the core tells a sender's speed and what it has already entered by its id.
+            let Some(([from, to], radius)) = hand.span() else { continue };
+            let (from, to, radius) = (from * to_own, to * to_own, radius * to_own);
             let along = to - from;
             let turn = along.try_normalize().map_or(Quat::IDENTITY, |along| Quat::from_rotation_arc(Vec3::Y, along));
             let at = Transform { translation: core_vec3((from + to) / 2.0), rotation: core_quat(turn), scale: core_glam::Vec3::ONE };
-            let height = along.length() + 2.0 * radius;
-            colliders.push(HandCollider { player: WEARER, part: id, at, radius, height, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY) });
-            let sender = &mut self.senders[id];
-            (sender.at, sender.shape) = (at, if along.length() == 0.0 { ContactShape::Sphere { radius } } else { ContactShape::Capsule { radius, height } });
-            senders.push(sender.clone());
+            let shape = ContactShape::Capsule { radius, height: along.length() + 2.0 * radius };
+            senders.push(Sender { id: id as u64, at, shape, position: core_vec3(Vec3::ZERO), rotation: core_quat(Quat::IDENTITY), tags: tags.iter().map(|tag| tag.to_string()).collect(), owner: Toucher::Other });
         }
         let Inputs { mouth, viseme, blink, gestures, elapsed } = inputs;
         self.evaluator.set_eyes(blink, 0.0, 0.0);
@@ -334,24 +341,61 @@ impl Evaluated {
     /// Forgets where the figure stood, for a frame it was not drawn: its next step reads no motion from the gap.
     pub fn lose_track(&mut self) {
         self.motion = Motion::default();
+        self.clear.clear();
     }
 
-    /// How near each of `hands` comes to a PhysBone bone the last frame left, the figure placed by `body`.
-    fn reach(&self, hands: &[Hand], body: Mat4) -> Vec<Reach> {
+    /// Whether a hand's ball may meet a bone that comes `stir` toward it this frame, by how far it has come since the last: the solver tests every chain against each it is given.
+    fn within_reach(&self, part: usize, now: Vec3, stir: f32) -> bool {
+        self.clear.iter().find(|(known, ..)| *known == part).is_none_or(|(_, then, gap)| gap - then.distance(now) < stir)
+    }
+
+    /// How near each of `hands` comes to a PhysBone bone the last frame left, the figure placed by `body`; one farther than `NEAR` may name none.
+    fn reach(&mut self, hands: &[Hand], body: Mat4) -> Vec<Reach> {
+        self.clear.clear();
+        if hands.is_empty() {
+            return Vec::new();
+        }
         let space = &self.evaluator.output().space;
         let scale = body.to_scale_rotation_translation().0.x;
+        let onto = body.inverse();
         let place = |node: usize, at: Vec3| body.transform_point3(vec3(space[node].point(core_vec3(at))));
-        hands
-            .iter()
-            .map(|hand| {
-                let nearest = self.bones.iter().map(|&(from, to, at, radius)| {
-                    let (a, b) = crate::vrm::hands::closest(hand.from, hand.to, place(from, Vec3::ZERO), place(to, at));
-                    (a.distance(b) - hand.radius - radius * space[to].scale.x.abs() * scale, to)
-                });
-                let (gap, node) = nearest.min_by(|a, b| a.0.total_cmp(&b.0)).map_or((f32::INFINITY, None), |(gap, node)| (gap, Some(node)));
-                Reach { hand: hand.name, gap, node }
-            })
-            .collect()
+        let bones: Vec<(usize, [Vec3; 2], f32)> = self.bones.iter().map(|&(from, to, at, radius)| (to, [place(from, Vec3::ZERO), place(to, at)], radius * space[to].scale.x.abs() * scale)).collect();
+        let bounds: Vec<(Vec3, f32)> = bones.iter().map(|&(_, [from, to], radius)| ((from + to) / 2.0, from.distance(to) / 2.0 + radius)).collect();
+        let mut reached = Vec::new();
+        for hand in hands {
+            let id = HANDS.iter().position(|(name, _)| *name == hand.name);
+            let mut reach = Reach { hand: hand.name, gap: f32::INFINITY, node: None };
+            let center = hand.balls.iter().map(|ball| ball.center).sum::<Vec3>() / hand.balls.len().max(1) as f32;
+            let around = hand.balls.iter().map(|ball| ball.center.distance(center) + ball.radius).fold(0.0, f32::max);
+            let mut far = f32::INFINITY;
+            let mut near = Vec::new();
+            for (bone, &(middle, extent)) in bones.iter().zip(&bounds) {
+                let least = middle.distance(center) - extent - around;
+                if least < NEAR {
+                    near.push((bone, middle, extent));
+                } else {
+                    far = far.min(least);
+                }
+            }
+            for (at, ball) in hand.balls.iter().enumerate() {
+                let mut clear = far;
+                for &(&(node, [from, to], radius), middle, extent) in &near {
+                    let least = middle.distance(ball.center) - extent - ball.radius;
+                    if least >= clear || least >= reach.gap.max(STIR) {
+                        clear = clear.min(least);
+                        continue;
+                    }
+                    let gap = closest(ball.center, ball.center, from, to).1.distance(ball.center) - ball.radius - radius;
+                    clear = clear.min(gap);
+                    if gap < reach.gap {
+                        (reach.gap, reach.node) = (gap, Some(node));
+                    }
+                }
+                self.clear.extend(id.map(|id| (at * HANDS.len() + id, onto.transform_point3(ball.center), clear / scale)));
+            }
+            reached.push(reach);
+        }
+        reached
     }
 
     /// Evaluates a frame of `delta` seconds from `given` poses alone, the avatar root at `translation` and `rotation`
@@ -489,6 +533,7 @@ fn quat(q: core_glam::Quat) -> Quat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vrm::hands::Ball;
     use crate::vrm::tests::unity_fixture;
     use std::collections::{BTreeMap, HashSet};
 
@@ -577,7 +622,7 @@ mod tests {
         let rest = touched.tip_places();
         let (tip, at) = touched.tips.iter().zip(&rest).max_by(|a, b| a.0.length.total_cmp(&b.0.length)).unwrap();
         let reach = tip.length * size * 0.3;
-        let finger = [Hand::sphere(crate::mover::FINGERTIP, body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), reach)];
+        let finger = [Hand { name: crate::mover::FINGERTIP, balls: vec![Ball { center: body.transform_point3(*at) + Vec3::new(0.0, 0.0, reach * 0.5), radius: reach }] }];
         let mut nearest = f32::INFINITY;
         for _ in 0..30 {
             let reach = touched.step(&model, &mut model.rest(), body, &finger, Inputs::default(), DELTA, &mut hidden);
@@ -586,6 +631,74 @@ mod tests {
         }
         assert!(nearest < 0.0, "the fingertip's reach says it touched: {nearest}");
         assert!(parted(&touched, &alone) > 0.05, "a fingertip reaching into a tip moves its chain: {}", parted(&touched, &alone));
+    }
+
+    #[test]
+    fn every_ball_of_a_controller_pushes_as_a_fingertip_there_does() {
+        let bytes = unity_fixture();
+        let (model, probe) = worn(&bytes);
+        let mut probe = probe.unwrap();
+        let mut hidden = HashSet::new();
+        let mut settled = |evaluated: &mut Evaluated, hands: &[Hand], frames: usize| {
+            let mut reach = Vec::new();
+            for _ in 0..frames {
+                reach = evaluated.step(&model, &mut model.rest(), Mat4::IDENTITY, hands, Inputs::default(), DELTA, &mut hidden);
+            }
+            reach
+        };
+        settled(&mut probe, &[], 90);
+        let (tip, at) = probe.tips.iter().zip(probe.tip_places()).max_by(|a, b| a.0.length.total_cmp(&b.0.length)).unwrap();
+        let radius = tip.length * 0.3;
+        let ball = |center: Vec3| Ball { center, radius };
+        let (inside, away) = (ball(at + Vec3::Z * radius * 0.5), ball(at + Vec3::splat(9.0)));
+        let mut clear = worn(&bytes).1.unwrap();
+        settled(&mut clear, &[], 121);
+        let mut pushed = |balls: Vec<Ball>, name: &'static str| {
+            let mut evaluated = worn(&bytes).1.unwrap();
+            settled(&mut evaluated, &[], 90);
+            let hands = [Hand { name, balls }];
+            assert!(settled(&mut evaluated, &hands, 1)[0].gap < 0.0, "{name} reaches into the tip");
+            settled(&mut evaluated, &hands, 30);
+            evaluated
+        };
+        let finger = pushed(vec![inside], crate::mover::FINGERTIP);
+        let controller = pushed(vec![away, inside], "right controller");
+        assert!(parted(&finger, &clear) > 0.05, "the push moves the chain: {}", parted(&finger, &clear));
+        assert!(parted(&finger, &controller) < 1e-3, "the second ball pushes as the fingertip does: {}", parted(&finger, &controller));
+    }
+
+    #[test]
+    fn a_ball_far_the_frame_before_pushes_the_frame_it_arrives() {
+        let bytes = unity_fixture();
+        let (model, probe) = worn(&bytes);
+        let mut probe = probe.unwrap();
+        let mut hidden = HashSet::new();
+        let mut frame = |evaluated: &mut Evaluated, body: Vec3, hands: &[Hand]| {
+            evaluated.step(&model, &mut model.rest(), Mat4::from_translation(body), hands, Inputs::default(), DELTA, &mut hidden);
+        };
+        (0..90).for_each(|_| frame(&mut probe, Vec3::ZERO, &[]));
+        let (tip, at) = probe.tips.iter().zip(probe.tip_places()).max_by(|a, b| a.0.length.total_cmp(&b.0.length)).unwrap();
+        let radius = tip.length * 0.3;
+        let away = Vec3::Z * (radius * 2.0 + 4.0 * STIR);
+        for (ball, body) in [(away, Vec3::ZERO), (Vec3::ZERO, -away)] {
+            let mut arrive = |pushing: bool, culling: bool| {
+                let mut evaluated = worn(&bytes).1.unwrap();
+                (0..90).for_each(|_| frame(&mut evaluated, body, &[]));
+                for (ball, body) in [(ball, body), (ball, body), (Vec3::ZERO, Vec3::ZERO)] {
+                    if !culling {
+                        evaluated.clear.clear();
+                    }
+                    let balls = vec![Ball { center: at + Vec3::Z * radius * 0.5 + ball, radius }];
+                    let hand = [Hand { name: "right controller", balls }];
+                    frame(&mut evaluated, body, if pushing { &hand } else { &[] });
+                }
+                evaluated
+            };
+            let (alone, all, culled) = (arrive(false, true), arrive(true, false), arrive(true, true));
+            let pushed = parted(&all, &alone);
+            assert!(pushed > 0.01, "the ball pushes the chain: {pushed}");
+            assert!(parted(&culled, &all) < pushed / 4.0, "culled {} of a push of {pushed}", parted(&culled, &all));
+        }
     }
 
     #[test]

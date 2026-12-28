@@ -208,8 +208,8 @@ impl Runtime {
         Ok(unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_owned())
     }
 
-    /// The vertices of the device's render model, as drawn, in its tracking frame: its components' meshes where it has them, else its own; None while SteamVR still loads one.
-    pub fn outline(&self, device: u32) -> Result<Option<Vec<Vec3>>, String> {
+    /// The triangles of the device's render model, as drawn, in its tracking frame: its components' meshes where it has them, else its own; None while SteamVR still loads one.
+    pub fn drawn(&self, device: u32) -> Result<Option<Vec<[glam::Vec3; 3]>>, String> {
         let model = self.render_model(device)?;
         let count = call!(self.render_models, GetComponentCount, model.as_ptr() as *mut _);
         let mut meshes = Vec::new();
@@ -243,7 +243,6 @@ impl Runtime {
                 sys::EVRRenderModelError_VRRenderModelError_None if !model_data.is_null() => {
                     kept.insert(mesh.clone(), model_data);
                 }
-                sys::EVRRenderModelError_VRRenderModelError_None => {}
                 sys::EVRRenderModelError_VRRenderModelError_Loading => waiting = true,
                 error => failed = failed.or(Some(format!("render model {mesh:?} of {model:?}: error {error}"))),
             }
@@ -251,20 +250,28 @@ impl Runtime {
         if waiting && failed.is_none() {
             return Ok(None);
         }
-        let mut points = Vec::new();
+        let mut triangles = Vec::new();
         for (mesh, placed) in &meshes {
             let Some(model_data) = kept.remove(mesh) else { continue };
-            let (data, count) = unsafe { ((*model_data).rVertexData, (*model_data).unVertexCount as usize) };
-            if !data.is_null() && failed.is_none() {
-                let vertices = unsafe { std::slice::from_raw_parts(data, count) };
-                points.extend(vertices.iter().map(|vertex| placed.map_or(vertex.vPosition.v, |placed| placed.apply(vertex.vPosition.v))));
+            let model = unsafe { &*model_data };
+            if !model.rVertexData.is_null() && !model.rIndexData.is_null() && failed.is_none() {
+                let vertices = unsafe { std::slice::from_raw_parts(model.rVertexData, model.unVertexCount as usize) };
+                let corners = unsafe { std::slice::from_raw_parts(model.rIndexData, model.unTriangleCount as usize * 3) };
+                let place = |corner: u16| {
+                    let at = vertices.get(corner as usize)?.vPosition.v;
+                    Some(glam::Vec3::from(placed.map_or(at, |placed| placed.apply(at))))
+                };
+                triangles.extend(corners.chunks_exact(3).filter_map(|corner| Some([place(corner[0])?, place(corner[1])?, place(corner[2])?])));
             }
             call!(self.render_models, FreeRenderModel, model_data);
         }
         if let Some(error) = failed {
             return Err(error);
         }
-        Ok(Some(points))
+        if triangles.is_empty() {
+            return Err(format!("render model {model:?} draws nothing"));
+        }
+        Ok(Some(triangles))
     }
 
     pub fn tip(&self, device: u32) -> Result<Vec3, String> {

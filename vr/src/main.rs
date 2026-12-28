@@ -18,6 +18,7 @@ mod session;
 mod settings;
 mod speaker;
 mod telemetry;
+mod touch;
 mod turn;
 mod viseme;
 mod voice;
@@ -70,7 +71,7 @@ const MARGIN: f32 = 0.03;
 const FLOOR: f32 = -QUAD / 2.0 + MARGIN;
 /// The fingertip at the right controller's pressing point, which touches the puppet's springs beside the controller's own drawn shape.
 const FINGER_RADIUS: f32 = 0.005;
-const OUTLINE_RETRY: Duration = Duration::from_secs(1);
+const SHAPE_RETRY: Duration = Duration::from_secs(1);
 /// The tallest and shortest a model may stand set down full size, against a model whose units are not metres.
 const FULL_HEIGHT: [f32; 2] = [0.5, 2.5];
 const DORMANT_POLL: Duration = Duration::from_micros(11_111);
@@ -343,19 +344,25 @@ impl Puppet {
     }
 }
 
-/// Each tracked controller as what touches the puppet's springs: its drawn shape, once known, as the capsule it fills, and the right one's fingertip at its calibrated `tip`.
-fn touching(hands: &[HandPose], tip: Vec3, outlines: &HashMap<Hand, (glam::Vec3, glam::Vec3, f32)>) -> Vec<hands::Hand> {
+/// Each tracked controller as what touches the puppet's springs: the balls `shape` gives it in its own frame, and the right one's fingertip at its calibrated `tip`.
+fn touching<'a>(hands: &[HandPose], tip: Vec3, shape: impl Fn(Hand) -> &'a [hands::Ball]) -> Vec<hands::Hand> {
     let mut touching = Vec::new();
     for hand in hands {
-        let place = |at: glam::Vec3| glam::Vec3::from(hand.pose.apply(at.into()));
-        if let Some(&(from, to, radius)) = outlines.get(&hand.hand) {
-            touching.push(hands::Hand { name: if hand.hand == Hand::Right { "right controller" } else { "left controller" }, from: place(from), to: place(to), radius });
+        let balls: Vec<_> = shape(hand.hand).iter().map(|ball| hands::Ball { center: hand.pose.apply(ball.center.into()).into(), ..*ball }).collect();
+        if !balls.is_empty() {
+            touching.push(hands::Hand { name: if hand.hand == Hand::Right { "right controller" } else { "left controller" }, balls });
         }
         if hand.hand == Hand::Right {
-            touching.push(hands::Hand::sphere(FINGERTIP, hand.pose.apply(tip).into(), FINGER_RADIUS));
+            touching.push(hands::Hand { name: FINGERTIP, balls: vec![hands::Ball { center: hand.pose.apply(tip).into(), radius: FINGER_RADIUS }] });
         }
     }
     touching
+}
+
+/// A controller's touching shape: on its way from a thread of its own, which takes longer than a frame, or found.
+enum Shaped {
+    Fitting(std::sync::mpsc::Receiver<Vec<hands::Ball>>),
+    Fitted(Vec<hands::Ball>),
 }
 
 /// How often the saved parameters are written when they changed: an animator can drive one every frame.
@@ -449,8 +456,8 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
     let mut glide = Glide::default();
     let mut was_full = false;
     let mut calibration = (epoch, String::new());
-    let mut outlines: HashMap<Hand, (u32, (glam::Vec3, glam::Vec3, f32))> = HashMap::new();
-    let mut outline_tried: HashMap<Hand, (Instant, String)> = HashMap::new();
+    let mut shapes: HashMap<Hand, (u32, Shaped)> = HashMap::new();
+    let mut shape_tried: HashMap<Hand, (Instant, String)> = HashMap::new();
     let mut voice = Voice::new(token.clone(), cache.clone(), state.join("voiceprint.json"));
     let mut listener = listen(&puppet.mover.model, &voice);
     let wake_file = state.join("wake.json");
@@ -612,16 +619,26 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         }
         let tip = pressing.filter(|&(known, _)| Some(known) == right_device).map_or(TIP, |(_, tip)| tip);
         for (which, device) in [Hand::Left, Hand::Right].into_iter().filter_map(|which| Some((which, runtime.hand_index(which)?))) {
-            let tried = outline_tried.entry(which).or_insert((epoch, String::new()));
-            if started < tried.0 || outlines.get(&which).is_some_and(|&(known, _)| known == device) {
+            if let Some((_, shaped)) = shapes.get_mut(&which).filter(|(known, _)| *known == device) {
+                let Shaped::Fitting(fitting) = shaped else { continue };
+                let balls = match fitting.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                    fitted => fitted.unwrap_or_default(),
+                };
+                tracing::info!("{which:?} controller's touching shape: {} balls, each centre and radius in mm: {}", balls.len(), balls.iter().map(|ball| format!("{:.0} {:.1}", ball.center * 1e3, ball.radius * 1e3)).collect::<Vec<_>>().join("; "));
+                *shaped = Shaped::Fitted(balls);
                 continue;
             }
-            tried.0 = started + OUTLINE_RETRY;
-            let shaped = runtime.outline(device).and_then(|points| points.map(|points| hands::hull(&points.iter().map(|&point| point.into()).collect::<Vec<_>>()).map(|hull| (points.len(), hull)).ok_or_else(|| format!("device {device}'s render model has {} vertices, too few for a shape", points.len()))).transpose());
-            match shaped {
-                Ok(Some((count, hull))) => {
-                    tracing::info!("{which:?} controller's touching shape from {count} drawn vertices: a capsule {:.3?} to {:.3?}, {:.1} mm round", hull.0, hull.1, hull.2 * 1e3);
-                    outlines.insert(which, (device, hull));
+            let tried = shape_tried.entry(which).or_insert((epoch, String::new()));
+            if started < tried.0 {
+                continue;
+            }
+            tried.0 = started + SHAPE_RETRY;
+            match runtime.drawn(device) {
+                Ok(Some(drawn)) => {
+                    let (sender, fitting) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || sender.send(hands::shape(&drawn)));
+                    shapes.insert(which, (device, Shaped::Fitting(fitting)));
                     tried.1.clear();
                 }
                 Ok(None) => {}
@@ -773,7 +790,10 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
                 }
                 _ => stand,
             }
-        }, size, head.t, &touching(&hands, tip, &outlines.iter().filter(|(&which, &(device, _))| runtime.hand_index(which) == Some(device)).map(|(&which, &(_, hull))| (which, hull)).collect()), voice.mouth(), voice.viseme(), &mut pointing, started, |name| objects.locate(name));
+        }, size, head.t, &touching(&hands, tip, |which| match shapes.get(&which) {
+            Some((device, Shaped::Fitted(balls))) if runtime.hand_index(which) == Some(*device) => balls,
+            _ => &[],
+        }), voice.mouth(), voice.viseme(), &mut pointing, started, |name| objects.locate(name));
         objects.step(started, &object::View { stand, size, head, eyes: eye_offsets, tip: right.map(|(right, _)| right.apply(tip)) });
         let animated = Instant::now();
         let eye_points = eye_offsets.map(|eye: Pose| head.then(&eye).t);
@@ -972,6 +992,12 @@ fn run() -> Result<(), String> {
     }
     if args.get(1).is_some_and(|mode| mode == "walk") {
         return dress::walk(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "touch") {
+        return touch::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "shape") {
+        return touch::shapes(&args[2..]);
     }
     if args.get(1).is_some_and(|mode| mode == "poses") {
         return poses::run(&args[2..]);

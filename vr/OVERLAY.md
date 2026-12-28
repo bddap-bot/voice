@@ -34,6 +34,8 @@ The figure is hidden until the gesture or the wake phrase. Turn the left control
 | `walk`, `poses`, `reference` | Write a figure's poses, to compare with another runtime's. |
 | `arms` | Measures how far a figure's arms must turn out to clear its body, which `scripts/publish-avatar.py` stores in the file. |
 | `load` | Times loading catalog figures. |
+| `shape` | Prints the balls a controller drawn as each given render model (`.obj`) touches the figure with. |
+| `touch` | Strokes figures with such a controller; prints how often its touches flicker and how long a step takes. |
 | `object` | Runs one 3D object against its time, instruction and memory budgets. |
 | `session` | Holds a call. |
 | `card` | Shows one display. |

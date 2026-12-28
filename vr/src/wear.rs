@@ -8,7 +8,7 @@ use crate::point::Pointing;
 use crate::relay::{Relay, Token};
 use crate::render::{eye_projection, Renderer, PAGE_HEIGHT};
 use crate::vulkan::Gpu;
-use crate::vrm::hands::{Contact, Contacts};
+use crate::vrm::hands::{Ball, Contact, Contacts};
 use crate::{action, grown_window, lit, load, preview, touching, FINGERTIP, FLOOR, HEIGHT, QUAD};
 
 const FRAME: Duration = Duration::from_micros(11_111);
@@ -30,8 +30,11 @@ const TWIST: f32 = 0.6;
 const TOUCHED: Duration = Duration::from_millis(3000);
 const REACHED: Vec3 = [0.0, 0.26, -0.04];
 const SWEEP: f32 = 0.1;
-/// The right controller's drawn shape in its own frame, a capsule behind its fingertip at `TIP`, standing in for a render model off any headset.
-const OUTLINE: (glam::Vec3, glam::Vec3, f32) = (glam::Vec3::new(0.0, 0.0, -0.01), glam::Vec3::new(0.0, 0.0, 0.06), 0.015);
+/// The right controller's shape in its own frame, balls along a handle behind its fingertip at `TIP`, standing in for a render model off any headset.
+const HANDLE: [Ball; 6] = [ball(-0.01), ball(0.004), ball(0.018), ball(0.032), ball(0.046), ball(0.06)];
+const fn ball(back: f32) -> Ball {
+    Ball { center: glam::Vec3::new(0.0, 0.0, back), radius: 0.015 }
+}
 /// The fingertip's paths toward the puppet, from a start in its standing frame along a direction: at the back of the head, at its side, and down onto its top.
 const PROBES: [(Vec3, Vec3); 3] = [([0.0, 0.26, -0.14], [0.0, 0.0, 1.0]), ([0.12, 0.25, 0.0], [-1.0, 0.0, 0.0]), ([0.0, 0.40, 0.0], [0.0, -1.0, 0.0])];
 /// How near the fingertip stops before touching, and how long it waits there; how far it then presses on past the first touch, how far it drags across, and how fast it moves.
@@ -96,11 +99,10 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let gpu_before = gpu_time();
         let mut clipped = 0;
         let mut motion = Motion::default();
-        let outlines = HashMap::from([(Hand::Right, OUTLINE)]);
         let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, (mouth, viseme): (f32, usize), picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
             let started = Instant::now();
             let hands: Vec<HandPose> = hand.into_iter().map(|pose| HandPose { hand: Hand::Right, pose }).collect();
-            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, &outlines), mouth, viseme, pointing, started, |_| Some(TARGET));
+            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, |_| &HANDLE), mouth, viseme, pointing, started, |_| Some(TARGET));
             let quad = facing(stand.apply([0.0, -FLOOR, 0.0]), HEAD);
             let local = quad.inverse();
             puppet.draw(&posed, local.mat4() * body);
@@ -477,9 +479,8 @@ fn mark(image: &mut image::RgbImage, to_eye: glam::Mat4, hand: &Pose, touched: b
             }
         }
     };
-    let (from, to, radius) = OUTLINE;
-    for step in 0..=6 {
-        disc(hand.apply(from.lerp(to, step as f32 / 6.0).into()).into(), radius, [150, 150, 150], true);
+    for Ball { center, radius } in HANDLE {
+        disc(hand.apply(center.into()).into(), radius, [150, 150, 150], true);
     }
     disc(hand.apply(TIP).into(), crate::FINGER_RADIUS, if touched { [230, 40, 40] } else { [40, 220, 80] }, false);
 }

@@ -2,7 +2,7 @@
 
 The page (`docs/main.js`) and the overlay (`vr/src/session.rs`, `vr/src/voice.rs`) use this protocol with a server that is not in this repository. `vr/core/src/hub.rs` holds the conversation logic for both.
 
-- **Live** is the realtime speech model that hears the user.
+- The **listener** is the speech recogniser behind the server.
 - The **hub** is the agent behind the server, which answers requests.
 - The figure is called `puppet` or `avatar` in names.
 
@@ -12,7 +12,7 @@ The device token is base64url JSON: `endpoint_id`, `relay_url`, `secret`. A clie
 
 The client sends `{"auth": secret}` and waits for `{"ok": true}`. Every later frame is a verb, a newline and a body, which is JSON unless said otherwise. A frame without a body is the verb alone, with no newline.
 
-The overlay opens several connections with one token. After a call it sends that call's `ended`, `hub-heard` and `speech-cancel` on a new one, and `forget` too, so these and owed replies belong to the token, not the connection.
+The overlay opens several connections with one token. After a conversation it sends that conversation's `hub-heard` and `speech-cancel` on a new one, and `forget` too, so these and owed replies belong to the token, not the connection.
 
 A `contentHash` is a SHA-256 in lowercase hex.
 
@@ -25,11 +25,12 @@ On its first visit a browser is sent once through `formerOrigin` in `docs/config
 | Verb | Body | Meaning |
 | --- | --- | --- |
 | `route` | `tag` | Page only, first, when `relayTag` is configured: pins the connection to one backend. |
-| `offer`, `renew` | `id`, `sdp`, `instructions`, `context`?, `wake`? | Opens a Live call, or replaces the open one. `instructions` is a list of strings, `context` is earlier turns, `wake` a note on why the call opens. |
-| `cancel` | none | Ends the call. |
-| `draft` | `text` | What the user has said so far, so the server can start read-only lookups. Only `delegate` is a request. |
-| `delegate` | `id`, `text`, `context`, `duration_ms` | A request for the hub, the agent behind the server. The page adds `traceparent`. |
-| `ended` | `text`, `context`, `duration_ms` | Words spoken but not delegated before the session ended. They cannot be answered by voice. |
+| `listen` | `id`, `context` | Opens a conversation. `context` is the newest turns before it, at most 8 KiB of JSON, which help the listener tell what is said. |
+| `speaking` | none | A turn of the user's speech begins. |
+| `microphone` | 16-bit little-endian mono samples at 16 kHz | The turn's next samples, from 0.6 s before its speech. |
+| `spoken` | none | The turn sounded finished. If the user goes on, the next `speaking` opens another, or continues this one if its `heard` is still to come. |
+| `cancel` | none | Ends the conversation. A turn whose `heard` was not yet sent still reaches the hub, which cannot answer it aloud. |
+| `delegate` | `id`, `text`, `context` | A request for the hub, the agent behind the server. The page adds `traceparent`. |
 | `hub-ack` | `id`, `stamp`, `unspoken`? | A reply arrived; `stamp` names it, and no two replies share one, whatever their request. `unspoken` tells the server not to synthesize it. |
 | `hub-heard` | `id`, `stamp`, `heard`, `said`?, `reason`? | How much of a reply the user heard: `spoken`, `cut` or `dropped`, the words `said`, and the `reason` it was cut or dropped. |
 | `speech-cancel` | `stamp` | Stop synthesizing this reply. |
@@ -38,21 +39,21 @@ On its first visit a browser is sent once through `formerOrigin` in `docs/config
 | `puppet-select` | `id` | Page only: keeps the chosen figure on the server. |
 | `wake-model` | none | Page only: asks for the wake phrase's model. |
 | `share` | JSON line with `id`, `text`, `mime`, then image bytes | Page only: text or an image for the hub. |
-| `transcript` | `session_id`, `seq`, `turns` | Page only: a stored batch. `session_id` is the offer's `id`. |
+| `transcript` | `session_id`, `seq`, `turns` | Page only: a stored batch. `session_id` is the `id` of `listen`. |
 | `audio` | JSON line with `session_id`, `side`, `seq`, `mime`, then bytes | Page only: a stored batch, from the microphone or the model. |
 | `telemetry` | `batch_id`, `events` | Page only: a stored batch. |
 | `spans` | `spans` | Page only: traces, unacknowledged. |
-| `usage-limit` | `status`, `reset_seconds` | Live reported a usage limit. |
-| `forget` | none | **Reset** was pressed: end the call, drop unanswered requests and delete standing instructions. |
+| `forget` | none | **Reset** was pressed: end the conversation and drop unanswered requests. |
 | `bye` | none | Page only: **Forget token** was pressed: close the connection. |
 
 ## Frames the server sends
 
 | Verb | Body | Meaning |
 | --- | --- | --- |
-| `answer`, `offer-error` | `offer_id`, then `sdp` and `context_turns`, or `message` | The WebRTC answer, or why there is none. `context_turns`, at least 1, is how many turns a client may send as context. |
-| `closed` | `offer_id`, `reason` | The call ended. A client ignores this and the two above unless `offer_id` is its offer's `id`. |
-| `reply` | `id`, `stamp`, `commentary`, `instructions`, `timing_ms`, `display`? | The hub's reply. `commentary` and `instructions` are lists of strings, empty if there are none: the first is spoken, the second goes to Live. |
+| `listening`, `listen-error` | `id`, then `context_turns` or `message` | The conversation is open, or why it is not. `context_turns`, at least 1, is how many turns a client may send as context. |
+| `hearing` | `id`, `text` | The words so far of the turn being spoken. A later one replaces them. |
+| `heard` | `id`, `text`, `seconds`, `by`, `ms`, `error`? | The whole turn's words, empty if there were none, how much audio held them, and which listener took how long. `error` says why the turn could not be heard. |
+| `reply` | `id`, `stamp`, `commentary`, `timing_ms`, `display`? | The hub's reply. `commentary` is a list of strings to speak, empty if there are none. |
 | `speech` | `id`, `stamp`, `audio`, `words` | One phrase: base64 Ogg Opus, and each `word` with the time in seconds `at` which it starts. |
 | `speech-end` | `id`, `stamp`, `status` | The reply's speech is `complete`, or why it stopped. |
 | `hub-error` | `id`, `message` | The request failed. |
@@ -65,7 +66,7 @@ On its first visit a browser is sent once through `formerOrigin` in `docs/config
 | `wake-model` | a file `scripts/wake.mjs` made | The model for the page's wake phrase. `wake-model-none` says there is none. |
 | `transcript-ack`, `audio-ack`, `telemetry-ack` | the batch's `session_id`, `side` and `seq`, or `batch_id` | The batch is stored. The page sends one again until this arrives. |
 | `storage-error` | the same, with `kind`, `message`, `retryable` | The batch was not stored. `kind` is its verb. The page gives up if `retryable` is false. |
-| `share-ok` | `id`, `summary` | The hub has the shared text or image. The page tells Live the `summary`. |
+| `share-ok` | `id` | The hub has the shared text or image. |
 | `share-error` | `id`, `message` | It does not. |
 | `puppet-selected` | `id` | The choice is kept. |
 | `forget-ok` | none | That is done. |
@@ -73,23 +74,19 @@ On its first visit a browser is sent once through `formerOrigin` in `docs/config
 
 A `puppets`, `clips`, `wake-model`, `puppet-select` or `forget` that fails is answered with its verb and `-error`, carrying `message`.
 
-An entry in `avatars` has an `id`, the `file` name the page lists it by, the `contentHash` of its `.vrm`, an `exporter` with a `contentHash` of its own if it has an exporter file, a `creditLine`, and `licenseFlags` whose `creditRequired` makes the page show it. An entry in `clips` has an `action`, a `name`, the `contentHash` of the clip as authored, and a `motion` with the `contentHash` of the file the clients play: JSON that `Clip` in `vr/src/motion.rs` reads. `action` is `idle`, `sit`, `sit-idle`, `stand`, or a gesture's or mood's name; `idle-2` is another `idle`. A turn, in `context`, has a `speaker`, `user` or `live`, and its `text`.
+An entry in `avatars` has an `id`, the `file` name the page lists it by, the `contentHash` of its `.vrm`, an `exporter` with a `contentHash` of its own if it has an exporter file, a `creditLine`, and `licenseFlags` whose `creditRequired` makes the page show it. An entry in `clips` has an `action`, a `name`, the `contentHash` of the clip as authored, and a `motion` with the `contentHash` of the file the clients play: JSON that `Clip` in `vr/src/motion.rs` reads. `action` is `idle`, `sit`, `sit-idle`, `stand`, or a gesture's or mood's name; `idle-2` is another `idle`. A turn, in `context`, has a `speaker`, `user` or `live` (the figure), and its `text`.
 
 A reply's `display` holds `markdown`, a `link`, and an `image` or an `object`. An image names its `contentHash` and `mime`: PNG, JPEG, GIF or WebP. An object names its `contentHash`; only the overlay shows it. `point`, `data`, `hold` (seconds, or `false` to run on) and `clear` act on objects as [OBJECTS.md](OBJECTS.md) describes. A client fetches an image or object once the reply shows. In markdown the page renders `mermaid` fences, TeX between `$…$` or `$$…$$`, and `chart` fences: Chart.js JSON, or CSV with a header row and a label column, drawn as lines unless the fence says `chart bar` or `chart scatter`. The overlay shows markdown as plain text.
 
-## The Live call
+## Listening
 
-The call is a WebRTC session in the realtime v3 dialect, over the data channel `oai-events`.
-
-- The provider closes the call on any client event it rejects, so the page sends everything through `checkedClientEvent` in `docs/live.js`, and the overlay sends only one kind of event.
-- Live's own voice is never played: asked to read a reply aloud, it changes or drops words. Only the server's speech is heard.
-- Live cannot be trusted to hand turns to the hub, whatever it is told. The client delegates every turn itself except greetings, closings and stray sounds, by the rule in `docs/identity.js`.
-- A call's conversation cannot be trimmed, and Live follows its opening instructions less as it grows. `renew` replaces a long call at a quiet moment.
-- Never restate instructions into an open call. Live takes it as a user turn, makes up a request and delegates it.
-- A reply's `instructions` hold for later turns, and the server puts them in later sessions too.
+- The client judges where a turn begins and ends, from its sound, and sends the listener nothing between turns.
+- A client ignores a `hearing` or `heard` whose `id` is not its open conversation's.
+- Every finished turn goes to the hub except pleasantries, closings and stray sounds, by the rule in `docs/identity.js`. A closing ends the conversation.
+- The sound of speech pauses a reply being spoken; words cancel it, and without any it resumes.
 
 ## Privacy
 
 - Asleep, a client's microphone reaches only its own wake phrase spotter.
-- The optional voice filter sends Live only speech that matches the learned voice. It is not authentication: a similar voice or a recording gets through.
-- The server stores each page session's transcript, microphone audio and model audio. The recording includes speech the voice filter kept from Live.
+- The optional voice filter sends the listener only speech that matches the learned voice. It is not authentication: a similar voice or a recording gets through.
+- The server stores each page session's transcript, microphone audio and model audio. The recording includes speech the voice filter kept from the listener.

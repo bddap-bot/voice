@@ -227,7 +227,7 @@ mod tests {
     use voice_core::hub::Command;
 
     fn shown(display: Value) -> Shown {
-        let line = json!({ "id": "cube", "stamp": "o1", "commentary": ["Here it is."], "instructions": [], "display": display });
+        let line = json!({ "id": "cube", "stamp": "o1", "commentary": ["Here it is."], "display": display });
         let (reply, display) = reply(line.to_string().as_bytes()).unwrap();
         assert_eq!((reply.id.as_str(), reply.stamp.as_str(), reply.commentary.len()), ("cube", "o1", 1));
         display.unwrap()
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(cube().asset(), Some("0b"));
         assert_eq!(cube().with(Some(b"glTF".to_vec())), Display { markdown: Some("A cube".into()), object: Some(b"glTF".to_vec()), ..Display::default() });
         assert_eq!(cube().with(None), Display { markdown: Some("A cube".into()), ..Display::default() });
-        assert!(reply(br#"{"id":"a","stamp":"a","commentary":[],"instructions":[]}"#).unwrap().1.is_none());
+        assert!(reply(br#"{"id":"a","stamp":"a","commentary":[]}"#).unwrap().1.is_none());
         assert!(reply(b"{}").is_err());
     }
 
@@ -292,10 +292,9 @@ mod tests {
     #[test]
     fn a_phrase_as_the_host_sends_it_plays_whole_with_its_words() {
         let (mut hub, mut trace, now) = (Hub::new(Speaker::default(), "test".into()), Trace::default(), Duration::ZERO);
-        hub.opened();
         let mut frame: Value = serde_json::from_str(include_str!("../golden/speech.json")).unwrap();
         (frame["id"], frame["stamp"]) = ("a".into(), "a".into());
-        let (reply, display) = reply(json!({ "id": "a", "stamp": "a", "commentary": ["The printer is idle."], "instructions": [] }).to_string().as_bytes()).unwrap();
+        let (reply, display) = reply(json!({ "id": "a", "stamp": "a", "commentary": ["The printer is idle."] }).to_string().as_bytes()).unwrap();
         hub.reply(reply, display, &mut trace);
         speech(&mut hub, frame.to_string().as_bytes(), false, &mut trace, now);
         speech(&mut hub, json!({ "id": "a", "stamp": "a", "status": "complete" }).to_string().as_bytes(), true, &mut trace, now);

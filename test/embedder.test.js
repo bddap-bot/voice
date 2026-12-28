@@ -13,10 +13,9 @@ test('a sentence the figure speaks is decided on by its embedding and acted on a
   const core = await openCore();
   const decide = await learnActions(core, loadEmbedder);
   let now = 1_000_000;
-  const converse = (act, samples) => core.converse({ now, audio_seconds: 0, ...act }, samples);
-  converse({ do: 'connect', name: 'test' });
-  converse({ do: 'opened', window: 4, seeded: 0 });
-  converse({ do: 'reply', shows: false, reply: { id: 'a', stamp: 'a', commentary: ['Yes. Sorry.'], instructions: [], timing_ms: 1 } });
+  const converse = (act, samples) => core.converse({ now, ...act }, samples);
+  converse({ do: 'open', name: 'test', window: 4 });
+  converse({ do: 'reply', shows: false, reply: { id: 'a', stamp: 'a', commentary: ['Yes. Sorry.'], timing_ms: 1 } });
   const { play } = converse({ do: 'speech', id: 'a', stamp: 'a', words: [{ word: 'Yes, I agree.', at: 0 }, { word: 'Sorry for the mistake.', at: 0.001 }] }, new Float32Array(96));
   const { asked } = converse({ do: 'played', clears: 1, count: play.length });
   assert.deepEqual(asked.map(({ sentence }) => sentence), ['Yes, I agree.', 'Sorry for the mistake.']);

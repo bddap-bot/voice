@@ -1,20 +1,28 @@
+// A touch counts as a gesture only as it lifts.
+const GESTURES = ['pointerdown', 'pointerup', 'keydown'];
+
+// Resumes `context` until it closes, whatever else stops it: at once, or at the next gesture where a browser asks for one.
+export function keepRunning(context) {
+  const resume = () => {
+    if (context.state === 'closed') for (const type of GESTURES) removeEventListener(type, resume);
+    else if (context.state !== 'running') context.resume().catch(() => {});
+  };
+  for (const type of GESTURES) addEventListener(type, resume);
+  context.addEventListener('statechange', resume);
+  resume();
+}
+
 export class Microphone {
   constructor({ ended, state }) {
     this.context = new AudioContext();
     this.output = this.context.createMediaStreamDestination();
-    // An unconnected destination emits no frames, and Live's timeline (its replies too) advances only on input frames.
+    // An unconnected destination emits no frames, and a turn ends only on the quiet that is heard after it.
     this.silence = this.context.createConstantSource();
     this.silence.offset.value = 0;
     this.silence.connect(this.output);
     this.silence.start();
-    this.resume = () => {
-      if (this.context.state !== 'running' && this.context.state !== 'closed') this.context.resume().catch(() => {});
-    };
-    for (const type of ['pointerdown', 'keydown']) addEventListener(type, this.resume);
-    this.context.addEventListener('statechange', () => {
-      this.state(this.context.state);
-      this.resume();
-    });
+    this.context.addEventListener('statechange', () => this.state(this.context.state));
+    keepRunning(this.context);
     this.ended = ended;
     this.state = state;
   }
@@ -28,7 +36,7 @@ export class Microphone {
       this.context.addEventListener('statechange', settle);
       settle();
       if (this.context.state !== 'running') this.state(this.context.state);
-      this.resume();
+      if (this.context.state === 'suspended') this.context.resume().catch(() => {});
     });
   }
   async open(capture) {
@@ -64,7 +72,6 @@ export class Microphone {
     this.input = undefined;
   }
   close() {
-    for (const type of ['pointerdown', 'keydown']) removeEventListener(type, this.resume);
     this.release();
     this.output.stream.getTracks().forEach(track => track.stop());
     this.context.close();

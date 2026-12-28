@@ -37,7 +37,7 @@ The figure is hidden until the gesture or the wake phrase. Turn the left control
 | `shape` | Prints the balls a controller drawn as each given render model (`.obj`) touches the figure with. |
 | `touch` | Strokes figures with such a controller; prints how often its touches flicker and how long a step takes. |
 | `object` | Runs one 3D object against its time, instruction and memory budgets. |
-| `session` | Holds a call. |
+| `session` | Holds a conversation. |
 | `card` | Shows one display. |
 | `mouth` | Prints how the mouth moves to a phrase of speech. |
 | `turn` | Finds where turns end in a recording. |

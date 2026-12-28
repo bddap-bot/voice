@@ -2,7 +2,7 @@ import { AUDIBLE, median, wordsOf as words } from './live-capture.js';
 
 const SPAN_GAP_MS = 600;
 const MIN_SPAN_MS = 100;
-// How long after a turn's speech ends the page may still act on it, as Live's transcript of its last words arrives.
+// How long after a turn's speech ends the page may still act on it, as its words are heard.
 export const HEARD_FOR_MS = 3000;
 // How far a stretch of speech may end before a stop and still count as cut by it.
 const CUT_REACH_MS = 100;
@@ -34,7 +34,7 @@ export function assessLatency({ turns, audible, transcript, handOffs }) {
   return turns.map((turn) => {
     const until = turn.untilAt;
     const spans = audible.filter((span) => span.ch === turn.ch);
-    const heard = transcript.filter(({ at }) => at >= turn.sayAt && at < until).map(({ text }) => text).join('').trim();
+    const heard = transcript.filter(({ at }) => at >= turn.sayAt && at < until).map(({ text }) => text).join(' ').trim();
     const handed = handOffs.find(({ at }) => at >= turn.onsetAt && at < until);
     const carried = new Set(words(handed?.text ?? ''));
     const row = { ch: turn.ch, key: turn.key, planned: turn.kind, kind: turn.kind === 'barge' ? 'barge' : handed ? 'hub' : 'alone', source: turn.source, text: turn.text, heard, ...wordErrors(turn.text, heard), handOffMs: handed ? handed.at - turn.offsetAt : null, leftOut: handed ? words(heard).filter((word) => !carried.has(word)).length : null };
@@ -102,7 +102,7 @@ export function table(totals) {
     '|---|---|',
     `| speech end → first audio of an instant hub's reply | ${spread(totals.firstAudio)} |`,
     `| speech end → hand-off to the hub | ${spread(totals.handOff, 'never handed off')} |`,
-    `| hand-offs missing a word Live heard of their turn | ${totals.leftOut} of ${totals.handOff.n} |`,
+    `| hand-offs missing a word heard in their turn | ${totals.leftOut} of ${totals.handOff.n} |`,
     `| pleasantries handed to the hub | ${totals.pleasantries.handed} of ${totals.pleasantries.n} |`,
     `| hub replies heard whole | ${whole} of ${totals.replies.length}; ${cut} cut short |`,
     `| barge-in onset → speaker silent | ${spread(totals.bargeInStop, 'with the speaker already quiet at the onset')} |`,

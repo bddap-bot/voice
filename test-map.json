@@ -219,15 +219,6 @@
     },
     {
       "paths": [
-        "test/fixtures/delegated-reply-capture.json"
-      ],
-      "tests": [
-        "nix-build vr/default.nix --no-out-link"
-      ],
-      "why": "the recorded delegated-reply sessions are replayed against the native client by the overlay host's build"
-    },
-    {
-      "paths": [
         "src/picture.js",
         "src/figure.js",
         "scripts/picture-parity.mjs"

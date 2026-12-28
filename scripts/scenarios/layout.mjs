@@ -40,8 +40,8 @@ export async function send_only(bytes) {
   }
   else if (value.startsWith('puppet-select\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('puppet-selected\\n'+JSON.stringify({id:request.id}))); }
   else if (value === 'wake-model') push(enc.encode('wake-model-none'));
-  else if (value.startsWith('offer\\n')) { const offer=JSON.parse(value.slice(6)); push(enc.encode('answer\\n'+JSON.stringify({offer_id:offer.id,sdp:'answer',context_turns:20}))); }
-  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('reply\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],instructions:[],timing_ms:42,stamp:'fixture'}))); }
+  else if (value.startsWith('listen\\n')) { const { id } = JSON.parse(value.slice(7)); globalThis.__smokeHear = (text) => push(enc.encode('heard\\n'+JSON.stringify({id,text,seconds:1,by:'fixture',ms:1}))); push(enc.encode('listening\\n'+JSON.stringify({id,context_turns:20}))); }
+  else if (value.startsWith('delegate\\n')) { const request=JSON.parse(value.slice(value.indexOf('\\n')+1)); push(enc.encode('reply\\n'+JSON.stringify({id:request.id,commentary:['The fixture is complete.'],timing_ms:42,stamp:'fixture'}))); }
   else if (value.startsWith('hub-ack\\n')) {
     const { id, stamp } = JSON.parse(value.slice(8));
     push(enc.encode(speechFrame(id, stamp, 'The fixture is complete.', { level: 0 })));
@@ -63,20 +63,18 @@ export class PuppetRuntime {
 const browserMocks = `
 Object.defineProperty(navigator,'mediaDevices',{value:Object.assign(new EventTarget(),{getUserMedia:async()=>new AudioContext().createMediaStreamDestination().stream})});
 class Recorder extends EventTarget { static isTypeSupported(){return true} start(){this.state='recording'} stop(){this.state='inactive';this.dispatchEvent(new Event('stop'))} } globalThis.MediaRecorder=Recorder;
-class Channel extends EventTarget { constructor(){super();this.readyState='open';this.sent=[]} send(data){this.sent.push(JSON.parse(data))} close(){this.readyState='closed'} }
-class Peer extends EventTarget { constructor(){super();this.connectionState='new';this.iceGatheringState='complete';this.localDescription={sdp:'offer'}} createDataChannel(){this.channel=new Channel();globalThis.__smokeChannel=this.channel;return this.channel}async createOffer(){return {type:'offer',sdp:'offer'}}async setLocalDescription(v){this.localDescription=v}async setRemoteDescription(){queueMicrotask(()=>this.channel.dispatchEvent(new MessageEvent('message',{data:JSON.stringify({type:'session.started',session:{model:'live-model',delegation:{type:'client'}}})})))}addTrack(){}async getStats(){return new Map()}close(){this.connectionState='closed';this.dispatchEvent(new Event('connectionstatechange'))} } globalThis.RTCPeerConnection=Peer;
 globalThis.__voiceStartSpotter=async()=>({close(){}});
 globalThis.__voiceTurn={prepareTurn(){},listenForTurns:async()=>({close(){}})};
 globalThis.__voiceLoadEmbedder=async()=>async(texts)=>texts.map(()=>[1]);
 const cache=new Map();Object.defineProperty(globalThis,'caches',{value:{open:async()=>({match:async(r)=>cache.get(r.url)?.clone(),put:async(r,v)=>cache.set(r.url,v.clone())})}});
 `;
 
-// What the page is put through between samples. A run against the deployed backend poses the puppet itself, since a conversation would open a Live session there from a browser without a microphone.
+// What the page is put through between samples. A run against the deployed backend poses the puppet itself, since a conversation would open there from a browser without a microphone.
 export const transitions = (onDeployed) => onDeployed
   ? ["__smokeRuntime.pose('stand')", "__smokeRuntime.pose('sit')"]
   : ["document.querySelector('#puppet').click()", "document.querySelector('#puppet').click()"];
 
-const CONVERSATION = `(async()=>{while(!globalThis.__smokeChannel){if(document.querySelector('#status').classList.contains('err'))throw new Error('fixture session did not open: '+document.querySelector('#status').textContent);await new Promise(done=>setTimeout(done,10))}const emit=(event)=>__smokeChannel.dispatchEvent(new MessageEvent('message',{data:JSON.stringify(event)}));emit({type:'output_transcript.added',item:{id:'fixture_out',type:'output_transcript',text:'I will inspect the fixture.'},start_ms:0,end_ms:20});emit({type:'input_transcript.added',item:{id:'fixture_in',type:'input_transcript',text:'Check the fixture stream.'}});emit({type:'delegation.created',item:{id:'fixture',type:'delegation',content:[{type:'input_text',text:'Check the fixture stream.'}],handoff_id:'fixture_handoff',target:'client'}});while(!globalThis.__smokeReceipt)await new Promise(resolve=>setTimeout(resolve,10));if (__smokeReceipt.said !== "The fixture is complete.") throw new Error("wrong speech receipt")})()`;
+const CONVERSATION = `(async()=>{while(document.querySelector('#puppet').getAttribute('aria-pressed')!=='true'){if(document.querySelector('#status').classList.contains('err'))throw new Error('fixture session did not open: '+document.querySelector('#status').textContent);await new Promise(done=>setTimeout(done,10))}__smokeHear('Check the fixture stream.');while(!globalThis.__smokeReceipt)await new Promise(resolve=>setTimeout(resolve,10));if (__smokeReceipt.said !== "The fixture is complete.") throw new Error("wrong speech receipt")})()`;
 
 async function setup(onDeployed) {
   const saved = (token) => `localStorage.setItem('voice.token', ${JSON.stringify(token)});`;

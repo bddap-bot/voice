@@ -15,7 +15,7 @@ export async function run({ output, recorded }) {
   const replies = sessions.flatMap(({ turns, dismissal }) => [...turns, dismissal].map(({ reply }) => reply)).filter(Boolean);
   const rows = [];
   await converse({ output, spoken, replies }, async ({ capture, now, log, mark, pressed, speak, within, handedOff, start, finish, reply, settle }) => {
-    for (const { name, standing, turns, dismissal } of sessions) {
+    for (const { name, turns, dismissal } of sessions) {
       const opened = await start();
       let failure = null;
       let handOffs = 0;
@@ -25,7 +25,7 @@ export async function run({ output, recorded }) {
         await speak(`${name}-${index}`);
         if (await handedOff(asked, 20000)) {
           handOffs++;
-          await reply(turn.reply, standing);
+          await reply(turn.reply);
         }
         try { await settle(); } catch (error) { if (!(error instanceof SessionEnded)) throw error; failure = `ended before the dismissal, after turn ${index}: ${error.message}`; break; }
       }
@@ -37,7 +37,7 @@ export async function run({ output, recorded }) {
         await within(30000, async () => {
           if (!delegated && framesOf(capture, 'delegate').some(({ at }) => at >= since)) {
             delegated = true;
-            if (dismissal.reply) await reply(dismissal.reply, standing);
+            if (dismissal.reply) await reply(dismissal.reply);
           }
           return !await pressed();
         });

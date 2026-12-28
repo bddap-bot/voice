@@ -1,11 +1,11 @@
-// Stands in the page's way to its relay: the call is the backend's, and the hub and its speech are the rig's. The page is offered no avatar, whose download would share the call's link.
+// Stands in the page's way to its relay: the listener is the backend's, and the hub and its speech are the rig's. The page is offered no avatar, whose download would share the call's link.
 import * as relay from './page-relay.js';
 
 export default relay.default;
 export const { init } = relay;
 const CATALOGS = { puppets: { active: null, avatars: [] }, clips: { clips: [] } };
-const RIGS = ['draft', 'delegate', 'ended', 'hub-ack', 'hub-heard', 'speech-cancel'];
-const KEPT = ['delegate', 'offer', 'renew', 'cancel', 'telemetry', 'hub-ack', 'hub-heard', 'speech-cancel', 'answer', 'offer-error', 'reply', 'hub-error', 'error'];
+const RIGS = ['delegate', 'hub-ack', 'hub-heard', 'speech-cancel'];
+const KEPT = ['delegate', 'listen', 'listening', 'listen-error', 'speaking', 'spoken', 'hearing', 'heard', 'cancel', 'telemetry', 'hub-ack', 'hub-heard', 'speech-cancel', 'reply', 'hub-error', 'error'];
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 const frames = globalThis.__frames = [];
@@ -51,11 +51,11 @@ const hub = globalThis.__hub = {
   speech: {},
   // What the hub answers every hand-off with, at once.
   answer: null,
-  reply(text, instructions = []) {
+  reply(text) {
     if (!hub.speech[text]) throw new Error(`no speech for the reply ${JSON.stringify(text)}`);
     const stamp = crypto.randomUUID();
     saying.set(stamp, text);
-    deliver(frame('reply', { id: request?.id ?? stamp, commentary: [text], instructions, timing_ms: 0, stamp }));
+    deliver(frame('reply', { id: request?.id ?? stamp, commentary: [text], timing_ms: 0, stamp }));
   },
 };
 export async function send_only(bytes) {

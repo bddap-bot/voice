@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::action::{self, Actions, Asked};
-use crate::conversation::{Entry, Snapshot, Trace, Wake};
+use crate::conversation::{Entry, Snapshot, Trace, Turn};
 use crate::hub::{self, Command, Cue, Hub, Player, Reply, Word};
 use crate::playback::{self, Playback};
 use crate::speaker::{self, Enrollment, Gate, GrantedAudio, Listener};
@@ -92,7 +92,7 @@ extern "C" fn constants() {
         "wake": { "chunk": wake::CHUNK, "window": wake::WINDOW, "width": wake::WIDTH, "mel": [1, wake::CONTEXT + wake::CHUNK], "embedding": [1, wake::FRAMES, wake::BINS, 1] },
         "speaker": { "chunk": speaker::CHUNK, "url": speaker::URL, "sha256": speaker::SHA256, "bins": speaker::BINS, "threshold": speaker::THRESHOLD, "windows": speaker::WINDOWS },
         "action": { "model": action::MODEL, "examples": action::examples().collect::<Vec<_>>() },
-        "playback": { "rate": Page::RATE, "signOffQuietMs": milliseconds(hub::SIGN_OFF_QUIET), "renewIdleMs": milliseconds(hub::RENEW_IDLE), "renewQuietMs": milliseconds(hub::RENEW_QUIET) },
+        "playback": { "rate": Page::RATE, "signOffQuietMs": milliseconds(hub::SIGN_OFF_QUIET) },
         "turn": { "url": turn::URL, "sha256": turn::SHA256, "graph": turn::GRAPH, "weights": turn::WEIGHTS, "frame": turn::FRAME },
     }));
 }
@@ -115,22 +115,20 @@ extern "C" fn turn_frame() -> usize {
     give(&with(&JUDGE, |judge| judge.frame()).unwrap_or_default())
 }
 
-/// What the model's answer changed, as text.
+/// What the model's answer for the newest frame says happened, as text; the answer is how many samples there are of the turn, which come after its opening and before its end.
 #[no_mangle]
-extern "C" fn turn_verdict(speech: f32, turn: f32) {
-    let (_, calls) = with(&JUDGE, |judge| judge.verdict(speech, turn));
-    say(calls.into_iter().map(|call| match call {
-        turn::Call::Open => json!({ "ended": false }),
-        turn::Call::Ended(end) => json!({ "ended": true, "speechEnd": end.as_secs_f64() * 1000.0 }),
-        turn::Call::Onset(level) => json!({ "onset": level }),
-    }).collect());
-}
-
-/// Whether the first of the pair of texts in holds the second, whatever its case, spacing and punctuation.
-#[no_mangle]
-extern "C" fn includes_phrase() -> bool {
-    let (text, phrase): (String, String) = WORDS.with_borrow(|words| serde_json::from_slice(words)).expect("a pair of texts");
-    crate::identity::includes_phrase(&text, &phrase)
+extern "C" fn turn_verdict(speech: f32, turn: f32) -> usize {
+    let (mut said, mut samples) = (Vec::new(), Vec::new());
+    for call in with(&JUDGE, |judge| judge.verdict(speech, turn)) {
+        match call {
+            turn::Call::Onset(level) => said.push(json!({ "onset": level })),
+            turn::Call::Open => said.push(json!({ "ended": false })),
+            turn::Call::Speech(more) => samples = more,
+            turn::Call::Ended(end) => said.push(json!({ "ended": true, "speechEnd": milliseconds(end) })),
+        }
+    }
+    say(said.into());
+    give(&samples)
 }
 
 /// Hears a stream afresh.
@@ -381,13 +379,12 @@ struct Conversation {
     /// The trace's revision the page has seen.
     seen: u64,
     hub: Hub<Page, String>,
-    open: bool,
     actions: Actions,
 }
 
 impl Default for Conversation {
     fn default() -> Self {
-        let mut asleep = Conversation { trace: Trace::default(), seen: 0, hub: Hub::new(Page::default(), String::new()), open: false, actions: Actions::default() };
+        let mut asleep = Conversation { trace: Trace::default(), seen: 0, hub: Hub::new(Page::default(), String::new()), actions: Actions::default() };
         asleep.hub.ended(&mut asleep.trace, Duration::ZERO);
         asleep
     }
@@ -412,19 +409,17 @@ extern "C" fn action_decide() {
 #[derive(Deserialize)]
 #[serde(tag = "do", rename_all = "camelCase", rename_all_fields = "camelCase")]
 enum Act {
-    /// Takes up what an earlier page kept, whose conversation, if it was in one, ended `slept_at`.
-    Restore { kept: Value, slept_at: Option<f64> },
+    /// Takes up what an earlier page kept.
+    Restore { kept: Value },
     Keep,
-    /// Opens a call: a conversation called `name`, or without one a call that carries on the current conversation.
-    Connect { name: Option<String> },
-    /// What the call's offer carries.
-    Offer,
-    Opened { window: usize, seeded: usize },
+    /// Opens a conversation called `name`, in which the hub takes up to `window` turns of context.
+    Open { name: String, window: usize },
+    /// Asks for the newest turns, for whoever listens to the next.
+    Recent,
+    Speaking,
+    Spoken,
+    Hearing { text: String },
     Heard { text: String },
-    ModelSaid { text: String },
-    ModelDone,
-    Delegated { id: String },
-    Turn { ended: bool, speech_end: Option<f64> },
     /// The page shows the reply's display once its stamp comes back.
     Reply { reply: Reply, shows: bool },
     /// The samples in.
@@ -434,8 +429,6 @@ enum Act {
     Shared { id: String, material: String },
     Played { clears: u32, count: usize },
     Step,
-    /// The page goes away, perhaps to be taken up again.
-    Leave,
     Ended,
     Forget,
 }
@@ -443,8 +436,6 @@ enum Act {
 #[derive(Deserialize)]
 struct Asking {
     now: f64,
-    /// How long the call has run.
-    audio_seconds: f64,
     #[serde(flatten)]
     act: Act,
 }
@@ -454,15 +445,15 @@ struct Asking {
 struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     kept: Option<Snapshot>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    offer: Option<Wake>,
     signed_off: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent: Option<Vec<Turn>>,
 }
 
 /// Does the act in the text in, then what has come due. The answer is how many samples there are to play, once the playback is cleared if `cleared` counts a clear; the rest is text.
 #[no_mangle]
 extern "C" fn converse() -> usize {
-    let Asking { now, audio_seconds, act } = WORDS.with_borrow(|words| serde_json::from_slice(words)).expect("an act");
+    let Asking { now, act } = WORDS.with_borrow(|words| serde_json::from_slice(words)).expect("an act");
     let now = duration(now);
     CONVERSATION.with_borrow_mut(|conversation| {
         let answer = conversation.act(act, now);
@@ -471,7 +462,6 @@ extern "C" fn converse() -> usize {
         let log: Vec<(usize, &Entry)> = trace.changed(*seen).collect();
         let out: Vec<Value> = hub.drain().into_iter().map(|command| match command {
             Command::Frame(verb, body) => json!({ "frame": verb, "body": body }),
-            Command::Tell(direction) => json!({ "tell": direction }),
             Command::Record(name, detail) => json!({ "record": name, "detail": detail }),
         }).collect();
         let (mut words, mut asked) = (Vec::new(), Vec::new());
@@ -486,8 +476,7 @@ extern "C" fn converse() -> usize {
         let shows: Vec<String> = std::iter::from_fn(|| hub.take_display()).collect();
         let cleared = std::mem::take(&mut hub.player.cleared).then_some(hub.player.clears);
         say(json!({
-            "answer": answer, "out": out, "words": words, "asked": asked, "action": action, "shows": shows, "cleared": cleared, "log": log, "due": due.map(milliseconds), "owed": hub.owed(), "held": hub.holding(),
-            "renewable": hub.renewable() && hub::renewal_wanted(trace, audio_seconds), "turns": trace.session_turns(),
+            "answer": answer, "out": out, "words": words, "asked": asked, "action": action, "shows": shows, "cleared": cleared, "log": log, "due": due.map(milliseconds), "owed": hub.owed(),
         }));
         *seen = trace.revision();
         give(&std::mem::take(&mut hub.player.outgoing))
@@ -499,30 +488,29 @@ impl Conversation {
         let Conversation { trace, hub, .. } = self;
         let mut answer = Answer::default();
         match act {
-            Act::Restore { kept, slept_at } => {
+            Act::Restore { kept } => {
                 if let Ok(kept) = serde_json::from_value(kept) {
                     *trace = Trace::restore(kept);
                 }
-                if let Some(at) = slept_at {
-                    trace.slept(duration(at));
-                }
             }
             Act::Keep => answer.kept = Some(trace.snapshot()),
-            Act::Connect { name: Some(name) } => *hub = Hub::new(std::mem::take(&mut hub.player), name),
-            Act::Connect { name: None } => hub.connect(),
-            Act::Offer => answer.offer = Some(if self.open { trace.continuation() } else { trace.wake(now) }),
-            Act::Opened { window, seeded } => {
-                trace.opened(window, seeded);
+            Act::Open { name, window } => {
+                trace.window = window;
                 hub.player.stop();
-                hub.opened();
-                self.open = true;
+                // A turn may begin before the conversation it is in.
+                let (unheard, talking) = (hub.unheard, hub.talking);
+                *hub = Hub::new(std::mem::take(&mut hub.player), name);
+                (hub.unheard, hub.talking) = (unheard, talking);
             }
-            Act::Heard { text } => hub.heard(&text, trace, now),
-            Act::ModelSaid { text } => answer.signed_off = hub.model_said(&text),
-            Act::ModelDone => hub.model_done(trace),
-            Act::Delegated { id } => hub.delegated(&id, trace, now),
-            Act::Turn { ended: true, speech_end } => hub.turn_ended(speech_end.map(duration)),
-            Act::Turn { ended: false, .. } => hub.turn_open(),
+            Act::Recent => answer.recent = Some(trace.recent()),
+            Act::Speaking => hub.speaking(),
+            Act::Spoken => hub.spoken(),
+            Act::Hearing { text } => hub.hearing(&text, trace, now),
+            Act::Heard { text } => {
+                let slept = hub.sleeping();
+                hub.heard(&text, trace, now);
+                answer.signed_off = hub.sleeping() && !slept;
+            }
             Act::Reply { reply, shows } => {
                 let shown = shows.then(|| reply.stamp.clone());
                 hub.reply(reply, shown, trace);
@@ -540,16 +528,9 @@ impl Conversation {
                 }
             }
             Act::Step => {}
-            Act::Leave => hub.leave(trace, now),
             Act::Ended => {
-                let open = std::mem::take(&mut self.open);
-                if open {
-                    hub.leave(trace, now);
-                }
                 hub.ended(trace, now);
-                if open {
-                    trace.slept(now);
-                }
+                trace.slept();
             }
             Act::Forget => *trace = Trace::default(),
         }

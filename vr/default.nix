@@ -132,7 +132,7 @@ let
     pname = "voice-vr";
     src = pkgs.lib.fileset.toSource {
       root = ./..;
-      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/delegated-reply-capture.json ../test/fixtures/wake-phrase.json ../test/fixtures/action-sentences.json ];
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ./golden ./visemes ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ../docs/wake/melspectrogram.onnx ../docs/wake/embedding_model.onnx ../scripts/wake-demo.json ../test/fixtures/wake-phrase.json ../test/fixtures/action-sentences.json ];
     };
     preBuild = withDeps deps;
     cargoTestFlags = [ "--workspace" ];

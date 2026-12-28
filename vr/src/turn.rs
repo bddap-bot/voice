@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use tract_onnx::prelude::*;
@@ -9,13 +8,13 @@ use voice_core::turn::{Call, FRAME, GRAPH};
 use crate::clock;
 use crate::speaker::Decimator;
 
-/// A judge further behind the microphone than this hands off on a stale call.
+/// A judge further behind the microphone than this ends turns late.
 const LAG: Duration = Duration::from_millis(200);
 
 /// SAVA's streaming step: 40 ms of 16 kHz audio and the state the step before returned, to P(speech) of the frame three back, P(the turn has ended) and the next state.
 pub struct Model {
     plan: TypedSimplePlan<TypedModel>,
-    initial: TVec<TValue>,
+    initial: TVec<Arc<Tensor>>,
 }
 
 impl Model {
@@ -40,7 +39,7 @@ impl Model {
     }
 
     pub fn stream(&self) -> Stream<'_> {
-        Stream { model: self, state: self.initial.clone() }
+        Stream { model: self, state: self.initial.iter().cloned().map(TValue::Const).collect() }
     }
 }
 
@@ -64,19 +63,28 @@ impl Stream<'_> {
     }
 }
 
-/// `voice-vr turn <audio>`: each 40 ms frame of a recording (mono 32-bit float at 16 kHz) as the judge hears it, then the time each frame took.
+/// `voice-vr turn <audio>`: each 40 ms frame of a recording (mono 32-bit float at 16 kHz) as the judge hears it and whether a turn is open after it, then the time each frame took.
 pub fn replay(args: &[String]) -> Result<(), String> {
     let [audio] = args else { return Err("usage: voice-vr turn <audio.f32>".into()) };
     let model = Model::load(&std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or("VOICE_VR_TURN_MODEL is not set")?)?;
     let bytes = std::fs::read(audio).map_err(|error| format!("{audio}: {error}"))?;
     let samples: Vec<f32> = voice_core::floats(&bytes).collect();
     let (mut stream, mut judge) = (model.stream(), voice_core::turn::Judge::default());
-    let mut took = Vec::new();
-    for (index, chunk) in samples.chunks_exact(FRAME).enumerate() {
+    let (mut took, mut open) = (Vec::new(), false);
+    judge.heard(&samples, Duration::from_secs_f64(samples.len() as f64 / voice_core::RATE as f64));
+    while let Some(frame) = judge.frame() {
+        let index = took.len();
         let started = Instant::now();
-        let (speech, turn) = stream.run(chunk)?;
+        let (speech, turn) = stream.run(&frame)?;
         took.push(started.elapsed().as_secs_f64() * 1000.0);
-        println!("{index} {speech:.4} {turn:.4} {}", u8::from(judge.verdict(speech, turn).0));
+        for call in judge.verdict(speech, turn) {
+            match call {
+                Call::Open => open = true,
+                Call::Ended(_) => open = false,
+                Call::Onset(_) | Call::Speech(_) => {}
+            }
+        }
+        println!("{index} {speech:.4} {turn:.4} {}", u8::from(open));
     }
     took.sort_by(f64::total_cmp);
     let at = |share: f64| took.get(((took.len() as f64 - 1.0) * share).round() as usize).copied().unwrap_or(f64::NAN);
@@ -84,112 +92,133 @@ pub fn replay(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// What a tap hears, under the number of the session it belongs to: a session that has ended may still send a frame or two.
-enum Heard {
-    Start(u64),
-    Audio(u64, Duration, Vec<f32>),
+fn load() -> Result<Model, String> {
+    let started = Instant::now();
+    let model = std::env::var_os("VOICE_VR_TURN_MODEL").ok_or_else(|| "VOICE_VR_TURN_MODEL is not set".to_owned()).and_then(|path| Model::load(Path::new(&path)));
+    match &model {
+        Ok(_) => tracing::info!("turn model loaded in {:.1} s", started.elapsed().as_secs_f32()),
+        Err(error) => tracing::error!("{error}: no conversation can hear"),
+    }
+    model
 }
 
-/// The judge's tap on one session's microphone, as Live hears it: at the model's rate.
+/// The turn model, loaded once for every session.
+pub struct Judge(Arc<OnceLock<Result<Model, String>>>);
+
+impl Judge {
+    pub fn start() -> Judge {
+        let model = Arc::new(OnceLock::new());
+        let loading = model.clone();
+        std::thread::spawn(move || {
+            loading.get_or_init(load);
+        });
+        Judge(model)
+    }
+
+    /// A tap on a new session's microphone, judged on a thread of its own so that a slow verdict never holds up the capture; dropping the tap ends the thread.
+    pub fn tap(&self) -> Tap {
+        let (heard, hearing) = mpsc::channel();
+        let (call, calls) = mpsc::channel();
+        let model = self.0.clone();
+        std::thread::spawn(move || {
+            if let Err(error) = model.get_or_init(load).as_ref().map_err(String::clone).and_then(|model| judge(model, hearing, &call)) {
+                let _ = call.send(Err(error));
+            }
+        });
+        Tap { model: self.0.clone(), decimator: Decimator::new(), heard, calls }
+    }
+}
+
+/// Samples at the model's rate, and when the last of them was captured.
+type Heard = (Duration, Vec<f32>);
+
+/// One session's microphone as the server is to hear it, and what the judge says happened in it.
 pub struct Tap {
+    model: Arc<OnceLock<Result<Model, String>>>,
     decimator: Decimator,
     heard: mpsc::Sender<Heard>,
-    session: u64,
+    calls: mpsc::Receiver<Result<Call, String>>,
 }
 
 impl Tap {
     pub fn push(&mut self, frame: &[f32]) {
         let mut decimated = Vec::new();
         self.decimator.push(frame, &mut decimated);
-        let _ = self.heard.send(Heard::Audio(self.session, clock::now(), decimated));
+        let _ = self.heard.send((clock::now(), decimated));
+    }
+
+    /// Whether the model has loaded, or why it cannot.
+    pub fn ready(&self) -> Result<bool, String> {
+        self.model.get().map_or(Ok(false), |model| model.as_ref().map(|_| true).map_err(String::clone))
+    }
+
+    /// The next call not yet taken, or why there will be no more.
+    pub fn call(&self) -> Result<Option<Call>, String> {
+        match self.calls.try_recv() {
+            Ok(call) => call.map(Some),
+            Err(mpsc::TryRecvError::Empty) => Ok(None),
+            Err(mpsc::TryRecvError::Disconnected) => Err("the turn judge stopped".into()),
+        }
     }
 }
 
-/// SAVA on its own thread, streaming what Live hears, so a verdict never holds up a rendered frame; it reports each change of whether the turn has ended, and each start of speech.
-pub struct Judge {
-    heard: mpsc::Sender<Heard>,
-    calls: mpsc::Receiver<Call>,
-    sessions: AtomicU64,
-}
-
-impl Judge {
-    pub fn start() -> Judge {
-        let (heard, hearing) = mpsc::channel::<Heard>();
-        let (call, calls) = mpsc::channel();
-        std::thread::spawn(move || {
-            let started = Instant::now();
-            let model = match std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or_else(|| "VOICE_VR_TURN_MODEL is not set".to_owned()).and_then(|path| Model::load(&path)) {
-                Ok(model) => model,
-                Err(error) => return tracing::warn!("{error}: every hand-off waits for the quiet"),
-            };
-            tracing::info!("turn model loaded in {:.1} s", started.elapsed().as_secs_f32());
-            let mut current = 0;
-            let mut hearing_now: Option<(Stream, voice_core::turn::Judge)> = None;
-            let mut behind = false;
-            while let Ok(heard) = hearing.recv() {
-                let (samples, at) = match heard {
-                    Heard::Start(session) => {
-                        current = session;
-                        hearing_now = Some((model.stream(), voice_core::turn::Judge::default()));
-                        if call.send(Call::Open).is_err() {
-                            return;
-                        }
-                        continue;
-                    }
-                    Heard::Audio(session, at, samples) if session == current => (samples, at),
-                    Heard::Audio(..) => continue,
-                };
-                let lag = clock::now().saturating_sub(at);
-                if (lag > LAG) != behind {
-                    behind = lag > LAG;
-                    tracing::warn!("the turn judge {} the microphone: {} ms behind", if behind { "has fallen behind" } else { "has caught up with" }, lag.as_millis());
+/// Judges a microphone from silence until its tap is dropped.
+fn judge(model: &Model, hearing: mpsc::Receiver<Heard>, calls: &mpsc::Sender<Result<Call, String>>) -> Result<(), String> {
+    let (mut stream, mut judge) = (model.stream(), voice_core::turn::Judge::default());
+    let mut behind = false;
+    for (at, samples) in hearing {
+        let lag = clock::now().saturating_sub(at);
+        if (lag > LAG) != behind {
+            behind = lag > LAG;
+            tracing::warn!("the turn judge {} the microphone: {} ms behind", if behind { "has fallen behind" } else { "has caught up with" }, lag.as_millis());
+        }
+        judge.heard(&samples, at);
+        while let Some(frame) = judge.frame() {
+            let (speech, turn) = stream.run(&frame)?;
+            for call in judge.verdict(speech, turn) {
+                match call {
+                    Call::Open => tracing::info!("turn open"),
+                    Call::Ended(_) => tracing::info!("turn ended"),
+                    Call::Onset(_) | Call::Speech(_) => {}
                 }
-                let Some((stream, judge)) = &mut hearing_now else { continue };
-                judge.heard(&samples, at);
-                let mut calls = Vec::new();
-                let judged = std::iter::from_fn(|| judge.frame()).map(|frame| stream.run(&frame)).collect::<Vec<_>>();
-                for verdict in judged {
-                    match verdict {
-                        Ok((speech, turn)) => calls.extend(judge.verdict(speech, turn).1),
-                        Err(error) => {
-                            tracing::warn!("{error}: hand-offs wait for the quiet until the next session");
-                            hearing_now = None;
-                            calls = vec![Call::Open];
-                            break;
-                        }
-                    }
-                }
-                for each in calls {
-                    match each {
-                        Call::Ended(_) => tracing::info!("turn ended"),
-                        Call::Open => tracing::info!("turn open"),
-                        Call::Onset(_) => {}
-                    }
-                    if call.send(each).is_err() {
-                        return;
-                    }
+                if calls.send(Ok(call)).is_err() {
+                    return Ok(());
                 }
             }
-        });
-        Judge { heard, calls, sessions: AtomicU64::new(0) }
+        }
     }
-
-    /// A tap on a new session's microphone: its stream starts from silence.
-    pub fn tap(&self) -> Tap {
-        let session = self.sessions.fetch_add(1, Ordering::Relaxed) + 1;
-        let _ = self.heard.send(Heard::Start(session));
-        Tap { decimator: Decimator::new(), heard: self.heard.clone(), session }
-    }
-
-    /// Each change since the last call of whether the turn has ended, and each start of speech.
-    pub fn calls(&self) -> Vec<Call> {
-        self.calls.try_iter().collect()
-    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_model_that_cannot_load_ends_its_sessions_with_the_reason() {
+        let judge = Judge(Arc::new(OnceLock::from(Err("no model".to_owned()))));
+        let tap = judge.tap();
+        assert_eq!(tap.ready(), Err("no model".into()));
+        let ended = std::iter::from_fn(|| Some(tap.call())).find(|call| *call != Ok(None));
+        assert_eq!(ended, Some(Err("no model".into())));
+    }
+
+    #[test]
+    fn a_tap_hands_over_the_audio_of_a_turn_between_its_opening_and_its_end() {
+        let recorded: Vec<f32> = voice_core::floats(&std::fs::read(format!("{}/leijun-sr-1.f32", std::env::var("VOICE_VR_SPEECH").expect("VOICE_VR_SPEECH names the recorded speech"))).unwrap()).collect();
+        let judge = Judge::start();
+        let mut tap = judge.tap();
+        for frame in recorded.chunks(960).chain(std::iter::repeat_n(&[0.0; 960][..], 200)) {
+            tap.push(frame);
+        }
+        // Without its sender the judge finishes what it was given and stops.
+        tap.heard = mpsc::channel().0;
+        let mut turn: Vec<Call> = tap.calls.iter().map(Result::unwrap).filter(|call| !matches!(call, Call::Onset(_))).collect();
+        turn.truncate(turn.iter().position(|call| matches!(call, Call::Ended(_))).expect("the turn ends") + 1);
+        assert_eq!(turn[0], Call::Open);
+        let samples: usize = turn[1..turn.len() - 1].iter().map(|call| if let Call::Speech(samples) = call { samples.len() } else { panic!("{call:?} within a turn") }).sum();
+        assert!(samples > voice_core::RATE, "{samples} samples");
+    }
 
     #[test]
     fn the_judge_hears_recorded_speech_as_the_published_model_does() {

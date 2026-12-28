@@ -152,14 +152,14 @@ impl Decision {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{identity, includes_phrase, page_wake_phrase};
+    use crate::identity::{identity, page_wake_phrase, phrase_key};
 
     const DEMO: &[u8] = include_bytes!("../../../scripts/wake-demo.json");
 
     #[test]
     fn the_overlay_and_the_page_listen_for_different_phrases() {
-        let (page, overlay) = (&page_wake_phrase(), &identity().vr_wake_phrase);
-        assert!(!includes_phrase(overlay, page) && !includes_phrase(page, overlay), "{page:?} / {overlay:?}");
+        let (page, overlay) = (phrase_key(&page_wake_phrase()), phrase_key(&identity().vr_wake_phrase));
+        assert!(!overlay.contains(&page) && !page.contains(&overlay), "{page:?} / {overlay:?}");
     }
 
     #[test]

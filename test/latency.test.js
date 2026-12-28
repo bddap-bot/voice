@@ -20,7 +20,7 @@ const fixture = () => ({
     { ch: 0, key: 'stop', kind: 'barge', source: 'piper', text: 'Wait, hold on', sayAt: 12000, onsetAt: 12100, offsetAt: 13000, untilAt: 16000 },
   ],
   audible: [{ ch: 0, start: 1800, end: 3000 }, { ch: 0, start: 8500, end: 12700 }, { ch: 0, start: 14000, end: 15000 }],
-  transcript: [{ at: 1200, text: 'Hello there.' }, { at: 7300, text: 'He hoped there would be' }, { at: 7400, text: ' stew.' }, { at: 13300, text: 'Wait, hold on.' }],
+  transcript: [{ at: 1200, text: 'Hello there.' }, { at: 7300, text: 'He hoped there would be' }, { at: 7400, text: 'stew.' }, { at: 13300, text: 'Wait, hold on.' }],
   handOffs: [{ at: 7900, text: 'He hoped there would be stew' }],
   stops: [{ at: 12400, type: 'pause' }, { at: 12650, type: 'cancel' }],
   replies: [{ heard: 'spoken', spoken: true }, { heard: 'cut', spoken: false }, { heard: 'spoken', spoken: false }],
@@ -40,7 +40,7 @@ test('each turn reads its first audio, hand-off, barge-in stop and heard words f
   assert.equal(totals.bargeInStop.median, 600);
 });
 
-test('a hand-off missing a word Live heard of its turn is counted', () => {
+test('a hand-off missing a word heard in its turn is counted', () => {
   const data = fixture();
   assert.equal(summary(assessLatency(data)).leftOut, 0);
   data.handOffs[0].text = 'He hoped there would be';

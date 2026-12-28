@@ -22,8 +22,8 @@ function telemetry(capture, wanted) {
 export const sessionRecords = (capture) => telemetry(capture, 'session').map(({ name, detail, at }) => ({ name, detail, at: at - capture.t0 }));
 export const pageErrors = (capture) => telemetry(capture, 'error').map(({ message }) => message);
 
-// Why the page ended its session in a window, by its own record; null while it has not. A renewal closes a call, not the session.
-export const closedBy = (capture, from, to = Infinity) => sessionRecords(capture).find(({ name, detail, at }) => name === 'close' && detail !== 'renewed' && at >= from && at <= to)?.detail ?? null;
+// Why the page ended its session in a window, by its own record; null while it has not.
+export const closedBy = (capture, from, to = Infinity) => sessionRecords(capture).find(({ name, detail, at }) => name === 'close' && at >= from && at <= to)?.detail ?? null;
 
 // Whether every reply sent has been played, dropped or declined.
 export function repliesSettled(capture) {

@@ -38,7 +38,6 @@ iroh = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 flate2 = "1"
 font8x8 = { version = "0.3", default-features = false }
-str0m = { version = "0.24", default-features = false, features = ["rust-crypto"] }
 opus = "0.4"
 pulseaudio = "0.3"
 futures = "0.3"

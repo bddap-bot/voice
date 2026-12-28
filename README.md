@@ -6,7 +6,7 @@ Talk to an AI agent out loud and hear it answer, through an animated figure that
 - **SteamVR overlay**. The figure stands on your left controller, or on the floor, over whatever you are playing.
 - **[Android app](android/README.md)**, which keeps the page listening while the phone is locked.
 
-A live speech model turns your request into text for the agent, and the agent's answer is read aloud. You can interrupt it. While the figure sleeps, no audio leaves your device.
+The page sends each thing you say to a speech recogniser behind your server; the agent gets the words and its answer is read aloud. You can interrupt it. While the figure sleeps, no audio leaves your device.
 
 The clients need a server, which is not published. [vr/PROTOCOL.md](vr/PROTOCOL.md) describes the protocol it must implement.
 

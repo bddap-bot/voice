@@ -99,7 +99,7 @@ pub fn prepare() {
     });
 }
 
-/// What the microphone feeds: Live directly, Live through the filter for a voiceprint, or an enrollment while Live hears silence.
+/// What the microphone feeds: the listener directly, the listener through the filter for a voiceprint, or an enrollment while the listener hears silence.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Mode {
     #[default]
@@ -185,7 +185,7 @@ struct Running {
     digested: Arc<AtomicUsize>,
 }
 
-/// The session side of the filter: what Live hears of each captured frame.
+/// The session side of the filter: what the listener hears of each captured frame.
 pub struct Ear {
     call: String,
     hearing: Arc<Mutex<Hearing>>,
@@ -384,7 +384,7 @@ mod tests {
         out
     }
 
-    /// The share of `clip`'s quarter-second spans that reached Live sample for sample.
+    /// The share of `clip`'s quarter-second spans that reached the listener sample for sample.
     fn forwarded(out: &[f32], clip: &[f32]) -> f64 {
         let span = 12000;
         let spans: Vec<&[f32]> = clip.chunks_exact(span).filter(|span| span.iter().any(|&sample| sample.abs() > 1e-3)).collect();
@@ -404,7 +404,7 @@ mod tests {
         heard.extend(through(ear, &silence(0.1, capture)));
         let learned = hearing.lock().unwrap().reports.iter().find_map(|report| if let Ok(Report::Learned(print)) = report { Some(print.clone()) } else { None });
         let print = learned.unwrap_or_else(|| panic!("no voiceprint: {:?}", hearing.lock().unwrap().reports));
-        assert!(heard.iter().all(|&sample| sample == 0.0), "Live hears nothing while the voice is learned");
+        assert!(heard.iter().all(|&sample| sample == 0.0), "the listener hears nothing while the voice is learned");
         let progress: Vec<f32> = hearing.lock().unwrap().reports.iter().filter_map(|report| if let Ok(Report::Progress(progress)) = report { Some(*progress) } else { None }).collect();
         assert!(progress.windows(2).all(|pair| pair[0] < pair[1]) && progress.len() == WINDOWS - 1, "{progress:?}");
         print
@@ -424,17 +424,17 @@ mod tests {
         let filtered = through(&mut ear, &conversation);
         let shares = [forwarded(&filtered, &enrolled), forwarded(&filtered, &first), forwarded(&filtered, &second)];
         eprintln!("voice ID on: forwarded shares: enrolled {:.2}, another {:.2}, a third {:.2}", shares[0], shares[1], shares[2]);
-        assert!(shares[0] >= 0.9, "the enrolled speaker reaches Live: {shares:?}");
+        assert!(shares[0] >= 0.9, "the enrolled speaker reaches the listener: {shares:?}");
         assert_eq!(shares[1..], [0.0, 0.0], "other speakers do not");
 
         hearing.lock().unwrap().set(Mode::Open);
         let open = through(&mut ear, &conversation);
-        assert_eq!(open, conversation, "voice ID off: Live hears everyone, untouched");
+        assert_eq!(open, conversation, "voice ID off: the listener hears everyone, untouched");
     }
 
     /// The session's path with the overlay's own playback: the sound device takes `played` 40 ms at a time, ahead of
     /// each pair of 20 ms frames, and the microphone hears `heard` plus it at `leak`, 40 ms late, which the canceller
-    /// takes out before the ear. Returns what the canceller passed on and what reached Live.
+    /// takes out before the ear. Returns what the canceller passed on and what reached the listener.
     fn through_echo(ear: &mut Ear, (echo, device): &mut (crate::echo::Echo, crate::echo::Played), heard: &[f32], played: &[f32], leak: f32) -> (Vec<f32>, Vec<f32>) {
         let frame = crate::audio::RATE as usize / 50;
         let late = crate::audio::RATE as usize / 25;
@@ -456,9 +456,9 @@ mod tests {
         (cleaned, out)
     }
 
-    /// Live hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops, or over Live's own voice leaking back into the microphone at -20 dB or at -10 dB, wherever in that voice it starts.
+    /// The listener hears an interruption from its first word: the gate replays a voice from before its onset once it is verified, whether it starts the moment another voice stops, or over a reply leaking back into the microphone at -20 dB or at -10 dB, wherever in that voice it starts.
     #[test]
-    fn the_first_words_of_an_interruption_reach_live_with_voice_id_on() {
+    fn the_first_words_of_an_interruption_pass_with_voice_id_on() {
         let capture = crate::audio::RATE as f64;
         let hearing = Arc::new(Mutex::new(Hearing::default()));
         let mut ear = Ear::new(hearing.clone(), "test".into());
@@ -469,7 +469,7 @@ mod tests {
         let frame = (capture / 50.0) as usize;
         let onset = enrolled.chunks(frame).position(|chunk| (chunk.iter().map(|&sample| sample * sample).sum::<f32>() / chunk.len() as f32).sqrt() > 0.01).unwrap() * frame;
         let lead = (1.0 * capture) as usize;
-        let over = |leak: f32, seconds: f64| (format!("over Live's voice at {:.0} dB, {seconds:.2} s in", 20.0 * leak.log10()), Some(leak), lead + (seconds * capture) as usize);
+        let over = |leak: f32, seconds: f64| (format!("over a reply at {:.0} dB, {seconds:.2} s in", 20.0 * leak.log10()), Some(leak), lead + (seconds * capture) as usize);
         let cases = std::iter::once(("right after another voice stops".to_owned(), None, lead + model.len())).chain(std::iter::once(over(0.1, 1.5))).chain((0..6).map(|k| over(0.316, 1.5 + k as f64 * 0.17)));
         let mut echo = crate::echo::Echo::new();
         echo.1.feed(&vec![0.0; crate::audio::RATE as usize]);

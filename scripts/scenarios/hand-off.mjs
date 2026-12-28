@@ -27,12 +27,7 @@ export async function run({ output, cases: casesFile, trials, only }) {
       // Each trial starts from a page with no memory, so one trial's words never steer the next.
       if (index) await forget();
       await start();
-      try { await settle(2000, 10000); } catch (error) {
-        if (error.by !== 'sign-off') throw error;
-        // Live ended the call before the case was said, which says nothing of the case.
-        log(`skipped ${item.name}#${item.trial}: ${error.message}`);
-        continue;
-      }
+      await settle(2000, 10000);
       const since = mark('case', { name: item.name, trial: item.trial });
       for (const turn of item.turns.keys()) {
         if (turn) await sleep(item.gap_ms ?? 2500);

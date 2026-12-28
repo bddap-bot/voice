@@ -1,4 +1,5 @@
 import { bytes, constants } from './own-core.js';
+import { keepRunning } from './microphone.js';
 
 const { rate, speaker } = constants;
 
@@ -38,7 +39,7 @@ async function speakerGraph(stream, message, heard) {
     speakerWorker().postMessage({ id, ...message });
     node.port.onmessage = ({ data }) => worker?.postMessage({ id, chunk: data }, [data.buffer]);
     source.connect(node).connect(destination);
-    if (context.state === 'suspended') for (const type of ['pointerdown', 'keydown']) addEventListener(type, () => { if (context.state === 'suspended') context.resume(); }, { once: true });
+    keepRunning(context);
     return {
       stream: destination.stream,
       close() {

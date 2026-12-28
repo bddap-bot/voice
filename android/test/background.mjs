@@ -92,7 +92,7 @@ try {
     let ready = false;
     try { ready = await evaluate(`location.origin === ${JSON.stringify(config.origin)} && document.readyState === 'complete'`); } catch {}
     if (ready) break;
-    if (attempt === 59) throw Error('Live page did not finish loading');
+    if (attempt === 59) throw Error('the page did not finish loading');
     await pause(1000);
   }
   console.log('Loaded', await evaluate('location.href'));

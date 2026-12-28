@@ -11,14 +11,13 @@ use crate::session::{self, Session};
 use crate::speaker::{self, Hearing, Mode, Stored};
 use crate::turn::Judge;
 use voice_core::conversation::{Entry, Trace};
-use voice_core::hub::{renewal_wanted, Command, Cue, RENEW_IDLE, RENEW_QUIET, SIGN_OFF_QUIET};
+use voice_core::hub::{Command, Cue, SIGN_OFF_QUIET};
 use voice_core::identity::identity;
 use voice_core::speaker::Report;
-use voice_core::turn::Call;
 
 /// How long a session that never opened stays up to show why before going dormant.
 const FAILED_HOLD: Duration = Duration::from_secs(10);
-/// An opened call that dies is reopened with the conversation, at most once in this long.
+/// An opened connection that dies is reopened with the conversation, at most once in this long.
 const REOPEN_EVERY: Duration = Duration::from_secs(30);
 
 /// The open session and what the page tracks alongside it.
@@ -27,14 +26,13 @@ struct Awake {
     /// Mute mic's choice, which ends with its session: dormant, nothing is drawn that could show it, and the wake phrase would stay off unseen.
     muted: bool,
     opened: bool,
-    /// Whether the current call opened; a call that never did is not reopened.
-    call_opened: bool,
+    /// Whether the current connection opened; one that never did is not reopened.
+    connected: bool,
     reopened: Option<Instant>,
-    audio_seconds: f64,
     activity: Instant,
     hub: Hub,
     due: hub::Due,
-    /// Why the session is not talking yet, or why it never opened, for the board's log.
+    /// Why the session is not talking yet, why it never opened, or why a turn was not heard, for the board's log.
     notice: Option<String>,
     failed: Option<Instant>,
     _span: tracing::Span,
@@ -88,7 +86,7 @@ impl Voice {
         VoiceId { stored: self.stored.is_some(), off: self.stored.as_ref().is_some_and(|stored| stored.off), learning: self.learning }
     }
 
-    /// Points the microphone at the enrollment, the filter for an active voiceprint, or Live directly.
+    /// Points the microphone at the enrollment, the filter for an active voiceprint, or the listener directly.
     fn refilter(&mut self) {
         let mode = match (&self.learning, &self.stored) {
             (Some(_), _) => Mode::Learn,
@@ -111,7 +109,7 @@ impl Voice {
     }
 
     /// The page's Learn my voice button: stops a running enrollment, forgets a stored voiceprint, or starts learning.
-    /// While it learns, Live hears silence.
+    /// While it learns, the listener hears silence.
     pub fn toggle_learning(&mut self) {
         if self.learning.is_some() {
             self.stop_learning("voice learning stopped");
@@ -185,15 +183,14 @@ impl Voice {
         tracing::info!("summoned, opening the session");
         self.actions.reset();
         let hub = Hub::new(Speaker::default(), format!("{:016x}", fastrand::u64(..)));
-        let session = Session::open(&self.token, &self.cache, self.trace.wake(now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.player.0.clone());
-        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), hub, due: Default::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
+        let session = Session::open(&self.token, &self.cache, self.trace.recent(), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.player.0.clone());
+        self.awake = Some(Awake { session, muted: false, opened: false, connected: false, reopened: None, activity: Instant::now(), hub, due: Default::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
     /// Ends the session and releases the microphone; an opened session hands the hub what it never heard and becomes memory for the next.
     pub fn dismiss(&mut self, reason: &str) {
         self.actions.reset();
         if let Some(mut ended) = self.awake.take().filter(|ended| ended.opened) {
-            ended.hub.leave(&self.trace, now());
             ended.hub.ended(&mut self.trace, now());
             let frames = ended.hub.drain();
             if !frames.is_empty() {
@@ -202,7 +199,7 @@ impl Voice {
                     let sent = Relay::connect(&token, &cache).and_then(|mut relay| {
                         frames.iter().try_for_each(|frame| match frame {
                             Command::Frame(verb, body) => relay.post(verb, Some(body)),
-                            Command::Tell(_) | Command::Record(..) => Ok(()),
+                            Command::Record(..) => Ok(()),
                         })
                     });
                     if let Err(error) = sent {
@@ -210,7 +207,7 @@ impl Voice {
                     }
                 });
             }
-            self.trace.slept(now());
+            self.trace.slept();
         }
         self.stop_learning("voice learning stopped");
         tracing::info!("{reason}, dormant");
@@ -245,7 +242,6 @@ impl Voice {
     /// Takes the session's news into the trace, and goes dormant on the sign-off, inactivity, or a closed session it does not reopen.
     pub fn step(&mut self) {
         self.take_reports();
-        let calls = self.judge.calls();
         let Some(awake) = &mut self.awake else { return };
         if let Some(failed) = awake.failed {
             if failed.elapsed() >= FAILED_HOLD {
@@ -253,62 +249,61 @@ impl Voice {
             }
             return;
         }
-        for call in calls {
-            match call {
-                Call::Open => awake.hub.turn_open(),
-                Call::Ended(speech_end) => awake.hub.turn_ended(Some(speech_end)),
-                Call::Onset(level) => awake.session.pause(level),
-            }
-        }
         let mut ended = None;
         for event in awake.session.events() {
             match event {
                 session::Event::Waiting(error) => awake.notice = Some(format!("No connection yet, still trying: {error}")),
-                session::Event::Open { window, seeded } => {
-                    self.trace.opened(window, seeded);
-                    awake.hub.opened();
-                    awake.call_opened = true;
-                    awake.audio_seconds = 0.0;
+                session::Event::Open { window } => {
+                    self.trace.window = window;
+                    awake.connected = true;
                     tracing::info!("session open");
                     awake.notice = None;
                     awake.opened = true;
                     awake.activity = Instant::now();
                 }
-                session::Event::Heard(delta) => {
-                    tracing::info!("heard {delta:?}");
-                    awake.hub.heard(&delta, &mut self.trace, now());
+                session::Event::Speaking => awake.hub.speaking(),
+                session::Event::Spoken => awake.hub.spoken(),
+                session::Event::Hearing(text) => {
+                    awake.hub.hearing(&text, &mut self.trace, now());
                     awake.activity = Instant::now();
                 }
-                session::Event::ModelDone => awake.hub.model_done(&mut self.trace),
-                session::Event::Speech(body, end) => hub::speech(&mut awake.hub, &body, end, &mut self.trace, now()),
-                session::Event::ModelText(delta) => {
-                    if awake.hub.model_said(&delta) {
+                session::Event::Heard { text, error } => {
+                    tracing::info!("heard {text:?}");
+                    if let Some(error) = &error {
+                        tracing::error!("a turn was not heard: {error}");
+                    }
+                    awake.notice = error.map(|error| format!("Could not make that out: {error}"));
+                    if !text.is_empty() {
+                        awake.activity = Instant::now();
+                    }
+                    let slept = awake.hub.sleeping();
+                    awake.hub.heard(&text, &mut self.trace, now());
+                    if awake.hub.sleeping() && !slept {
                         tracing::info!("sign-off heard");
                         awake.session.listen_for_quiet();
                     }
                 }
-                session::Event::Delegated(id) => awake.hub.delegated(&id, &mut self.trace, now()),
+                session::Event::Speech(body, end) => hub::speech(&mut awake.hub, &body, end, &mut self.trace, now()),
                 session::Event::Hub(body) => match hub::reply(&body) {
                     Ok((reply, display)) => awake.hub.reply(reply, display, &mut self.trace),
                     Err(error) => tracing::warn!("{error}"),
                 },
                 session::Event::Asset(settled) => awake.due.arrived(settled),
                 session::Event::HubError { id, message } => awake.hub.failed(&id, &message, &mut self.trace),
-                session::Event::AudioSeconds(seconds) => awake.audio_seconds = seconds,
                 session::Event::Closed(reason) if !awake.opened => {
-                    tracing::error!("Live session never opened: {reason}");
-                    awake.notice = Some(format!("Could not connect: {reason}"));
+                    tracing::error!("session never opened: {reason}");
+                    awake.notice = Some(format!("Could not start: {reason}"));
                     awake.failed = Some(Instant::now());
                     return;
                 }
                 session::Event::Closed(reason) => {
-                    tracing::error!("Live session closed: {reason}");
-                    if std::mem::take(&mut awake.call_opened) && !awake.hub.sleeping() && awake.reopened.is_none_or(|at| at.elapsed() >= REOPEN_EVERY) {
+                    tracing::error!("session closed: {reason}");
+                    if std::mem::take(&mut awake.connected) && !awake.hub.sleeping() && awake.reopened.is_none_or(|at| at.elapsed() >= REOPEN_EVERY) {
                         tracing::info!("reopening the session with the conversation");
-                        awake.hub.connect();
-                                                awake.reopened = Some(Instant::now());
-                        awake.hub.interrupt(&mut self.trace, "connection closed", now());
-                        awake.session = Session::open(&self.token, &self.cache, self.trace.continuation(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.player.0.clone());
+                        awake.reopened = Some(Instant::now());
+                        awake.hub.cut_off(&mut self.trace, now());
+                        awake.notice = Some("Connection lost, reconnecting".into());
+                        awake.session = Session::open(&self.token, &self.cache, self.trace.recent(), awake.muted, self.hearing.clone(), self.judge.tap(), self.ring.clone(), awake.hub.player.0.clone());
                         let session = &awake.session;
                         awake.due.again(|hash| session.send(session::Command::Fetch(hash.to_owned())));
                     } else {
@@ -339,12 +334,6 @@ impl Voice {
                 tracing::info!("delegating {request}");
             }
             awake.session.send(session::Command::Hub(command));
-        }
-        if awake.opened && awake.hub.renewable()
-            && renewal_wanted(&self.trace, awake.audio_seconds) && awake.activity.elapsed() >= RENEW_IDLE && awake.session.quiet(RENEW_QUIET)
-        {
-            awake.hub.connect();
-            awake.session.send(session::Command::Renew(self.trace.continuation()));
         }
     }
 
@@ -456,7 +445,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(voice.awake() && !voice.opened(), "a failed open stays up to show why");
-        assert!(matches!(voice.log(5).last(), Some(Logged::Note(note)) if note.starts_with("Could not connect: ")), "{:?}", voice.log(5));
+        assert!(matches!(voice.log(5).last(), Some(Logged::Note(note)) if note.starts_with("Could not start: ")), "{:?}", voice.log(5));
         voice.awake.as_mut().unwrap().failed = Some(Instant::now() - FAILED_HOLD);
         voice.step();
         assert!(!voice.awake() && voice.log(5).is_empty(), "then goes dormant and the note leaves with it");

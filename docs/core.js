@@ -35,9 +35,6 @@ export class Core {
     const count = this.give(samples).tell(act).call('converse');
     return { ...this.json(), play: this.taken(count) };
   }
-  includesPhrase(text, phrase) {
-    return Boolean(this.tell([text, phrase]).call('includes_phrase'));
-  }
   constants() {
     this.call('constants');
     return this.json();

@@ -1,13 +1,13 @@
 import { Microphone } from './microphone.js';
 import wbgInit, { init as wasmInit, connect, send_only, recv } from './relay/botq_dash_wasm.js';
-import { AckUploader, AudioChunker, EventBatcher, SessionClock, TranscriptBatcher, contextEvent, errorEvent, modelToolFields, formatElapsed, formatStartError, isOfferFor, shareFrame, usageLimit } from './live.js';
+import { AckUploader, AudioChunker, EventBatcher, SessionClock, TranscriptBatcher, errorEvent, formatElapsed, formatStartError, microphoneFrame, shareFrame } from './live.js';
 import { PuppetChannel } from './puppet-client.js';
 import { learnActions, webGpuAdapter } from './embedder.js';
 import { StageTrace, traceStages } from './stage-trace.js';
 import { LivePlayback, decodeSpeech } from './live-playback.js';
 import { FigureMenu } from './figure-menu.js';
 import { PuppetRuntime } from './puppet.js';
-import { CLOSING, IDENTITY, INACTIVITY_MS, WAKE_PHRASE } from './identity.js';
+import { INACTIVITY_MS, WAKE_PHRASE } from './identity.js';
 import { core, constants } from './own-core.js';
 import { startWakeSpotter } from './wake.js';
 import { holdHead } from './wake-model.js';
@@ -36,9 +36,8 @@ let wasm;
 let generation = 0;
 let listener;
 let sendQueue = Promise.resolve();
-let answerWaiter;
+let listenWaiter;
 let conversation;
-let usageSeconds = 0;
 let connected = false;
 let relayHeardAt = 0;
 let hiddenAt = -1;
@@ -65,7 +64,6 @@ let spotter;
 let wakeModelWaiter;
 let listeningModel;
 let inactivity;
-let renewal;
 let due;
 let output;
 const startSpotter = globalThis.__voiceStartSpotter ?? startWakeSpotter;
@@ -96,7 +94,7 @@ function decide(asked) {
 let talk = { owed: false };
 const displays = new Map();
 function converse(act, samples) {
-  const next = core.converse({ now: Date.now(), audio_seconds: usageSeconds, ...act }, samples);
+  const next = core.converse({ now: Date.now(), ...act }, samples);
   const previous = talk;
   talk = next;
   clearTimeout(due);
@@ -112,8 +110,7 @@ function converse(act, samples) {
   if (next.action) applyAction(next.action);
   return next.answer;
 }
-function follow({ frame, body, tell: direction, record, detail }) {
-  if (direction) return tell(conversation?.audioOwner, 'developer', direction);
+function follow({ frame, body, record, detail }) {
   if (record) {
     if (record === 'hub-request-failed') stageTrace?.hubReplied(detail.id, detail.message.slice(0, 256) || 'failed');
     return recordSession(record, JSON.stringify(detail));
@@ -129,7 +126,7 @@ const telemetryUploads = new AckUploader(sendBytes);
 const telemetry = new EventBatcher((events) => { const id = crypto.randomUUID(); telemetryUploads.add(id, enc.encode(`telemetry\n${JSON.stringify({ batch_id: id, events })}`)); return telemetryUploads.idle(); });
 const persistenceUploads = new AckUploader(sendBytes, { maximumBytes: 128 * 1024 * 1024, onOverflow: () => recordPageError(new Error('session upload queue is full')) });
 
-function sessionId() { return conversation?.id ?? starting?.offerId ?? null; }
+function sessionId() { return conversation?.id ?? starting?.id ?? null; }
 let webGpuAdapterFound = null;
 webGpuAdapter().then((adapter) => { webGpuAdapterFound = Boolean(adapter); });
 const microphoneUnavailable = new Map([
@@ -329,6 +326,14 @@ function sendBytes(value) {
 }
 const logNodes = [];
 let following = true;
+// The words so far of the turn being spoken, under the log until the turn is heard whole.
+const hearing = Object.assign(document.createElement('article'), { className: 'turn hearing' });
+function showHearing(text) {
+  hearing.textContent = text;
+  if (text) $('log').append(hearing);
+  else hearing.remove();
+  if (following) $('log').scrollTop = $('log').scrollHeight;
+}
 function updateFollowing() {
   following = $('log').scrollHeight - $('log').scrollTop - $('log').clientHeight <= 1;
 }
@@ -342,7 +347,7 @@ function render(log) {
       node.className = 'turn';
       const tag = document.createElement('div');
       tag.className = 'tag';
-      tag.textContent = call ? 'delegated' : turn.speaker === 'user' ? 'model heard' : 'hub speech';
+      tag.textContent = call ? 'delegated' : turn.speaker === 'user' ? 'heard' : 'hub speech';
       const body = document.createElement('div');
       node.append(tag, body);
       $('log').append(node);
@@ -367,7 +372,7 @@ function callLines({ request, context, state, replies, timing_ms }) {
   return [['sent to hub', request], ['context sent', JSON.stringify(context)], ...(reply ? [['hub reply', reply]] : []), ['hub timing', timing_ms === null ? 'waiting…' : `${timing_ms} ms`]];
 }
 const restored = JSON.parse(sessionStorage.getItem(PAGE_KEY));
-if (restored) converse({ do: 'restore', kept: restored.trace, sleptAt: restored.awake ? restored.at : null });
+if (restored) converse({ do: 'restore', kept: restored.trace });
 try {
   puppetRuntime = new PuppetRuntime($('puppet'));
   puppetRuntime.onAnimation = (state) => recordSession('animation', JSON.stringify(state));
@@ -400,14 +405,15 @@ async function listen(mine) {
       const body = at < 0 ? '' : dec.decode(raw.subarray(at + 1));
       if (verb === 'reply') receiveHub(JSON.parse(body));
       else if (verb === 'speech' || verb === 'speech-end') receiveSpeech(JSON.parse(body), verb === 'speech-end');
-      else if (verb === 'answer') {
+      else if (verb === 'listening' || verb === 'listen-error') {
         const answer = JSON.parse(body);
-        if (isOfferFor(answerWaiter, answer)) answerWaiter.resolve(answer);
+        if (listenWaiter?.id !== answer.id) continue;
+        if (verb === 'listening') listenWaiter.resolve(answer);
+        else listenWaiter.reject(new Error(answer.message));
       }
-      else if (verb === 'closed') liveClosed(JSON.parse(body));
-      else if (verb === 'offer-error') {
-        const failure = JSON.parse(body);
-        if (isOfferFor(answerWaiter, failure)) answerWaiter.reject(new Error(failure.message));
+      else if (verb === 'hearing' || verb === 'heard') {
+        const words = JSON.parse(body);
+        if (words.id === conversation?.id) (verb === 'heard' ? receiveHeard : receiveHearing)(words);
       }
       else if (verb === 'wake-model') wakeModelWaiter?.resolve(JSON.parse(body));
       else if (verb === 'wake-model-none') wakeModelWaiter?.resolve(null);
@@ -445,8 +451,8 @@ async function listen(mine) {
   } catch (error) {
     if (mine !== generation) return;
     failShares(error);
-    answerWaiter?.reject(error);
-    answerWaiter = null;
+    listenWaiter?.reject(error);
+    listenWaiter = null;
     wakeModelWaiter?.reject(error);
     puppetChannel.fail(error);
     connected = false;
@@ -456,7 +462,10 @@ async function listen(mine) {
       recordSession('close-while-hidden', `connection lost ${Math.round((performance.now() - hiddenAt) / 1000)}s after hiding`);
       stopConversation('connection lost');
     }
-    else callDropped('connection lost', 'connection lost');
+    else {
+      recordPageError(new Error('conversation dropped: connection lost'));
+      stopConversation('connection lost');
+    }
   }
 }
 function appendUrl(parent, url, label = url) {
@@ -612,12 +621,11 @@ async function submitShare() {
       shareWaiters.set(id, { text: $('share-text').value, resolve: (value) => { clearTimeout(timer); resolve(value); }, reject: (error) => { clearTimeout(timer); reject(error); } });
     });
     sendBytes(frame).catch((error) => shareWaiters.get(id)?.reject(error));
-    const result = await accepted;
+    await accepted;
     $('share-text').value = '';
     $('share-file').value = '';
     sharing = false;
     chooseImage();
-    tell(conversation?.audioOwner, 'commentary', result.summary);
     setStatus('sent', 'ok');
   } finally {
     sharing = false;
@@ -660,30 +668,21 @@ async function dial() {
   syncSpotter();
   if (reconnecting) recordSession('reconnect');
 }
-function waitForAnswer(id) {
+// Settles once the server listens and the turn judge has loaded.
+function waitForListening({ id }, judge) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      answerWaiter = null;
-      reject(new Error('SDP exchange timed out'));
-    }, 30000);
-    answerWaiter = {
+    const settle = (action) => (value) => {
+      clearTimeout(timer);
+      if (listenWaiter === waiter) listenWaiter = null;
+      action(value);
+    };
+    let answered = false;
+    const waiter = listenWaiter = {
       id,
-      resolve: (value) => { clearTimeout(timer); resolve(value); },
-      reject: (error) => { clearTimeout(timer); reject(error); },
+      resolve: (answer) => { answered = true; judge().then(() => settle(resolve)(answer)); },
+      reject: settle(reject),
     };
-  });
-}
-function waitIce(pc, attempt) {
-  if (pc.iceGatheringState === 'complete') return Promise.resolve();
-  return new Promise((resolve) => {
-    const finish = () => {
-      pc.removeEventListener('icegatheringstatechange', onChange);
-      attempt.cancelIce = null;
-      resolve();
-    };
-    const onChange = () => { if (pc.iceGatheringState === 'complete') finish(); };
-    attempt.cancelIce = finish;
-    pc.addEventListener('icegatheringstatechange', onChange);
+    const timer = setTimeout(() => waiter.reject(new Error(answered ? 'the turn model is still loading' : 'the listener did not answer')), 30000);
   });
 }
 const MICROPHONE_PAUSED = 'tap to let me hear you';
@@ -815,7 +814,7 @@ async function applyVoiceFilter(attempt) {
     try {
       gate = await speaker.startSpeakerGate(attempt.stream, voiceprint, (event) => {
         if (event.error) speakerFilterFailed(attempt, new Error(event.error));
-        else if ('score' in event) recordSession('speaker-score', JSON.stringify(event.score), attempt.offerId ?? null);
+        else if ('score' in event) recordSession('speaker-score', JSON.stringify(event.score), attempt.id ?? null);
       });
     } catch (error) {
       if (!attempt.gate && activeVoiceprint()) speakerFilterFailed(attempt, error);
@@ -824,29 +823,37 @@ async function applyVoiceFilter(attempt) {
     if (attempt.gate || attempt.cancelled || attempt.released || attempt.notice || !activeVoiceprint()) return gate.close();
     attempt.gate = gate;
   }
-  if (!attempt.released) await attempt.sender?.replaceTrack((attempt.gate?.stream ?? attempt.stream).getAudioTracks()[0]);
-  tapTurns(attempt);
+  if (attempt.id) tapTurns(attempt);
 }
-function turnHeard({ ended, speechEnd = null, onset, error }) {
-  if (error) {
-    converse({ do: 'turn', ended: false });
-    return recordPageError(new Error(error));
-  }
-  if (onset !== undefined) return conversation?.audioOwner?.playback?.pause(onset);
-  recordSession('turn-ended', JSON.stringify({ ended }));
-  converse({ do: 'turn', ended, speechEnd });
+function turnHeard(attempt, { ended, speechEnd, speech, onset, error }) {
+  if (error) return cannotListen(attempt, new Error(error));
+  if (onset !== undefined) return attempt.playback.pause(onset);
+  if (speech) return sendBytes(microphoneFrame(speech)).catch(() => {});
+  attempt.speaking = !ended;
+  if (ended) attempt.speechEnd = speechEnd;
+  else stageTrace?.inputTranscript();
+  converse({ do: ended ? 'spoken' : 'speaking' });
+  sendFrame(ended ? 'spoken' : 'speaking').catch(() => {});
 }
 function tapTurns(attempt) {
-  const heard = attempt.released ? null : attempt.gate?.stream ?? attempt.stream;
-  if (attempt.turnStream === heard) return;
-  attempt.turnStream = heard;
+  const stream = attempt.released ? null : attempt.gate?.stream ?? attempt.stream;
+  if (attempt.turnStream === stream) return;
+  attempt.turnStream = stream;
+  if (attempt.speaking && stream) turnHeard(attempt, { ended: true, speechEnd: Date.now() });
   const previous = attempt.turnTap;
-  attempt.turnTap = heard && turns.listenForTurns(heard, turnHeard).catch((error) => { converse({ do: 'turn', ended: false }); recordPageError(error, attempt.offerId ?? null); return null; });
+  attempt.turnTap = stream && turns.listenForTurns(stream, (event) => { if (attempt.turnStream === stream) turnHeard(attempt, event); }).catch((error) => { cannotListen(attempt, error); return null; });
   previous?.then((tap) => tap?.close()).catch(recordPageError);
+}
+function cannotListen(attempt, error) {
+  if (attempt.cancelled || attempt.released) return;
+  recordPageError(error, attempt.id);
+  const reason = `could not listen: ${error.message.split('\n')[0]}`;
+  if (starting === attempt) cancelStarting(reason);
+  else stopConversation(reason);
 }
 function speakerFilterFailed(attempt, error) {
   if (attempt.cancelled || attempt.released || attempt.notice) return;
-  recordPageError(error, attempt.offerId ?? null);
+  recordPageError(error, attempt.id ?? null);
   attempt.notice = `speaker filter off, hearing everyone: ${error.message.split('\n')[0]}`;
   setStatus(attempt.notice, 'err');
   applyVoiceFilter(attempt).catch(recordPageError);
@@ -901,21 +908,6 @@ function stayAwake() {
     recordSession('sleep', 'inactivity');
     stopConversation('', 'inactivity');
   }, INACTIVITY_MS);
-  clearTimeout(renewal);
-  renewal = setTimeout(renew, constants.playback.renewIdleMs);
-}
-async function renew() {
-  const current = conversation;
-  const scheduled = renewal;
-  const renewable = () => conversation === current && !starting && talk.renewable;
-  if (!current || !renewable()) return;
-  await current.audioOwner.playback.quiet(constants.playback.renewQuietMs);
-  if (renewal !== scheduled || !renewable()) return;
-  recordSession('renew', String(talk.turns), current.id);
-  try { await startConversation(false, current); }
-  catch (error) {
-    if (conversation === current) callDropped(`renewal failed: ${error.message}`);
-  }
 }
 function openMicrophone(attempt) {
   let rejectCancellation;
@@ -973,88 +965,38 @@ async function stopRecorders(attempt) {
     await item.recorder.voiceChunks?.tail;
   }));
 }
-function waitData(channel, predicate, timeout, attempt) {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (action, value) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      channel.removeEventListener('message', onMessage);
-      attempt.cancelData = null;
-      action(value);
-    };
-    const timer = setTimeout(() => finish(reject, new Error('Live session timed out')), timeout);
-    const onMessage = (message) => {
-      let event;
-      try { event = JSON.parse(message.data); } catch { return; }
-      if (!predicate(event)) return;
-      finish(resolve, event);
-    };
-    attempt.cancelData = () => finish(reject, new Error('conversation start cancelled'));
-    channel.addEventListener('message', onMessage);
-  });
+function receiveHearing({ text }) {
+  stageTrace?.inputTranscript();
+  stayAwake();
+  showHearing(text);
+  converse({ do: 'hearing', text });
 }
-function onLiveEvent(message, source) {
-  if (source !== conversation?.channel && source !== starting?.channel) return;
-  let event;
-  try { event = JSON.parse(message.data); } catch { return; }
-  if (['session.started', 'delegation.created'].includes(event.type)) {
-    recordSession(`live-config-${event.type.replaceAll('.', '-')}`, JSON.stringify(modelToolFields(event)));
-  }
-  if (event.type === 'error') {
-    recordPageError(new Error(event.error?.message ?? 'Live protocol error'));
-    stopConversation('Live protocol error');
-    return;
-  }
-  const owner = source === starting?.channel ? starting : conversation?.audioOwner;
-  if (event.type === 'turn.done' && event.turn?.role === 'assistant') converse({ do: 'modelDone' });
-  else if (event.type === 'delegation.created') {
-    if (typeof event.item?.id === 'string') converse({ do: 'delegated', id: event.item.id });
-  }
-  else if (event.type === 'input_transcript.added') {
-    const delta = event.item?.text ?? '';
-    recordSession('input_utterance', delta);
+const UNHEARD = 'could not make that out: ';
+function receiveHeard({ id, text, error, ...measured }) {
+  recordSession('heard', JSON.stringify({ ...measured, text }));
+  if (error) {
+    recordPageError(new Error(`a turn was not heard: ${error}`));
+    setStatus(`${UNHEARD}${error}`, 'err');
+  } else if ($('status').textContent.startsWith(UNHEARD)) setStatus();
+  if (text) {
     stageTrace?.inputTranscript();
     stayAwake();
-    converse({ do: 'heard', text: delta });
-    conversation?.transcript.add('user', delta);
+    conversation.transcript.add('user', `${text} `);
   }
-  else if (event.type === 'output_transcript.added' && conversation) {
-    if (converse({ do: 'modelSaid', text: event.item?.text ?? '' }).signedOff) fallAsleep();
-  }
-  else if (event.type === 'session.usage.updated') {
-    usageSeconds = Number(event.usage?.audio_duration_ms ?? usageSeconds * 1000) / 1000;
-    converse({ do: 'step' });
-    const limit = usageLimit(event);
-    if (limit && owner && !owner.limitReported) {
-      owner.limitReported = true;
-      recordPageError(new Error(`Live usage limit: ${JSON.stringify(limit)}`));
-      sendFrame(`usage-limit\n${JSON.stringify(limit)}`).catch(recordPageError);
-    }
-  }
-}
-// Only a page still running reports a dropped call, so one that navigated away raises nothing.
-function callDropped(reason, status = 'Session ended — tap to continue') {
-  recordPageError(new Error(`Live session closed: ${reason}`));
-  stopConversation(status);
-}
-function liveClosed(payload) {
-  if (isOfferFor(conversation, payload)) callDropped(payload.reason);
-  else if (isOfferFor(starting, payload)) {
-    recordPageError(new Error(`Live session closed before it opened: ${payload.reason}`));
-    cancelStarting();
-  }
+  showHearing('');
+  if (converse({ do: 'heard', text }).signedOff) fallAsleep();
 }
 function presentWord(word, first) {
   stayAwake();
-  if (first) stageTrace?.outputTranscript();
+  if (first) {
+    stageTrace?.outputTranscript();
+    const owner = conversation?.audioOwner;
+    if (owner?.speechEnd) recordSession('reply-latency', String(Math.round(Date.now() - owner.speechEnd)));
+    if (owner) owner.speechEnd = undefined;
+  }
   const text = conversation?.spoken ? ` ${word}` : word;
   if (conversation) conversation.spoken = true;
   conversation?.transcript.add('model', text);
-}
-function tell(owner, channel, content) {
-  if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content)));
 }
 function fallAsleep() {
   const current = conversation;
@@ -1063,7 +1005,7 @@ function fallAsleep() {
 }
 function receiveHub({ display, ...reply }) {
   if (display) displays.set(reply.stamp, () => { displays.delete(reply.stamp); showDisplay(display); });
-  if (reply.commentary.length || reply.instructions.length) stageTrace?.hubReplied(reply.id);
+  if (reply.commentary.length) stageTrace?.hubReplied(reply.id);
   converse({ do: 'reply', reply, shows: Boolean(display) });
 }
 let arrivals = Promise.resolve();
@@ -1082,16 +1024,11 @@ function paintOff() {
   converse({ do: 'ended' });
   displays.clear();
   clearTimeout(inactivity);
-  clearTimeout(renewal);
+  showHearing('');
   puppetRuntime?.pose('sit');
   puppetRuntime?.asleep(true);
   $('elapsed').textContent = '00:00';
   syncPuppetUi();
-}
-function cancelOffer(attempt) {
-  if (!attempt?.offered || attempt.cancelSent) return;
-  attempt.cancelSent = true;
-  sendFrame('cancel').catch(() => {});
 }
 function cancelStarting(reason = '') {
   if (!starting) return;
@@ -1100,38 +1037,30 @@ function cancelStarting(reason = '') {
   attempt.cancelled = true;
   attempt.playback?.close();
   attempt.cancelMic?.();
-  attempt.cancelData?.();
-  attempt.channel?.close();
-  attempt.pc?.close();
-  attempt.cancelIce?.();
-  answerWaiter?.reject(new Error('conversation start cancelled'));
-  answerWaiter = null;
-  cancelOffer(attempt);
+  listenWaiter?.reject(new Error('conversation start cancelled'));
+  if (attempt.id) sendFrame('cancel').catch(() => {});
   paintOff();
   setStatus(reason, reason ? 'err' : '');
 }
-async function startConversation(redialed = false, renewing = null) {
+async function startConversation(redialed = false) {
   stopLearning();
   try { turns.prepareTurn(); } catch (error) { recordPageError(error); }
   const reusedRelay = connected;
   let redial = false;
-  const attempt = { cancelled: false, offered: false, cancelSent: false, cancelMic: null, cancelIce: null, cancelData: null, stream: null, gate: null, sender: null, notice: '', outputStream: null, recorders: [], pc: null, channel: null };
+  const attempt = { cancelled: false, cancelMic: null, stream: null, gate: null, notice: '', outputStream: null, recorders: [], speaking: false };
   attempt.playback = new LivePlayback((error) => {
     if (attempt.cancelled || (starting !== attempt && conversation?.audioOwner !== attempt)) return;
     recordPageError(error);
-    stopConversation('Live playback failed');
+    stopConversation('playback failed');
   }, $('speaker'), {
-    onPause: (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.offerId ?? null),
+    onPause: (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.id ?? null),
     onPlayed: (played) => converse({ do: 'played', ...played }),
     onMouth: (mouth) => puppetRuntime?.speak(mouth),
   });
   starting = attempt;
-  converse({ do: 'connect', name: renewing || redialed ? null : crypto.randomUUID() });
   syncSpotter();
-  if (!renewing) {
-    puppetRuntime?.asleep(false);
-    puppetRuntime?.pose('stand');
-  }
+  puppetRuntime?.asleep(false);
+  puppetRuntime?.pose('stand');
   syncPuppetUi();
   try {
     if (!connected) {
@@ -1139,99 +1068,62 @@ async function startConversation(redialed = false, renewing = null) {
       loadPrivatePuppets().catch(reportPuppetError);
     }
     if (attempt.cancelled) return;
-
-    if (!renewing) usageSeconds = 0;
     setStatus();
     attempt.stream = await openMicrophone(attempt);
     if (attempt.cancelled) return;
-    attempt.pc = new RTCPeerConnection();
-    attempt.channel = attempt.pc.createDataChannel('oai-events');
     stageTrace?.sessionEnded();
     stageTrace = new StageTrace((span) => traces.add(span));
-    const started = waitData(attempt.channel, (event) => event.type === 'session.started', 30000, attempt);
-    started.catch(() => {});
-    attempt.channel.addEventListener('close', () => { if (attempt.channel === conversation?.channel) callDropped('data channel closed'); });
-    attempt.channel.addEventListener('message', (event) => onLiveEvent(event, attempt.channel));
     await applyVoiceFilter(attempt);
-    if (attempt.cancelled) return;
-    const sent = attempt.gate?.stream ?? attempt.stream;
-    for (const track of sent.getTracks()) attempt.sender = attempt.pc.addTrack(track, sent);
-    tapTurns(attempt);
-    await attempt.pc.setLocalDescription(await attempt.pc.createOffer());
-    await waitIce(attempt.pc, attempt);
-    if (attempt.cancelled) return;
-    attempt.offerId = crypto.randomUUID();
-    const answerPromise = waitForAnswer(attempt.offerId);
-    attempt.offered = true;
-    const offered = converse({ do: 'offer' }).offer;
-    await sendFrame(`${renewing ? 'renew' : 'offer'}\n${JSON.stringify({ id: attempt.offerId, sdp: attempt.pc.localDescription.sdp, instructions: [IDENTITY], ...offered })}`);
-    if (attempt.cancelled) {
-      cancelOffer(attempt);
-      return;
-    }
-    const answer = await answerPromise;
-    answerWaiter = null;
-    if (attempt.cancelled) return;
-    recordSession('live-config-sdp-answer', JSON.stringify(modelToolFields(answer)), attempt.offerId);
-    if (!Number.isSafeInteger(answer.context_turns) || answer.context_turns < 1) throw new Error('the answer names no context window');
-    await attempt.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-    await started;
     if (attempt.cancelled) return;
     attempt.outputStream = await attempt.playback.attach();
     if (!attempt.outputStream || attempt.cancelled) return;
     $('speaker').srcObject = attempt.outputStream;
-    const transcript = new TranscriptBatcher(attempt.offerId, persistenceUploads, { onTurn: (side, at) => telemetry.add({ kind: 'transcript', session_id: attempt.offerId, name: side, at }) });
-    tell(attempt, 'developer', CLOSING);
-    const opened = () => {
-      output = attempt.playback;
-      converse({ do: 'opened', window: answer.context_turns, seeded: offered.context?.length ?? 0 });
-    };
-    if (renewing) {
-      const previous = renewing.audioOwner;
-      recordSession('close', 'renewed', renewing.id);
-      renewing.transcript.flush();
-      Object.assign(renewing, { pc: attempt.pc, channel: attempt.channel, id: attempt.offerId, audioOwner: attempt, transcript });
-      usageSeconds = 0;
-      recorderFlush = Promise.all([recorderFlush, release(previous)]).then(() => {});
-      startRecorders(attempt, attempt.offerId);
-      recordSession('open', 'renewed', attempt.offerId);
-      opened();
-      return;
-    }
+    const id = attempt.id = crypto.randomUUID();
+    const listening = waitForListening(attempt, async () => { for (let tap; tap !== attempt.turnTap;) await (tap = attempt.turnTap); });
+    listening.catch(() => {});
+    const sent = sendFrame(`listen\n${JSON.stringify({ id, context: converse({ do: 'recent' }).recent })}`);
+    tapTurns(attempt);
+    await sent;
+    const { context_turns: window } = await listening;
+    if (attempt.cancelled) return;
+    if (!Number.isSafeInteger(window) || window < 1) throw new Error('the listener names no context window');
+    const transcript = new TranscriptBatcher(id, persistenceUploads, { onTurn: (side, at) => telemetry.add({ kind: 'transcript', session_id: id, name: side, at }) });
     const clock = new SessionClock({ onTick: (seconds) => { $('elapsed').textContent = formatElapsed(seconds); } });
-    conversation = { pc: attempt.pc, channel: attempt.channel, clock, id: attempt.offerId, audioOwner: attempt, transcript };
-    opened();
-    startRecorders(attempt, attempt.offerId);
+    conversation = { clock, id, audioOwner: attempt, transcript };
+    output = attempt.playback;
+    converse({ do: 'open', name: crypto.randomUUID(), window });
+    startRecorders(attempt, id);
     clock.start();
     puppetRuntime?.pose('listen');
     stayAwake();
     syncPuppetUi();
     setStatus(attempt.notice, attempt.notice ? 'err' : '');
-    recordSession('open', '', attempt.offerId);
+    recordSession('open', '', id);
   } catch (error) {
     if (attempt.cancelled) throw new Error('conversation start cancelled');
     // A page frozen in the background misses the relay closing (a backend restart); the tap meets the dead connection.
     redial = !redialed && reusedRelay && !connected;
     if (!redial) {
-      recordPageError(error, attempt.offerId ?? null);
+      recordPageError(error, attempt.id ?? null);
       throw error;
     }
   } finally {
-    if (conversation?.pc !== attempt.pc) {
-      cancelOffer(attempt);
+    if (conversation?.audioOwner !== attempt) {
+      if (attempt.id && !attempt.cancelled) sendFrame('cancel').catch(() => {});
       release(attempt);
     }
     if (starting === attempt) starting = null;
   }
-  if (redial) await startConversation(true, renewing);
+  if (redial) {
+    converse({ do: 'ended' });
+    await startConversation(true);
+  }
 }
 function release(attempt) {
   attempt.released = true;
   tapTurns(attempt);
   const flushed = stopRecorders(attempt);
   attempt.gate?.close();
-  attempt.channel?.close();
-  attempt.pc?.close();
   attempt.playback?.close().catch(recordPageError);
   return flushed;
 }
@@ -1250,11 +1142,6 @@ function stopConversation(reason = '', cause = reason) {
   current.transcript.flush();
   paintOff();
   $('speaker').srcObject = null;
-  const item = document.createElement('div');
-  item.className = 'usage';
-  item.textContent = `session: ${usageSeconds.toFixed(1)} s`;
-  $('log').append(item);
-  if (following) $('log').scrollTop = $('log').scrollHeight;
   setStatus(reason, reason ? 'err' : '');
 }
 async function toggleConversation() {
@@ -1424,8 +1311,8 @@ $('puppet').addEventListener('webglcontextlost', () => {
   syncPuppetUi();
 });
 $('puppet').addEventListener('webglcontextrestored', () => { if (puppetAsked && puppetCatalog) showPuppet(puppetAsked).catch(reportPuppetError); });
-// Not stopConversation: the hidden-page save already recorded Live as open, so a reload resumes it.
-window.addEventListener('pagehide', (event) => { if (!event.persisted && conversation) { sendFrame('cancel').catch(() => {}); converse({ do: 'leave' }); } });
+// Not stopConversation: the hidden-page save already recorded the conversation as open, so a reload resumes it.
+window.addEventListener('pagehide', (event) => { if (!event.persisted && conversation) sendFrame('cancel').catch(() => {}); });
 if (location.hash === FORMER_ORIGIN_RETURN) { localStorage.setItem(FORMER_ORIGIN_CLEARED, '1'); history.replaceState(null, '', location.pathname + location.search); }
 const leavingForFormerOrigin = location.origin === config.origin && !localStorage.getItem(FORMER_ORIGIN_CLEARED);
 if (leavingForFormerOrigin) location.replace(config.formerOrigin);

@@ -13,11 +13,11 @@
 | `dismissals` | yes | Replays recorded conversations and checks that each ends when dismissed. |
 | `latency` | yes | Times replies and interruptions in spoken conversations. |
 
-- The last four need `VOICE_DEV_TOKEN` set and run inside `nix-shell -p piper-tts ffmpeg`. Run one at a time: the server holds one Live call.
-- The rig plays the hub and the server's voice, so its times exclude both, and a real device's audio delay.
+- The last four need `VOICE_DEV_TOKEN` set and run inside `nix-shell -p piper-tts ffmpeg`. Run one at a time: the server holds one conversation.
+- The rig plays the hub and the server's voice, so its times include the listener but neither of those, nor a real device's audio delay.
 - The scripted voice has no word timings, so where an interrupted reply stopped is approximate.
 - `layout --private` shows a deployed server's figures, with a credential from `voice-web token`, the server's own command. `dismissals` reads real conversations. Keep the files of both outside the repository.
-- `dismissals --recorded` takes a list of `{ name, standing, turns: [{ say, reply, at }], dismissal: { say, reply, at } }`, `at` in milliseconds from the start and `standing` the instructions sent with each reply.
+- `dismissals --recorded` takes a list of `{ name, turns: [{ say, reply, at }], dismissal: { say, reply, at } }`, `at` in milliseconds from the start.
 
 `node scripts/pose-parity.mjs` fails if the page and the overlay pose a figure differently, `node scripts/picture-parity.mjs` if they draw it differently, and `node scripts/mouth-parity.mjs` if they move its mouth differently to speech. `node test/action-evaluation.js` scores the choice of gestures and moods.
 

@@ -1,5 +1,5 @@
 //! The page's getUserMedia echo cancellation for the overlay: WebRTC's AEC3 takes what the overlay played out of what the
-//! microphone heard, before the speaker filter and Live hear it.
+//! microphone heard, before the speaker filter and the listener hear it.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

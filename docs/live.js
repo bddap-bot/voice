@@ -1,56 +1,16 @@
-export function modelToolFields(value) {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
-  const result = {};
-  if (typeof value.model === 'string') result.model = value.model;
-  if (Array.isArray(value.tools)) {
-    result.tools = value.tools.flatMap((tool) => {
-      const name = tool?.name ?? tool?.function?.name ?? (tool?.type === 'web_search' ? 'web_search' : undefined);
-      return typeof name === 'string' ? [name] : [];
-    });
-  }
-  if (value.delegation && typeof value.delegation === 'object') {
-    const delegation = modelToolFields({ model: value.delegation.model, tools: value.delegation.tools, responses: value.delegation.responses });
-    for (const key of ['type', 'target']) {
-      if (typeof value.delegation[key] === 'string') delegation[key] = value.delegation[key];
-    }
-    result.delegation = delegation;
-  }
-  for (const key of ['session', 'responses']) {
-    if (value[key] && typeof value[key] === 'object') result[key] = modelToolFields(value[key]);
-  }
-  return result;
-}
-
-const CONTEXT_CHANNELS = ['commentary', 'developer'];
-const sameKeys = (value, keys) => Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-const isContent = (content) => Array.isArray(content) && content.length === 1 && sameKeys(content[0], ['type', 'text']) && content[0].type === 'input_text' && typeof content[0].text === 'string' && content[0].text.trim() !== '';
-
-// The realtime server closes the call on one event it rejects, so nothing outside these shapes is sent.
-export function checkedClientEvent(event) {
-  const valid = event && typeof event === 'object' && (
-    event.type === 'session.context.append' && sameKeys(event, ['type', 'channel', 'content']) && CONTEXT_CHANNELS.includes(event.channel) && isContent(event.content)
-  );
-  if (!valid) throw new Error(`refused Live client event ${JSON.stringify(event?.type ?? null)}`);
-  return event;
-}
-
-export function contextEvent(channel, text) {
-  const content = [{ type: 'input_text', text }];
-  return checkedClientEvent({ type: 'session.context.append', channel, content });
-}
-
-export function usageLimit(event) {
-  const limit = event?.usage_limit;
-  return limit && (limit.status != null || limit.reset_seconds != null) ? { status: limit.status ?? null, reset_seconds: limit.reset_seconds ?? null } : null;
-}
-
 export function formatElapsed(seconds) {
   const whole = Math.max(0, Math.floor(seconds));
   return `${String(Math.floor(whole / 60)).padStart(2, '0')}:${String(whole % 60).padStart(2, '0')}`;
 }
 
-export function isOfferFor(waiter, payload) {
-  return Boolean(waiter && (waiter.id ?? waiter.offerId) === (payload.offer_id ?? payload.id));
+// Samples as the listener takes them: signed 16-bit little-endian, mono, at the speech models' rate.
+export function microphoneFrame(samples) {
+  const verb = new TextEncoder().encode('microphone\n');
+  const frame = new Uint8Array(verb.length + 2 * samples.length);
+  frame.set(verb);
+  const view = new DataView(frame.buffer, verb.length);
+  samples.forEach((sample, index) => view.setInt16(2 * index, Math.round(Math.max(-1, Math.min(1, sample)) * 32767), true));
+  return frame;
 }
 
 export function formatStartError(error) {

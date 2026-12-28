@@ -239,7 +239,7 @@ impl Relay {
         Ok(relay)
     }
 
-    fn send(&mut self, frame: &[u8]) -> Result<(), String> {
+    pub fn send(&mut self, frame: &[u8]) -> Result<(), String> {
         if self.broken {
             return Err("the relay stream lost its framing".into());
         }
@@ -268,7 +268,7 @@ impl Relay {
         }
     }
 
-    /// Ends this connection's session, drops its pending requests, and deletes the standing instructions, as the page's Reset does.
+    /// Ends this connection's session, drops its pending requests, and forgets the conversation, as the page's Reset does.
     pub fn forget(&mut self) -> Result<(), String> {
         self.exchange(b"forget", "forget", "forget-ok").map(drop)
     }

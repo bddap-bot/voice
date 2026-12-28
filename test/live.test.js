@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AckUploader, AudioChunker, EventBatcher, TranscriptBatcher, audioFrame, checkedClientEvent, contextEvent, errorEvent, formatElapsed, formatStartError, isOfferFor, usageLimit, shareFrame } from '../docs/live.js';
-import { HAND_OFF_PHRASE, SIGN_OFF } from '../docs/identity.js';
+import { AckUploader, AudioChunker, EventBatcher, TranscriptBatcher, audioFrame, errorEvent, formatElapsed, formatStartError, microphoneFrame, shareFrame } from '../docs/live.js';
 
 test('start errors include their name and first stack frame', () => {
   const error = new TypeError('Illegal invocation');
@@ -11,12 +10,10 @@ test('start errors include their name and first stack frame', () => {
   assert.equal(formatStartError(error), 'TypeError: Illegal invocation — SessionClock.start@https://example.test/live.js:42:23');
 });
 
-test('only the matching SDP answer can resolve a replacement attempt', () => {
-  const waiter = { id: 'new_offer' };
-  assert.equal(isOfferFor(waiter, { offer_id: 'old_offer' }), false);
-  assert.equal(isOfferFor(waiter, { offer_id: 'new_offer' }), true);
-  assert.equal(isOfferFor(waiter, { id: 'new_offer' }), true);
-  assert.equal(isOfferFor({ offerId: 'new_offer' }, { offer_id: 'new_offer' }), true);
+test('a microphone frame carries its samples as 16-bit little-endian, clipped to full scale', () => {
+  const frame = microphoneFrame(Float32Array.of(0, 0.5, -1, 2));
+  assert.equal(new TextDecoder().decode(frame.subarray(0, 11)), 'microphone\n');
+  assert.deepEqual([...frame.subarray(11)], [0, 0, 0, 0x40, 0x01, 0x80, 0xff, 0x7f]);
 });
 
 test('share frame preserves a URL and carries image bytes after metadata', () => {
@@ -176,44 +173,4 @@ test('a frame whose transfer outlasts the acknowledgment timeout settles on its 
   for (let turn = 0; turn < 10; turn++) await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(sent, ['sent']);
   assert.equal(uploader.running, false);
-});
-
-const content = (text) => [{ type: 'input_text', text }];
-
-test('session context appends on the commentary and developer channels', () => {
-  for (const channel of ['commentary', 'developer']) assert.deepEqual(contextEvent(channel, 'Hello.'), { type: 'session.context.append', channel, content: content('Hello.') });
-  assert.throws(() => contextEvent('instructions', 'Hello.'), /refused Live client event "session.context.append"/);
-});
-
-test('the page cannot ask Live to speak a reply', () => {
-  assert.throws(() => contextEvent('speakable', 'Four jobs.'), /refused/);
-  assert.throws(() => checkedClientEvent({ type: 'delegation.context.append', delegation_item_id: 'item_1', channel: 'speakable', content: content('Four jobs.') }), /refused/);
-});
-
-test('one invalid client event would close the call, so the allowlist refuses it before it is sent', () => {
-  const valid = { type: 'session.context.append', channel: 'developer', content: content('Hello.') };
-  assert.equal(checkedClientEvent(valid), valid);
-  for (const type of ['session.instructions.append', 'session.commentary.append', 'response.create', 'session.update']) assert.throws(() => checkedClientEvent({ ...valid, type }), new RegExp(`refused Live client event "${type}"`));
-  for (const event of [
-    null,
-    'session.context.append',
-    { ...valid, event_id: 'hub_1' },
-    { type: 'delegation.context.append', delegation_item_id: 'item_1', channel: 'speakable', content: content('Hello.'), delegation_id: 'item_1' },
-    { type: 'session.context.append', channel: 'speakable' },
-    { ...valid, content: content('') },
-    { ...valid, content: content('   ') },
-    { ...valid, content: 'Hello.' },
-    { ...valid, content: [] },
-    { ...valid, content: [...content('Hello.'), ...content('Again.')] },
-    { ...valid, content: [{ type: 'output_text', text: 'Hello.' }] },
-    { ...valid, content: [{ type: 'input_text', text: 'Hello.', extra: true }] },
-    { ...valid, content: [{ type: 'input_text', text: 7 }] },
-  ]) assert.throws(() => checkedClientEvent(event), /refused Live client event/, JSON.stringify(event));
-  assert.throws(() => contextEvent('developer', ''), /refused/);
-});
-
-test('a usage limit is reported only when the server sets one', () => {
-  for (const event of [{}, { usage_limit: null }, { usage_limit: {} }, { usage_limit: { status: null, reset_seconds: null } }, null]) assert.equal(usageLimit(event), null);
-  assert.deepEqual(usageLimit({ usage: { audio_duration_ms: 1 }, usage_limit: { status: 'exhausted', reset_seconds: 120, extra: 1 } }), { status: 'exhausted', reset_seconds: 120 });
-  assert.deepEqual(usageLimit({ usage_limit: { reset_seconds: 0 } }), { status: null, reset_seconds: 0 });
 });

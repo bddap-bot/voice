@@ -44,7 +44,7 @@ export class LivePlayback {
     const options = { signal: this.lifecycle.signal };
     const recover = () => this.recover();
     document.addEventListener('visibilitychange', recover, options);
-    for (const event of ['focus', 'pageshow', 'pointerdown', 'keydown']) window.addEventListener(event, recover, options);
+    for (const event of ['focus', 'pageshow', 'pointerdown', 'pointerup', 'keydown']) window.addEventListener(event, recover, options);
     await context.resume();
     return this.closed ? null : this.outputStream;
   }

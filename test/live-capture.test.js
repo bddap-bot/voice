@@ -8,9 +8,9 @@ const reply = (at, stamp, text) => frame(at, 'reply', { id: `item_${stamp}`, sta
 const receipt = (at, stamp, heard, said, reason) => frame(at, 'hub-heard', { id: `item_${stamp}`, stamp, heard, said, reason });
 const records = (id, ...events) => frame(0, 'telemetry', { batch_id: id, events: events.map(([at, name, detail]) => ({ kind: 'session', name, detail, at: at + 50000 })) });
 const playing = (from, to, rms = 0.2) => Array.from({ length: (to - from) / 20 }, (_, index) => ({ at: from + (index + 1) * 20, rms }));
-const capture = (frames, levels = [], events = []) => ({ t0: 50000, levelMs: 20, frames, levels, events });
+const capture = (frames, levels = []) => ({ t0: 50000, levelMs: 20, frames, levels });
 const TEXT = 'The printer is idle.';
-const outcome = (frames, levels, events) => hubReplies(capture(frames, levels, events)).map(({ heard, audibleMs, spoken }) => [heard, audibleMs, spoken]);
+const outcome = (frames, levels) => hubReplies(capture(frames, levels)).map(({ heard, audibleMs, spoken }) => [heard, audibleMs, spoken]);
 
 test('a reply is spoken only when its receipt says so for every word and the speaker was audible while it played', () => {
   const whole = [reply(1000, 'a', TEXT), receipt(2500, 'a', 'spoken', TEXT)];
@@ -24,11 +24,6 @@ test('a reply is spoken only when its receipt says so for every word and the spe
   assert.deepEqual(outcome([whole[0], receipt(2500, 'a', 'cut', TEXT, 'barge-in')], playing(1200, 2400)), [['cut', 1200, false]]);
   assert.deepEqual(outcome([whole[0]], playing(1200, 2400)), [[null, 0, false]], 'sound with no receipt');
   assert.deepEqual(outcome([whole[0], frame(1100, 'hub-ack', { id: 'item_a', stamp: 'a', unspoken: 'asleep' })]), [['unspoken', 0, false]]);
-});
-
-test("what the model's transcript says of a reply changes nothing", () => {
-  const said = [{ at: 1500, dir: 'in', event: { type: 'output_transcript.added', item: { text: TEXT } } }];
-  assert.deepEqual(outcome([reply(1000, 'a', TEXT), receipt(2500, 'a', 'dropped', undefined, 'speech timeout')], [], said), [['dropped', 0, false]]);
 });
 
 test('a reply queued behind another is not credited with the other\'s sound', () => {
@@ -58,7 +53,6 @@ test('a dismissal passes only when the page records the sign-off and speaks no r
   assert.match(failure(signedOff, reply(5500, 'a', TEXT), receipt(6900, 'a', 'spoken', TEXT)), /after the sign-off/);
   assert.match(failure(signedOff, reply(5500, 'a', TEXT), receipt(6900, 'a', 'cut', 'The')), /after the sign-off/);
   assert.equal(failure(records('zero', [3000, 'sleep', 'sign-off'], [4200, 'sleep', 'inactivity']), signedOff, reply(4500, 'a', TEXT), receipt(6000, 'a', 'spoken', TEXT)), null, 'only this session\'s sign-off counts');
-  assert.equal(failure(records('zero', [4500, 'close', 'renewed']), signedOff), null, 'a renewal closes a call, not the session');
   assert.match(failure(records('two', [9500, 'close', 'sign-off'])), /no recorded cause/);
   assert.equal(failure(signedOff, reply(5500, 'a', TEXT), frame(5600, 'hub-ack', { stamp: 'a', unspoken: 'asleep' })), null);
   assert.match(failure(records('two', [7000, 'close', 'tap'])), /left the session open/);

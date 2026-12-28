@@ -45,9 +45,9 @@ export async function converse({ output, captureFile = 'capture.json', spoken, r
   const t0 = Date.now();
   const now = () => Date.now() - t0;
   const log = (...parts) => console.log(`${(now() / 1000).toFixed(1).padStart(7)} ${parts.join(' ')}`);
-  const capture = { t0, levelMs, events: [], frames: [], spotter: [], marks: [], levels: [], said: [] };
+  const capture = { t0, levelMs, frames: [], spotter: [], marks: [], levels: [], said: [] };
   const inject = `
-  Object.assign(globalThis, { __events: [], __spotter: [], __levels: [], __said: [] });
+  Object.assign(globalThis, { __spotter: [], __levels: [], __said: [] });
   const room = ${JSON.stringify(room && { echo: room.echo, floor: encoded(room.floor) })};
   const sounds = ${JSON.stringify(Object.fromEntries(Object.entries(sounds).map(([key, samples]) => [key, encoded(samples)])))};
   const srcObject = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject');
@@ -101,17 +101,6 @@ export async function converse({ output, captureFile = 'capture.json', spoken, r
   const SpotterWorker = Worker;
   globalThis.Worker = class extends SpotterWorker {
     constructor(url, options) { super(url, options); if (String(url).endsWith('/wake-worker.js')) this.addEventListener('message', ({ data }) => __spotter.push({ ...data, at: Date.now() })); }
-  };
-  const Peer = RTCPeerConnection;
-  globalThis.RTCPeerConnection = class extends Peer {
-    createDataChannel(...args) {
-      const channel = super.createDataChannel(...args);
-      const log = (dir, data) => __events.push({ at: Date.now(), dir, event: JSON.parse(data) });
-      channel.addEventListener('message', ({ data }) => log('in', data));
-      const send = channel.send.bind(channel);
-      channel.send = (data) => { log('out', data); return send(data); };
-      return channel;
-    }
   };`;
 
   let errors = [];
@@ -119,7 +108,7 @@ export async function converse({ output, captureFile = 'capture.json', spoken, r
   async function hold({ evaluate, until, open, errors: seen }) {
     errors = seen;
     const drain = async () => {
-      const taken = JSON.parse(await evaluate(`JSON.stringify({ ${['events', 'frames', 'spotter', 'levels', 'said'].map((key) => `${key}: __${key}.splice(0)`).join(', ')} })`));
+      const taken = JSON.parse(await evaluate(`JSON.stringify({ ${['frames', 'spotter', 'levels', 'said'].map((key) => `${key}: __${key}.splice(0)`).join(', ')} })`));
       for (const [key, items] of Object.entries(taken)) capture[key].push(...items.map((item) => ({ ...item, at: item.at - t0 })));
     };
     const mark = (kind, data = {}) => { const at = now(); capture.marks.push({ at, kind, ...data }); log(kind, JSON.stringify(data)); return at; };
@@ -148,8 +137,8 @@ export async function converse({ output, captureFile = 'capture.json', spoken, r
     }
     let openedAt = 0;
     async function opened(since) {
-      const refused = () => framesOf(capture, 'offer-error').find(({ at }) => at >= since);
-      const started = await within(60000, async () => refused() || (await pressed() && capture.events.some(({ at, event }) => at >= since && event.type === 'session.started')));
+      const refused = () => framesOf(capture, 'listen-error').find(({ at }) => at >= since);
+      const started = await within(60000, async () => refused() || (await pressed() && framesOf(capture, 'listening').some(({ at }) => at >= since)));
       if (refused() || !started) throw new Error(`the session did not open: ${refused()?.message ?? await evaluate("document.querySelector('#status').textContent")}`);
       return openedAt = mark('opened');
     }
@@ -182,13 +171,13 @@ export async function converse({ output, captureFile = 'capture.json', spoken, r
         await load();
         if (await evaluate('sessionStorage.length')) throw new Error('the page kept a conversation across forget()');
       },
-      reply: (text, instructions) => evaluate(`__hub.reply(${JSON.stringify(text)}, ${JSON.stringify(instructions)})`),
+      reply: (text) => evaluate(`__hub.reply(${JSON.stringify(text)})`),
       // Waits, as a listener would, until every reply has played or been dropped and neither side has said anything for `quietMs`; false if that took longer than `ms`.
       settle(quietMs = 3000, ms = 60000) {
         const since = now();
         return within(ms, async () => {
           if (!await pressed()) { await closed(0); throw new SessionEnded(closedBy(capture, openedAt)); }
-          const last = Math.max(since, capture.levels.findLast(({ rms }) => rms > AUDIBLE)?.at ?? 0, capture.events.findLast(({ event }) => event.type === 'input_transcript.added')?.at ?? 0);
+          const last = Math.max(since, capture.levels.findLast(({ rms }) => rms > AUDIBLE)?.at ?? 0, capture.frames.findLast(({ verb }) => ['hearing', 'heard'].includes(verb))?.at ?? 0);
           return repliesSettled(capture) && now() - last > quietMs;
         });
       },

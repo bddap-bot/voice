@@ -51,24 +51,34 @@ async function hear(listener, samples, at) {
   for (let length; (length = core.call('turn_frame'));) {
     const verdict = await listener.run(core.taken(length));
     if (stream !== listener) return;
-    core.call('turn_verdict', ...verdict);
-    for (const call of core.json()) postMessage({ tap: listener.tap, ...call });
+    const speech = core.taken(core.call('turn_verdict', ...verdict));
+    const calls = core.json();
+    const ended = calls.at(-1)?.ended ? calls.pop() : null;
+    for (const call of calls) postMessage({ tap: listener.tap, ...call });
+    if (speech.length) postMessage({ tap: listener.tap, speech }, [speech.buffer]);
+    if (ended) postMessage({ tap: listener.tap, ...ended });
   }
+}
+
+function fail(listener, error) {
+  if (listener.failed) return;
+  listener.failed = true;
+  postMessage({ tap: listener.tap, error: String(error?.stack ?? error) });
 }
 
 onmessage = ({ data }) => {
   if (data.load) loaded().catch(() => {});
   else if (data.audio) {
+    const listener = { tap: data.tap, port: data.audio, run: null, failed: false };
+    loaded().then(() => postMessage({ tap: listener.tap, ready: true }), (error) => fail(listener, error));
+    // Two taps opened together may arrive in either order.
+    if (stream?.tap > listener.tap) return listener.port.close();
     stream?.port.close();
-    const listener = stream = { tap: data.tap, port: data.audio, run: null, failed: false };
-    postMessage({ tap: listener.tap, ended: false });
+    stream = listener;
     listener.port.onmessage = ({ data: samples }) => {
       if (stream !== listener || listener.failed) return;
       const at = Date.now();
-      queue = queue.then(() => listener.failed || hear(listener, samples, at)).catch((error) => {
-        listener.failed = true;
-        postMessage({ tap: listener.tap, error: String(error?.stack ?? error) });
-      });
+      queue = queue.then(() => listener.failed || hear(listener, samples, at)).catch((error) => fail(listener, error));
     };
   }
 };

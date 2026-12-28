@@ -53,7 +53,6 @@ async function measure({ output, sessions, from, force }) {
   const load = [];
   const windows = [];
   const audioClock = [];
-  const signedOff = [];
   const { capture, clips } = await converse({ output, levelMs: LEVEL_MS, room: ROOM, spoken: SPOKEN, recorded: Object.fromEntries(recorded.map(({ key, audio }) => [key, audio])), replies: [SHORT_REPLY, LONG_REPLY, WEATHER_REPLY] }, async ({ capture, now, mark, evaluate, within, speak, handedOff, start, finish, settle }) => {
     async function probeClock() {
       const rate = await evaluate(`(async () => { const context = new AudioContext(); await context.resume(); const wall = performance.now(), audio = context.currentTime; await new Promise((resolve) => setTimeout(resolve, ${CLOCK_PROBE_MS})); const rate = (context.currentTime - audio) * 1000 / (performance.now() - wall); await context.close(); return rate; })()`);
@@ -102,8 +101,8 @@ async function measure({ output, sessions, from, force }) {
     for (let ch = 0; ch < sessions; ch++) {
       await probeClock();
       const opened = await start();
-      // The model ends a session on its own sign-off, sometimes unasked; that ends this session's script, not the run.
-      try { await settle(2000, 10000); await session(ch); } catch (error) { if (error.by !== 'sign-off') throw error; signedOff.push(ch); mark('signed-off', { ch }); }
+      await settle(2000, 10000);
+      await session(ch);
       await finish();
       windows.push({ ch, start: opened, end: now() });
     }
@@ -126,9 +125,9 @@ async function measure({ output, sessions, from, force }) {
   // What stops the speaker: the page dropping a reply, or its playback confirming a hold.
   const stops = [...framesOf(capture, 'speech-cancel').map(({ at }) => ({ at, type: 'cancel' })), ...sessionRecords(capture).filter(({ name }) => name === 'barge-pause').map(({ at }) => ({ at, type: 'pause' }))].sort((a, b) => a.at - b.at);
   return {
-    sessions, echoDb: ECHO_DB, threads: os.cpus().length, cpus: (await readFile('/proc/self/status', 'utf8')).match(/Cpus_allowed_list:\s*(\S+)/)[1], load, audioClock, signedOff,
+    sessions, echoDb: ECHO_DB, threads: os.cpus().length, cpus: (await readFile('/proc/self/status', 'utf8')).match(/Cpus_allowed_list:\s*(\S+)/)[1], load, audioClock,
     turns, audible, stops, replies: hubReplies(capture),
-    transcript: capture.events.filter(({ dir, event }) => dir === 'in' && event.type === 'input_transcript.added').map(({ at, event }) => ({ at, text: event.item.text })),
+    transcript: framesOf(capture, 'heard').map(({ at, text }) => ({ at, text })),
     handOffs: framesOf(capture, 'delegate').map(({ at, text }) => ({ at, text })),
   };
 }
@@ -143,20 +142,20 @@ async function merged(directories) {
     const offset = sessions;
     sessions += run.sessions;
     const shift = (item) => ({ ...item, ...('ch' in item ? { ch: item.ch + offset } : {}), ...Object.fromEntries(TIMES.filter((key) => key in item).map((key) => [key, item[key] + index * RUN_SPACING_MS])) });
-    return { ...run, signedOff: run.signedOff.map((ch) => ch + offset), ...Object.fromEntries(['turns', 'audible', 'stops', 'replies', 'transcript', 'handOffs'].map((key) => [key, run[key].map(shift)])) };
+    return { ...run, ...Object.fromEntries(['turns', 'audible', 'stops', 'replies', 'transcript', 'handOffs'].map((key) => [key, run[key].map(shift)])) };
   });
-  return { ...runs[0], sessions, ...Object.fromEntries(['turns', 'audible', 'stops', 'replies', 'transcript', 'handOffs', 'load', 'audioClock', 'signedOff'].map((key) => [key, shifted.flatMap((run) => run[key])])) };
+  return { ...runs[0], sessions, ...Object.fromEntries(['turns', 'audible', 'stops', 'replies', 'transcript', 'handOffs', 'load', 'audioClock'].map((key) => [key, shifted.flatMap((run) => run[key])])) };
 }
 
 export async function run({ output, merge, ...run }) {
   const fixture = merge ? await merged(merge) : await measure({ output, ...run });
   await writeFile(path.join(output, 'fixture.json'), JSON.stringify(fixture, null, 2));
   const summary = totals(fixture);
-  const { signedOff, load, audioClock, threads, cpus } = fixture;
-  await writeFile(path.join(output, 'results.json'), JSON.stringify({ rows: assessLatency(fixture), summary, signedOff, load, audioClock, threads, cpus }, null, 2));
+  const { load, audioClock, threads, cpus } = fixture;
+  await writeFile(path.join(output, 'results.json'), JSON.stringify({ rows: assessLatency(fixture), summary, load, audioClock, threads, cpus }, null, 2));
   const loads = [...load, ...audioClock].map(({ loadavg }) => loadavg[0]);
   const rates = audioClock.map(({ rate }) => rate * 100);
-  const markdown = `${table(summary)}\n\nOne-minute load average ${Math.min(...loads).toFixed(0)}–${Math.max(...loads).toFixed(0)} on ${threads} hardware threads (this process ran on CPUs ${cpus}); the page's audio clock ran at ${Math.min(...rates).toFixed(1)}–${Math.max(...rates).toFixed(1)}% of real time.${signedOff.length ? ` The model signed off unasked in ${signedOff.length} of ${fixture.sessions} sessions, ending their scripts early.` : ''}\n`;
+  const markdown = `${table(summary)}\n\nOne-minute load average ${Math.min(...loads).toFixed(0)}–${Math.max(...loads).toFixed(0)} on ${threads} hardware threads (this process ran on CPUs ${cpus}); the page's audio clock ran at ${Math.min(...rates).toFixed(1)}–${Math.max(...rates).toFixed(1)}% of real time.\n`;
   await writeFile(path.join(output, 'results.md'), markdown);
   console.log(markdown);
   return [];

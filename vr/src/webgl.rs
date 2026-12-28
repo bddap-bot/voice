@@ -7,16 +7,14 @@ use avatar_core::model::BlendFactor;
 use glam::Mat4;
 use serde::Serialize;
 
-use crate::drawing::{bytes_of, put, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, Shading, SystemData, SystemDraw, Texels, ALIGNED, ANISOTROPY, LOOK_AT, MATERIAL_STRIDE, SAMPLES};
+use crate::drawing::{bytes_of, put, camera, particle_blends, particle_shader, particle_push, particle_systems, pictures, textures, Frame, Lights, ParticleMeshes, ParticlePush, Picture, Scene, Shader, Shading, SystemData, Texels, ALIGNED, ANISOTROPY, LOOK_AT, MATERIAL_STRIDE, SAMPLES};
 use crate::mover::Mover;
 use crate::vrm::look::{Features, Look, Map, MaterialData, MAPS};
-use crate::vrm::particles::Instance;
+use crate::vrm::particles::{Instance, MAX_PARTICLES};
 use crate::vrm::{Cull, Vertex};
 
 /// Joints across a row of the palette's texture, four texels each.
 const PALETTE_JOINTS: usize = 256;
-/// Texels across a row of the particle curves' texture.
-const CURVE_TEXELS: usize = 1024;
 /// The figure shader's edge sampler, which holds a texture's last texel past its edge where the other repeats.
 const EDGE_SAMPLER: u32 = 10;
 
@@ -157,9 +155,8 @@ struct Made {
 struct MadeParticles {
     vertices: Span,
     indices: Span,
-    instances: Span,
-    curves: Span,
-    curve_width: usize,
+    /// The bytes the most instances take.
+    instances: usize,
     system: usize,
     push: usize,
 }
@@ -186,8 +183,8 @@ struct ParticleDraw {
     first: u32,
     count: u32,
     /// The first instance's byte and how many there are.
+    from: u32,
     instances: u32,
-    max: u32,
 }
 
 /// What a frame draws, as `Screen::frame` leaves it for JavaScript: byte offsets and lengths, in `src/picture.js`'s order.
@@ -205,14 +202,11 @@ pub struct Shown {
     vertices: Span,
     particle_uniforms: Span,
     particle_draws: Span,
-    instances_from: usize,
     instances: Span,
 }
 
 struct ScreenParticles {
-    draws: Vec<SystemDraw>,
-    instances: Vec<Instance>,
-    data: Vec<Option<SystemData>>,
+    draws: Vec<(u32, u32)>,
     /// The pipelines of its blends, by blend.
     pipelines: HashMap<crate::vrm::particles::Blend, usize>,
     pictures: usize,
@@ -276,20 +270,16 @@ impl Screen {
         let mut pictures = pictures(model)?;
         let bound = model.materials.iter().map(|material| textures(model, material)).collect();
         let definition = &model.particles;
-        let meshes = (!definition.systems.is_empty()).then(|| {
-            let mut meshes = ParticleMeshes::new(definition);
-            meshes.curves.resize(meshes.curves.len().next_multiple_of(CURVE_TEXELS), [0.0; 4]);
-            meshes
-        });
+        let meshes = (!definition.systems.is_empty()).then(|| ParticleMeshes::new(definition));
         let mut particles = None;
-        if meshes.is_some() {
-            let shader = particle_shader(&(format!("const CURVE_TEXELS = {CURVE_TEXELS}u;\n") + include_str!("../shaders/particles.webgl.wgsl")));
+        if let Some(meshes) = &meshes {
+            let shader = particle_shader(include_str!("../shaders/particles.webgl.wgsl"));
             for (stage, entry) in [(naga::ShaderStage::Vertex, "vertex"), (naga::ShaderStage::Fragment, "fragment")] {
                 shaders.push(glsl(&shader, stage, entry, &Default::default())?);
             }
             let (vertex, fragment) = (shaders.len() - 2, shaders.len() - 1);
             let mut made = HashMap::new();
-            for blend in definition.systems.iter().flat_map(|system| system.renderer.materials.iter().map(|material| material.blend)) {
+            for blend in definition.systems.iter().flat_map(|system| system.choices.iter().map(|choice| choice.material.blend)) {
                 made.entry(blend).or_insert_with(|| {
                     pipelines.push(Pipeline { vertex, fragment, cull: 0, equal: false, depth: blend.solid(), color: true, blend: particle_blends(blend).map(|blends| blends.map(factor)) });
                     pipelines.len() - 1
@@ -298,7 +288,7 @@ impl Screen {
             let first = pictures.len();
             pictures.push(Picture::white());
             pictures.extend(definition.images.iter().map(|image| Picture::of(image, Texels::Srgb)));
-            particles = Some(ScreenParticles { draws: Vec::new(), instances: Vec::new(), data: vec![None; definition.systems.len()], pipelines: made, pictures: first, uniforms: Vec::new(), drawn: Vec::new() });
+            particles = Some(ScreenParticles { draws: meshes.draws.clone(), pipelines: made, pictures: first, uniforms: Vec::new(), drawn: Vec::new() });
         }
         made(serde_json::to_string(&Made {
             shaders,
@@ -319,16 +309,11 @@ impl Screen {
             particles: meshes.as_ref().map(|meshes| MadeParticles {
                 vertices: span(&meshes.vertices),
                 indices: span(&meshes.indices),
-                instances: span(&meshes.instances),
-                curves: span(&meshes.curves),
-                curve_width: CURVE_TEXELS,
+                instances: MAX_PARTICLES * std::mem::size_of::<Instance>(),
                 system: std::mem::size_of::<SystemData>(),
                 push: PUSH_AT,
             }),
         }).map_err(|error| error.to_string())?);
-        if let (Some(particles), Some(meshes)) = (&mut particles, meshes) {
-            (particles.draws, particles.instances) = (meshes.draws, meshes.instances);
-        }
         Ok(Screen { scene, frame: Frame::default(), palette: Vec::new(), materials, draws: Vec::new(), moved: Vec::new(), particles, shown: None })
     }
 
@@ -350,33 +335,25 @@ impl Screen {
             (Some(&first), Some(&last)) => first as usize..last as usize + 1,
             _ => 0..0,
         };
-        let mut born = usize::MAX..0;
         if let Some(own) = &mut self.particles {
-            let ScreenParticles { draws, instances, data, .. } = own;
-            mover.particles.written(|system, slot, instance| {
-                let at = draws[system].instances + slot;
-                instances[at] = *instance;
-                born = born.start.min(at)..born.end.max(at + 1);
-            });
-            let shown = particle_systems(&mover.particles, |at, system| data[at] = Some(system));
+            let shown = particle_systems(&mover.particles);
             own.uniforms = vec![0; SYSTEM_STRIDE * shown.len()];
             own.drawn.clear();
             for (at, system) in shown.iter().enumerate() {
-                put(&mut own.uniforms, SYSTEM_STRIDE * at, &own.data[system.system].expect("a shown system's data was written"));
-                put(&mut own.uniforms, SYSTEM_STRIDE * at + PUSH_AT, &system.push(view * body * mover.particles.to_model()));
-                let draw = &own.draws[system.system];
+                put(&mut own.uniforms, SYSTEM_STRIDE * at, &system.data);
+                put(&mut own.uniforms, SYSTEM_STRIDE * at + PUSH_AT, &particle_push(at, view * body));
+                let (first, count) = own.draws[system.system];
                 own.drawn.push(ParticleDraw {
                     pipeline: own.pipelines[&system.blend] as u32,
                     picture: (own.pictures + system.image.map_or(0, |image| image + 1)) as u32,
-                    first: draw.first,
-                    count: draw.count,
-                    instances: (draw.instances * std::mem::size_of::<Instance>()) as u32,
-                    max: draw.max as u32,
+                    first,
+                    count,
+                    from: system.instances.start * std::mem::size_of::<Instance>() as u32,
+                    instances: system.instances.len() as u32,
                 });
             }
         }
         let none = Span { at: 0, length: 0 };
-        let born = if born.is_empty() { 0..0 } else { born };
         let own = self.particles.as_ref();
         self.shown.insert(Shown {
             frame: span(std::slice::from_ref(&self.frame)),
@@ -388,8 +365,7 @@ impl Screen {
             vertices: span(&mover.skinned.vertices[changed]),
             particle_uniforms: own.map_or(none, |own| span(&own.uniforms)),
             particle_draws: own.map_or(none, |own| span(&own.drawn)),
-            instances_from: born.start * std::mem::size_of::<Instance>(),
-            instances: own.map_or(none, |own| span(&own.instances[born])),
+            instances: span(&mover.particles.instances),
         })
     }
 }

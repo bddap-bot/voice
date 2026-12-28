@@ -30,37 +30,6 @@ pub struct Control {
     pub icon: Option<usize>,
 }
 
-/// The value of one particle system's field a target sets: a curve's scale, or a channel of its start colour or of its
-/// materials' colour or emission.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParticleEffect {
-    pub system: usize,
-    pub field: ParticleField,
-    pub end: End,
-    pub channel: usize,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ParticleField {
-    Rate,
-    Distance,
-    Speed,
-    Size,
-    Lifetime,
-    Gravity,
-    Color,
-    Tint,
-    Emission,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum End {
-    Min,
-    Max,
-    #[default]
-    Both,
-}
-
 #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
 pub struct Configuration {
     pub parameters: BTreeMap<String, f32>,

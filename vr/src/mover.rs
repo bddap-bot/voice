@@ -9,6 +9,7 @@ use crate::evaluated::{Evaluated, Inputs, Unbuilt};
 use crate::gaze::Gaze;
 use crate::menu::Act;
 use crate::motion::Animator;
+use crate::vrm::bends::Bends;
 use crate::vrm::expressions::Configuration;
 use crate::vrm::hands::{Hand, Reach};
 use crate::vrm::material_records::Looks;
@@ -35,7 +36,8 @@ pub struct Mover {
     /// What each hand reached at the last step.
     pub reach: Vec<Reach>,
     pub particles: Particles,
-    /// The vertices the last step's morph moved.
+    pub bends: Bends,
+    /// The vertices the last step moved.
     pub changed: Vec<u32>,
     /// The last step's pose.
     pub pose: Pose,
@@ -104,8 +106,9 @@ impl Mover {
         let core = core.build()?;
         let skinned = model.skinned()?;
         let fit = Fit::new(&model, &skinned, height);
-        let particles = Particles::new(&model.particles);
-        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), mouths: ["aa", "ih", "ou", "ee", "oh"].map(|name| (name, 0.0)), reach: Vec::new(), particles, changed: Vec::new(), pose: model.rest(), core, model })
+        let particles = Particles::new(&model.particles, core.evaluator());
+        let bends = Bends::new(&model, &skinned, core.evaluator());
+        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), mouths: ["aa", "ih", "ou", "ee", "oh"].map(|name| (name, 0.0)), reach: Vec::new(), particles, bends, changed: Vec::new(), pose: model.rest(), core, model })
     }
 
     /// Lets go of the images once they are uploaded, which a large figure would otherwise hold beside its textures.
@@ -158,12 +161,9 @@ impl Mover {
                 self.model.express(&mut pose, name, *weight);
             }
         }
-        if !self.particles.is_empty() {
-            self.core.drive_particles(&mut self.particles);
-            self.particles.step(&self.model.worlds(&pose), body, delta);
-        }
-        self.changed = self.skinned.morph(&pose.weights);
         let worlds = self.model.worlds(&pose);
+        self.changed = self.bends.morph(&mut self.skinned, &pose.weights, self.core.evaluator(), &worlds);
+        self.particles.take(self.core.evaluator());
         self.pose = pose;
         (worlds, body)
     }

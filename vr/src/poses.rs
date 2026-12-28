@@ -115,7 +115,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             drawn.scene.seconds += row.0[0] as f64;
             drawn.rematerial(&mut mover.core.targets.shown);
             drawn.update(&mover.skinned, &worlds, body, &mover.changed);
-            drawn.place_particles(&mut mover.particles, body);
+            drawn.place_particles(&mover.particles, body);
         }
         let switched = (0..worlds.len()).map(|node| hidden.contains(&node) as u8 as f32);
         let values = worlds.iter().flat_map(|world| (body * *world).to_cols_array()).chain(mover.pose.weights.values().iter().copied()).chain(switched).chain(mover.core.parameters());

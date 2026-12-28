@@ -171,7 +171,7 @@ export class Figure {
   // the next call. `view` is a view and projection of sixteen values in columns, as vr/src/webgl.rs takes one.
   shown(view) {
     this.floats(this.call('view'), 16).set(view);
-    const [frame, frameLength, palette, paletteLength, draws, drawsLength, moved, movedLength, materials, materialsLength, verticesFrom, vertices, verticesLength, particleUniforms, particleUniformsLength, particleDraws, particleDrawsLength, instancesFrom, instances, instancesLength] = this.numbers(this.call('frame'), 80);
+    const [frame, frameLength, palette, paletteLength, draws, drawsLength, moved, movedLength, materials, materialsLength, verticesFrom, vertices, verticesLength, particleUniforms, particleUniformsLength, particleDraws, particleDrawsLength, instances, instancesLength] = this.numbers(this.call('frame'), 76);
     return {
       frame: this.bytes(frame, frameLength),
       palette: this.floats(palette, paletteLength / 4),
@@ -182,7 +182,6 @@ export class Figure {
       vertices: this.bytes(vertices, verticesLength),
       particleUniforms: this.bytes(particleUniforms, particleUniformsLength),
       particleDraws: this.numbers(particleDraws, particleDrawsLength),
-      instancesFrom,
       instances: this.bytes(instances, instancesLength),
     };
   }

@@ -37,7 +37,7 @@ const CUES = [
   [1300, { sit: true }], [1320, { sit: false }], [1330, { gesture: 'wave' }], [1340, { sit: true }],
 ];
 const voice = overlay();
-const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic'].map(fixture)];
+const files = process.argv.length > 2 ? process.argv.slice(2) : [new URL('../vr/golden/figure.vrm', import.meta.url).pathname, ...['synthetic', 'unity-synthetic', 'sps'].map(fixture)];
 const scratch = await mkdtemp(path.join(tmpdir(), 'pose-parity-'));
 
 // The acts that work every control of the menu `figure` shows, one a frame, null for a frame without one.

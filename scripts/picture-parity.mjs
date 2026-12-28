@@ -35,7 +35,7 @@ const idle = await readFile(here('vr/golden/idle.json'), 'utf8');
 const scratch = await mkdtemp(path.join(tmpdir(), 'picture-parity-'));
 const grounded = path.join(scratch, 'grounded.vrm');
 await writeFile(grounded, ground(await readFile(here('vr/golden/figure.vrm'))));
-const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic'].map(fixture)];
+const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic', 'sps'].map(fixture)];
 
 // `figure`, a VRM file, with a green slab laid on the floor about its root, the file's first node.
 function ground(figure) {

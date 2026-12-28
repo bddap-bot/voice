@@ -7,8 +7,6 @@ const MATERIAL = 5;
 const LOOK = 6;
 const PALETTE = 4;
 const SYSTEM = 0;
-const CURVES = 1;
-const PARTICLE_IMAGE = 2;
 // Where each block is bound.
 const SLOTS = { [FRAME]: 0, [DRAW]: 1, [MATERIAL]: 2, [LOOK]: 3, [SYSTEM]: 2 };
 const ALIGNED = 256;
@@ -240,9 +238,7 @@ export class Picture {
       gl.vertexAttribDivisor(location, 1);
     }
     const indices = this.buffer(gl.ELEMENT_ARRAY_BUFFER, made.indices, gl.STATIC_DRAW);
-    const curves = this.floats(made.curve_width);
-    this.fill(curves, new Float32Array(made.curves.buffer));
-    return { shape, vertices, instances, indices, curves, uniforms: this.uniforms(ALIGNED), system: made.system, push: made.push };
+    return { shape, vertices, instances, indices, uniforms: this.uniforms(ALIGNED), system: made.system, push: made.push };
   }
   undress() {
     const { gl } = this;
@@ -331,7 +327,7 @@ export class Picture {
     const { gl } = this;
     if (shown.instances.length) {
       gl.bindBuffer(gl.ARRAY_BUFFER, particles.instances);
-      gl.bufferSubData(gl.ARRAY_BUFFER, shown.instancesFrom, shown.instances);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, shown.instances);
     }
     if (!shown.particleDraws.length) return;
     gl.bindBuffer(gl.UNIFORM_BUFFER, particles.uniforms);
@@ -341,15 +337,15 @@ export class Picture {
     const systems = shown.particleDraws.length / 6;
     const stride = shown.particleUniforms.length / systems;
     for (let at = 0; at < systems; at++) {
-      const [place, picture, first, count, from, most] = shown.particleDraws.subarray(at * 6, at * 6 + 6);
+      const [place, picture, first, count, from, instances] = shown.particleDraws.subarray(at * 6, at * 6 + 6);
       const pipeline = pipelines[place];
       this.set(pipeline, before);
       before = pipeline;
       gl.bindBufferRange(gl.UNIFORM_BUFFER, SLOTS[SYSTEM], particles.uniforms, at * stride, particles.system);
       gl.bindBufferRange(gl.UNIFORM_BUFFER, SLOTS[DRAW], particles.uniforms, at * stride + particles.push, stride - particles.push);
-      this.read(pipeline.units, (binding) => ({ [CURVES]: particles.curves, [PARTICLE_IMAGE]: pictures[picture] })[binding]);
+      this.read(pipeline.units, () => pictures[picture]);
       for (let location = 2; location < 7; location++) gl.vertexAttribPointer(location, 4, gl.FLOAT, false, 80, from + 16 * (location - 2));
-      gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4, most);
+      gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4, instances);
     }
   }
   finish() {

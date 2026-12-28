@@ -364,8 +364,6 @@ fn pair(before: &[u8], after: &[u8], path: &Path) -> Result<(), String> {
     image.save(path).map_err(|error| format!("{}: {error}", path.display()))
 }
 
-const RECORDED_DELTA: f32 = 1.0 / 60.0;
-
 /// Replays a reference recording of an avatar against the overlay's own runtime, off any headset: the root's motion, each
 /// frame's parameters, the springs' tips and the recording's camera views.
 pub fn reference(args: &[String]) -> Result<(), String> {
@@ -441,16 +439,13 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     meta["notes"].as_array_mut().unwrap().push("driven by avatar-core's evaluator".into());
 
     let mut written = String::new();
-    let mut drew = vec![false; puppet.mover.particles.len()];
+    let mut drew = vec![false; puppet.mover.particles.systems().len()];
     loop {
         let Some((frame, pose)) = core.step(&puppet.mover.model, &mut puppet.mover.core.targets, &mut puppet.drawn.scene.hidden)? else { break };
         puppet.drawn.rematerial(&mut puppet.mover.core.targets.shown);
-        if !puppet.mover.particles.is_empty() {
-            crate::evaluated::drive_particles(&core.evaluator, &mut puppet.mover.particles);
-            puppet.mover.particles.step(&puppet.mover.model.worlds(&pose), glam::Mat4::IDENTITY, RECORDED_DELTA);
-        }
-        for (at, drew) in drew.iter_mut().enumerate() {
-            *drew |= puppet.mover.particles.shown(at);
+        puppet.mover.particles.take(&core.evaluator);
+        for shown in &puppet.mover.particles.shown {
+            drew[shown.system] = true;
         }
         let worlds = puppet.mover.model.worlds(&pose);
         if (window.0..window.1).contains(&frame) {
@@ -461,7 +456,8 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         }
         let Some((seconds, names)) = renders.get(&frame) else { continue };
         puppet.drawn.scene.seconds = *seconds;
-        puppet.mover.changed = puppet.mover.skinned.morph(&pose.weights);
+        let mover = &mut puppet.mover;
+        mover.changed = mover.bends.morph(&mut mover.skinned, &pose.weights, &core.evaluator, &worlds);
         puppet.draw(&worlds, glam::Mat4::IDENTITY);
         renderer.render(&puppet.drawn, [Some(view), None], glam::Mat4::IDENTITY, side)?;
         let picture = left(&renderer)?;
@@ -476,7 +472,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
             image.save(&path).map_err(|error| format!("{}: {error}", path.display()))?;
         }
     }
-    let drawn: Vec<&str> = drew.iter().enumerate().filter(|&(_, &drew)| drew).map(|(at, _)| puppet.mover.model.name(puppet.mover.particles.system(at).node).unwrap_or_default()).collect();
+    let drawn: Vec<&str> = drew.iter().enumerate().filter(|&(_, &drew)| drew).map(|(at, _)| puppet.mover.model.name(puppet.mover.particles.systems()[at].node).unwrap_or_default()).collect();
     meta["particles"] = serde_json::json!({"systems": drew.len(), "drawn": drawn});
     let path = out.join("tips.tsv");
     std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))

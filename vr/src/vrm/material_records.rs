@@ -122,7 +122,7 @@ fn live_component<'a>(record: &'a mut Record, bound: &str) -> Option<Component<'
 }
 
 /// Sets the component of `record`'s property a clip names; says whether that changed what its shader reads.
-fn set(record: &mut Record, bound: &str, value: f32) -> bool {
+pub fn set(record: &mut Record, bound: &str, value: f32) -> bool {
     match live_component(record, bound) {
         Some(Component::Float(held)) => std::mem::replace(held, value) != value,
         Some(Component::Int(held)) => {
@@ -144,15 +144,15 @@ fn authored(renderer: &avatar_core::model::Renderer, records: &mut [Record], bou
 
 /// The avatar's material records with the values its animator holds their properties at on its first frame, for
 /// the renderers that draw them and the shaders that declare them: Unity draws a material at rest as its default
-/// animation state sets it.
-pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
+/// animation state sets it. With them, the nodes whose renderers no runtime draws.
+pub fn at_rest(avatar: &avatar_core::Avatar) -> (Vec<Record>, Vec<usize>) {
     use avatar_core::evaluate::{Evaluator, Input};
     let mut records = avatar.model.materials.clone();
     let mut evaluator = match Evaluator::new(avatar) {
         Ok(evaluator) => evaluator,
         Err(error) => {
             tracing::warn!("materials at rest: {error:?}; drawn as saved");
-            return records;
+            return (records, Vec::new());
         }
     };
     let output = evaluator.evaluate(&Input { dt: 1.0 / 90.0, root: avatar_core::physbones::Transform::IDENTITY, poses: &[], held: &[], senders: &[], hands: &[], sockets: &[] });
@@ -163,7 +163,8 @@ pub fn at_rest(avatar: &avatar_core::Avatar) -> Vec<Record> {
             }
         }
     }
-    records
+    let undrawn = evaluator.markers().map(|at| evaluator.renderer_nodes()[at] as usize).collect();
+    (records, undrawn)
 }
 
 /// The materials the renderer at `node` draws, or a clip gives one of its slots.
@@ -1512,7 +1513,7 @@ impl<'a> Properties<'a> {
     }
 }
 
-fn st(texture: &avatar_core::model::TextureProperty) -> [f32; 4] {
+pub fn st(texture: &avatar_core::model::TextureProperty) -> [f32; 4] {
     [texture.tiling[0], texture.tiling[1], texture.offset[0], texture.offset[1]]
 }
 

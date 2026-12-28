@@ -5,11 +5,11 @@ use avatar_core::model::{BlendFactor, SourceFormat};
 use serde_json::Value;
 
 pub mod arms;
+pub mod bends;
 pub mod expressions;
 pub mod look;
 pub mod material_records;
 pub mod menu_records;
-pub mod particle_records;
 pub mod particles;
 pub mod hands;
 
@@ -811,19 +811,15 @@ fn material_one(document: &Document, material: &Value) -> Material {
 }
 
 /// glTF mesh `mesh` as a mesh-mode particle renderer draws it: its primitives' triangles together.
-fn particle_mesh(meshes: &[Mesh], mesh: usize) -> Option<Value> {
-    let (mut positions, mut uvs, mut indices) = (Vec::new(), Vec::new(), Vec::new());
+fn particle_mesh(meshes: &[Mesh], mesh: usize) -> Option<particles::Mesh> {
+    let mut drawn = particles::Mesh::default();
     for primitive in &meshes.get(mesh)?.primitives {
-        let base = (positions.len() / 3) as u32;
-        positions.extend(primitive.positions.iter().flat_map(|p| p.to_array()));
-        uvs.extend(primitive.uvs.iter().flat_map(|uv| uv.to_array()));
-        indices.extend(primitive.indices.iter().map(|&i| base + i));
+        let base = drawn.positions.len() as u32;
+        drawn.positions.extend(&primitive.positions);
+        drawn.uvs.extend(&primitive.uvs);
+        drawn.indices.extend(primitive.indices.iter().map(|&index| base + index));
     }
-    // A mesh past the particle limits leaves its own system undrawn rather than refusing the avatar's every system.
-    if positions.len() / 3 > particles::MAX_VERTICES || indices.len() > particles::MAX_INDICES {
-        return None;
-    }
-    Some(serde_json::json!({"positions": positions, "uvs": uvs, "indices": indices}))
+    Some(drawn)
 }
 
 /// An exporter file's material as its record holds it still: its main texture and pipeline state, the glTF fallback's
@@ -901,18 +897,32 @@ fn mtoon(record: &avatar_core::model::Material, still: Material) -> Material {
     Material { shade: colour("_ShadeColor", [0.0; 3]), shading_shift: float("_ShadingShiftFactor", 0.0), shading_toony: float("_ShadingToonyFactor", 0.9), equalization: float("_GiEqualization", 0.9), outline, ..still }
 }
 
+/// `Vertex::frame`'s bits of its tangent's direction.
+const TANGENT: u32 = 0xff_ffff << 2;
+
 /// `Vertex::frame` of a tangent, its bitangent's sign last, and a second UV.
 fn frame(tangent: Option<[f32; 4]>, second: Vec2) -> u32 {
-    let tangent = tangent.map(|[x, y, z, sign]| (Vec3::new(x, y, z).normalize_or_zero(), sign)).filter(|(tangent, _)| *tangent != Vec3::ZERO).map_or(0, |(tangent, sign)| {
-        let flat = tangent / (tangent.x.abs() + tangent.y.abs() + tangent.z.abs());
-        let folded = if flat.z < 0.0 { (1.0 - Vec2::new(flat.y, flat.x).abs()) * Vec2::new(1f32.copysign(flat.x), 1f32.copysign(flat.y)) } else { flat.truncate() };
-        let [x, y] = folded.to_array().map(|at| ((at + 1.0) * 2047.5).round() as u32);
-        1 | ((sign < 0.0) as u32) << 1 | x << 2 | y << 14
-    });
+    let tangent = tangent.map(|[x, y, z, sign]| (Vec3::new(x, y, z), sign)).filter(|(tangent, _)| tangent.normalize_or_zero() != Vec3::ZERO).map_or(0, |(tangent, sign)| 1 | ((sign < 0.0) as u32) << 1 | tangent_bits(tangent));
     // glTF's V runs down from the top of Unity's.
     let (column, row) = (second.x.floor(), (1.0 - second.y).floor());
     let tile = if (0.0..4.0).contains(&column) && (0.0..4.0).contains(&row) { row as u32 * 4 + column as u32 + 1 } else { 0 };
     tangent | tile << 26
+}
+
+/// `Vertex::frame`'s direction of `tangent`, of any length but zero.
+fn tangent_bits(tangent: Vec3) -> u32 {
+    let flat = tangent / (tangent.x.abs() + tangent.y.abs() + tangent.z.abs());
+    let folded = if flat.z < 0.0 { (1.0 - Vec2::new(flat.y, flat.x).abs()) * Vec2::new(1f32.copysign(flat.x), 1f32.copysign(flat.y)) } else { flat.truncate() };
+    let [x, y] = folded.to_array().map(|at| ((at + 1.0) * 2047.5).round() as u32);
+    x << 2 | y << 14
+}
+
+/// The tangent a `Vertex::frame` holds, as `tangent_of` in `avatar.wgsl` reads it.
+fn frame_tangent(frame: u32) -> Option<Vec3> {
+    let [x, y] = [2, 14].map(|at| (frame >> at & 0xfff) as f32 / 2047.5 - 1.0);
+    let z = 1.0 - x.abs() - y.abs();
+    let under = (-z).max(0.0);
+    (frame & 1 == 1).then(|| Vec3::new(x - under.copysign(x), y - under.copysign(y), z).normalize())
 }
 
 fn is_vrm(json: &Value) -> bool {
@@ -927,6 +937,7 @@ pub fn core_avatar(bytes: &[u8]) -> Result<avatar_core::Avatar, String> {
     }
     let mut avatar = avatar_core::read(bytes).map_err(|error| format!("{EXPORTER}: {error}"))?;
     material_records::part_shared(&mut avatar);
+    particles::limit(&mut avatar);
     Ok(avatar)
 }
 
@@ -956,7 +967,7 @@ impl Model {
         };
         let exporter = exported.as_ref().map(|avatar| &avatar.model);
         let (json, binary) = match &exported {
-            Some(avatar) => (Value::Object(avatar.gltf.clone()), avatar.bin.as_slice()),
+            Some(avatar) => (Value::Object(avatar.gltf.clone()), &avatar.bin[..]),
             None => (json, binary),
         };
         let document = Document { json, binary, object, unstored: Default::default() };
@@ -1104,7 +1115,11 @@ impl Model {
         let built = match &exported {
             // An expression's colour is for the materials it names, not for the others of their renderer.
             Some(avatar) if vrm => avatar.model.materials.clone(),
-            Some(avatar) => material_records::at_rest(avatar),
+            Some(avatar) => {
+                let (records, undrawn) = material_records::at_rest(avatar);
+                undrawn.into_iter().for_each(|node| nodes[node].undrawn = true);
+                records
+            }
             None => Vec::new(),
         };
         let mut materials: Vec<Material> = list("materials")
@@ -1190,18 +1205,10 @@ impl Model {
             None => (HashMap::new(), Vec::new()),
         };
         let look_at = exported.as_ref().map_or_else(LookAt::still, |avatar| descriptor_look_at(avatar, &nodes, &humanoid));
-        let particles = match exporter.filter(|_| !vrm) {
-            Some(avatar) => {
-                let locals: Vec<Mat4> = nodes.iter().map(|node| Mat4::from_scale_rotation_translation(node.scale, node.rotation, node.translation)).collect();
-                let parents: Vec<Option<usize>> = nodes.iter().map(|node| node.parent).collect();
-                let (extension, bindings) = particle_records::read(avatar, &locals, &parents, &|mesh| particle_mesh(&meshes, mesh), &|texture| document.texture_image(&Value::from(texture)));
-                particles::parse(Some(&extension), nodes.len(), list("images").len(), |image| document.image(image)).map(|definition| particles::Definition { bindings, ..definition }).unwrap_or_else(|error| {
-                    tracing::warn!("particle systems: {error}; the avatar draws none");
-                    particles::Definition::default()
-                })
-            }
-            None => particles::Definition::default(),
-        };
+        let particles = exported.as_ref().map(|avatar| particles::Definition::read(avatar, |mesh| particle_mesh(&meshes, mesh), |texture| document.texture_image(&Value::from(texture)), |image| document.image(image))).transpose().unwrap_or_else(|error| {
+            tracing::warn!("particle systems: {error}; the avatar draws none");
+            None
+        }).unwrap_or_default();
         let program = match &extensions[PROGRAM] {
             Value::Null => None,
             program if object => {
@@ -2460,10 +2467,14 @@ pub mod tests {
     }
 
     pub fn exporter_gltf_edited(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
-        let (json, binary) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
+        glb_edited(exporter_fixture(), edit)
+    }
+
+    pub fn glb_edited(bytes: Vec<u8>, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+        let (json, binary) = avatar_core::glb::parts(std::sync::Arc::new(bytes)).unwrap();
         let mut json = Value::Object(json);
         edit(&mut json);
-        Builder { json, binary }.glb()
+        Builder { json, binary: binary.to_vec() }.glb()
     }
 
     #[test]
@@ -2490,7 +2501,7 @@ pub mod tests {
     fn an_exporter_file_draws_each_renderer_slot_with_its_record() {
         let bytes = exporter_fixture();
         let avatar = core_avatar(&bytes).unwrap();
-        let records = material_records::at_rest(&avatar);
+        let (records, _) = material_records::at_rest(&avatar);
         let avatar = avatar.model;
         let model = Model::parse(&bytes).unwrap();
         let skinned = model.skinned().unwrap();
@@ -2547,7 +2558,7 @@ pub mod tests {
 
     #[test]
     fn an_exporter_file_whose_renderers_share_a_mesh_with_blendshapes_is_refused() {
-        let (json, binary) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
+        let (json, binary) = avatar_core::glb::parts(std::sync::Arc::new(exporter_fixture())).unwrap();
         let mut json = Value::Object(json);
         let body = json["nodes"].as_array().unwrap().iter().position(|node| node["mesh"] == 0).unwrap();
         let twin = json["nodes"].as_array().unwrap().len();
@@ -2557,7 +2568,7 @@ pub mod tests {
         json["extensions"][EXPORTER]["nodes"].as_array_mut().unwrap().push(record);
         let root = json["scenes"][0]["nodes"][0].as_u64().unwrap() as usize;
         json["nodes"][root]["children"].as_array_mut().unwrap().push(twin.into());
-        let error = Model::parse(&Builder { json, binary }.glb()).err().unwrap();
+        let error = Model::parse(&Builder { json, binary: binary.to_vec() }.glb()).err().unwrap();
         assert!(error.contains("more than one renderer"), "{error}");
     }
 
@@ -2960,7 +2971,7 @@ pub mod tests {
             let hand = model.humanoid.get("leftHand").unwrap();
             (model.rest().rotations[hand], model.worlds(&model.pose(&model.standing()))[hand])
         };
-        let (json, _) = avatar_core::glb::parts(&exporter_fixture()).unwrap();
+        let (json, _) = avatar_core::glb::parts(std::sync::Arc::new(exporter_fixture())).unwrap();
         let humanoid = &json["extensions"][EXPORTER]["humanoid"];
         let hand = humanoid["bones"]["LeftHand"]["node"].as_u64().unwrap() as usize;
         let skeleton = humanoid["skeleton"].as_array().unwrap().iter().find(|bone| bone["node"] == hand).unwrap();

@@ -319,7 +319,7 @@ impl Puppet {
 
     fn draw(&mut self, posed: &[glam::Mat4], to_window: glam::Mat4) {
         self.drawn.update(&self.mover.skinned, posed, to_window, &self.mover.changed);
-        self.drawn.place_particles(&mut self.mover.particles, to_window);
+        self.drawn.place_particles(&self.mover.particles, to_window);
     }
 }
 
@@ -598,7 +598,6 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
             board.work(&touch, &mut puppet.mover.core);
             keep_menu(&mut settings, &catalog.avatars[board.active].id, &puppet, &board);
             reveal.reset();
-            puppet.mover.particles.reset();
             puppet.mover.core.lose_track();
             std::thread::sleep(DORMANT_POLL);
             continue;

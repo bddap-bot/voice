@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, Push, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, SystemDraw, Texels, ANISOTROPY, BASE, CUBES, LOOK_AT, MATCAPS, MATERIAL_STRIDE, OUTLINE_WIDTH, SHADE};
+use crate::drawing::{bytes_of, camera, particle_blends, particle_shader, particle_push, particle_systems, pictures, textures, Frame, ParticleMeshes, DrawCall, ParticlePush, Picture, Push, PipelineKey, Scene, Shader, Shading, ShownSystem, SystemData, Texels, ANISOTROPY, BASE, CUBES, LOOK_AT, MATCAPS, MATERIAL_STRIDE, OUTLINE_WIDTH, SHADE};
 pub use crate::drawing::{Lights, PAGE_HEIGHT};
 use crate::vrm::look::{Look, Map, MaterialData};
-use crate::vrm::particles::{Blend, Instance, Particles};
+use crate::vrm::particles::{Blend, Instance, Particles, MAX_PARTICLES};
 use crate::vrm::{Cull, Model, Skinned, Vertex};
 use crate::vulkan::{vk_error, Gpu};
 
@@ -292,20 +292,19 @@ struct ParticleBuffers {
     indices: Buffer,
     instances: Buffer,
     systems: Buffer,
-    curves: Buffer,
     descriptors: vk::DescriptorPool,
     /// A set for untextured materials, then one per image the materials name.
     sets: Vec<vk::DescriptorSet>,
-    draws: Vec<SystemDraw>,
+    draws: Vec<(u32, u32)>,
     /// What the next frame draws.
     shown: Vec<ShownSystem>,
-    /// The map from the particles' world into the frame the figure is skinned into.
+    /// The map from the figure's model space into the frame it is skinned into.
     space: Mat4,
 }
 
 impl Drop for ParticleBuffers {
     fn drop(&mut self) {
-        for buffer in [self.vertices, self.indices, self.instances, self.systems, self.curves] {
+        for buffer in [self.vertices, self.indices, self.instances, self.systems] {
             if buffer.0 != vk::Buffer::null() {
                 self.gpu.free_buffer(buffer);
             }
@@ -630,7 +629,6 @@ impl Renderer {
         let (sampler, edge_sampler) = (sampler(vk::SamplerAddressMode::REPEAT)?, sampler(vk::SamplerAddressMode::CLAMP_TO_EDGE)?);
         let particle_bindings = [
             vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(both),
-            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX),
             vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
             vk::DescriptorSetLayoutBinding::default().binding(3).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
         ];
@@ -789,7 +787,7 @@ impl Renderer {
         }
         appearance.sets = sets;
         if !model.particles.systems.is_empty() {
-            let blends: Vec<Blend> = model.particles.systems.iter().flat_map(|system| system.renderer.materials.iter().map(|material| material.blend)).filter(|blend| !self.particle_pipelines.contains_key(blend)).collect();
+            let blends: Vec<Blend> = model.particles.systems.iter().flat_map(|system| system.choices.iter().map(|choice| choice.material.blend)).filter(|blend| !self.particle_pipelines.contains_key(blend)).collect();
             self.particle_pipelines(&blends)?;
             appearance.particles = Some(self.particle_buffers(&model.particles, &mut appearance.textures)?);
         }
@@ -799,7 +797,7 @@ impl Renderer {
     fn particle_buffers(&self, definition: &crate::vrm::particles::Definition, textures: &mut Vec<Texture>) -> Result<ParticleBuffers, String> {
         let gpu = &self.gpu;
         let device = &gpu.device;
-        let ParticleMeshes { vertices, indices, instances, curves, draws } = ParticleMeshes::new(definition);
+        let ParticleMeshes { vertices, indices, draws } = ParticleMeshes::new(definition);
         let first_texture = textures.len();
         textures.push(texture(gpu, &Picture::white())?);
         for image in &definition.images {
@@ -807,23 +805,20 @@ impl Renderer {
         }
         let set_count = 1 + definition.images.len() as u32;
         let none = (vk::Buffer::null(), vk::DeviceMemory::null(), std::ptr::null_mut());
-        let mut buffers = ParticleBuffers { gpu: gpu.clone(), vertices: none, indices: none, instances: none, systems: none, curves: none, descriptors: vk::DescriptorPool::null(), sets: Vec::new(), draws, shown: Vec::new(), space: Mat4::IDENTITY };
+        let mut buffers = ParticleBuffers { gpu: gpu.clone(), vertices: none, indices: none, instances: none, systems: none, descriptors: vk::DescriptorPool::null(), sets: Vec::new(), draws, shown: Vec::new(), space: Mat4::IDENTITY };
         buffers.vertices = upload(gpu, bytes_of(&vertices), vk::BufferUsageFlags::VERTEX_BUFFER)?;
         buffers.indices = upload(gpu, bytes_of(&indices), vk::BufferUsageFlags::INDEX_BUFFER)?;
-        buffers.instances = upload(gpu, bytes_of(&instances), vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        buffers.instances = gpu.host_buffer((MAX_PARTICLES * std::mem::size_of::<Instance>()) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
         buffers.systems = gpu.host_buffer((definition.systems.len() * std::mem::size_of::<SystemData>()) as u64, vk::BufferUsageFlags::STORAGE_BUFFER)?;
-        buffers.curves = upload(gpu, bytes_of(&curves), vk::BufferUsageFlags::STORAGE_BUFFER)?;
         buffers.descriptors = self.particle_set_layout.pool(device, set_count)?;
         let layouts = vec![self.particle_set_layout.layout; set_count as usize];
         buffers.sets = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(buffers.descriptors).set_layouts(&layouts)) }.map_err(vk_error("vkAllocateDescriptorSets"))?;
         for (at, &set) in buffers.sets.iter().enumerate() {
             let systems = [vk::DescriptorBufferInfo::default().buffer(buffers.systems.0).range(vk::WHOLE_SIZE)];
-            let curves = [vk::DescriptorBufferInfo::default().buffer(buffers.curves.0).range(vk::WHOLE_SIZE)];
             let image = [vk::DescriptorImageInfo::default().image_view(textures[first_texture + at].view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let sampler = [vk::DescriptorImageInfo::default().sampler(self.sampler)];
             let writes = [
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&systems),
-                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&curves),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&image),
                 vk::WriteDescriptorSet::default().dst_set(set).dst_binding(3).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&sampler),
             ];
@@ -1032,15 +1027,15 @@ impl Renderer {
                     let Some(particles) = &appearance.particles else { continue };
                     let view_projection = *projection * space * particles.space;
                     device.cmd_bind_index_buffer(target.commands, particles.indices.0, 0, vk::IndexType::UINT32);
-                    for shown in &particles.shown {
-                        let draw = &particles.draws[shown.system];
-                        let push = shown.push(view_projection);
+                    device.cmd_bind_vertex_buffers(target.commands, 0, &[particles.vertices.0, particles.instances.0], &[0, 0]);
+                    for (at, shown) in particles.shown.iter().enumerate() {
+                        let (first, count) = particles.draws[shown.system];
+                        let push = particle_push(at, view_projection);
                         let bytes = std::slice::from_raw_parts(&push as *const ParticlePush as *const u8, std::mem::size_of::<ParticlePush>());
                         device.cmd_bind_pipeline(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_pipelines[&shown.blend]);
                         device.cmd_bind_descriptor_sets(target.commands, vk::PipelineBindPoint::GRAPHICS, self.particle_layout, 0, &[particles.sets[shown.image.map_or(0, |image| image + 1)]], &[]);
                         device.cmd_push_constants(target.commands, self.particle_layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
-                        device.cmd_bind_vertex_buffers(target.commands, 0, &[particles.vertices.0, particles.instances.0], &[0, (draw.instances * std::mem::size_of::<Instance>()) as u64]);
-                        device.cmd_draw_indexed(target.commands, draw.count, draw.max as u32, draw.first, 0, 0);
+                        device.cmd_draw_indexed(target.commands, count, shown.instances.len() as u32, first, 0, shown.instances.start);
                     }
                 }
             }
@@ -1154,17 +1149,17 @@ impl Appearance {
         Order { material, data: self.scene.data[material], keys, to: self.arrivals.0.clone(), moves: (std::sync::Arc::downgrade(&self.moves), self.moves[material].load(Relaxed)) }
     }
 
-    /// Writes the particles born or cleared since the last call and each system's state now; `skin` places the figure
-    /// as the palette's placement does.
-    pub fn place_particles(&mut self, particles: &mut Particles, skin: Mat4) {
+    /// Writes the particles the next frame draws; `skin` places the figure as the palette's placement does.
+    pub fn place_particles(&mut self, particles: &Particles, skin: Mat4) {
         self.settled();
         let Some(buffers) = &mut self.particles else { return };
-        let instances = buffers.instances.2;
-        let draws = &buffers.draws;
-        particles.written(|system, slot, instance| unsafe { (instances as *mut Instance).add(draws[system].instances + slot).write(*instance) });
-        let systems = buffers.systems.2 as *mut SystemData;
-        buffers.shown = particle_systems(particles, |at, data| unsafe { systems.add(at).write(data) });
-        buffers.space = skin * particles.to_model();
+        buffers.shown = particle_systems(particles);
+        buffers.space = skin;
+        assert!(particles.instances.len() <= MAX_PARTICLES);
+        unsafe { std::ptr::copy_nonoverlapping(particles.instances.as_ptr(), buffers.instances.2 as *mut Instance, particles.instances.len()) };
+        for (at, shown) in buffers.shown.iter().enumerate() {
+            unsafe { (buffers.systems.2 as *mut SystemData).add(at).write(shown.data) };
+        }
     }
 }
 
@@ -3405,22 +3400,25 @@ mod tests {
     }
 
     #[test]
-    fn particle_systems_draw_where_they_are_born_in_their_blend() {
-        let at = |x: f32, z: f32| Mat4::from_translation(Vec3::new(x, -0.6, z)).to_cols_array();
-        let system = |x: f32, z: f32, mode: &str, blend: &str, color: [f32; 4], most: f32| serde_json::json!({
-            "node": 0, "world": true, "loop": false, "bursts": [{"time": 0, "count": {"min": [1], "max": [1], "scale": [1, 1]}}],
-            "speed": {"min": [1], "max": [1], "scale": [0, 0]}, "lifetime": {"min": [1], "max": [1], "scale": [10, 10]},
-            "size": {"min": [1], "max": [1], "scale": [0.3, 0.3]}, "shape": {"type": "point", "matrix": at(x, z)},
-            "renderer": {"draw": true, "mode": mode, "mesh": 0, "align": "world", "maxSize": most, "materials": [{"blend": blend, "color": color}]}
-        });
-        let definition = serde_json::json!({
-            "systems": [
-                system(-0.8, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(0.0, 0.5, "billboard", "add", [1.0, 0.0, 0.0, 1.0], 0.5), system(0.8, 0.5, "mesh", "cutout", [0.0, 1.0, 0.0, 1.0], 0.5), system(0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.02),
-                system(-0.4, 0.5, "billboard", "opaque", [1.0, 1.0, 1.0, 1.0], 0.5), system(-0.4, 0.7, "billboard", "multiply", [1.0, 0.0, 0.0, 0.5], 0.5),
-                {"node": 0, "renderer": {"draw": true, "materials": []}}
-            ],
-            "meshes": [{"positions": [-0.5, -0.5, 0, 0.5, -0.5, 0, 0.5, 0.5, 0, -0.5, 0.5, 0], "uvs": [0, 1, 1, 1, 1, 0, 0, 0], "indices": [0, 1, 2, 0, 2, 3]}]
-        });
+    fn particle_systems_draw_as_they_look_in_their_blend() {
+        use crate::vrm::particles::tests::{plain, still};
+        use avatar_core::particles::{Alignment, Look, RenderMode};
+        let look = |mode, max_size| Look { mode, alignment: Alignment::World, pivot: Default::default(), mesh: None, length_scale: 2.0, speed_scale: 0.0, max_size };
+        let at = |x: f32, z: f32| Instance { position: [x, -0.6, z], roll: 0.0, size: [0.3, 0.3, 0.3, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], color: [1.0; 4], velocity: [0.0; 4] };
+        let corners = [Vec3::new(-0.5, -0.5, 0.0), Vec3::new(0.5, -0.5, 0.0), Vec3::new(0.5, 0.5, 0.0), Vec3::new(-0.5, 0.5, 0.0)];
+        let mesh = crate::vrm::particles::Mesh { positions: corners.to_vec(), uvs: vec![glam::Vec2::ZERO; 4], indices: vec![0, 1, 2, 0, 2, 3] };
+        let (white, billboard) = ([1.0; 4], RenderMode::Billboard);
+        let pivoted = Look { pivot: <[f32; 3]>::into([0.0, 1.0, 0.0]), ..look(RenderMode::Mesh, 0.5) };
+        let (definition, mut particles) = still(vec![
+            (look(billboard, 0.5), None, plain(Blend::Opaque, white), at(-0.8, 0.5)),
+            (look(RenderMode::Mesh, 0.5), Some(0), plain(Blend::Cutout, [0.0, 1.0, 0.0, 1.0]), at(0.8, 0.5)),
+            (look(billboard, 0.02), None, plain(Blend::Opaque, white), at(0.4, 0.5)),
+            (look(billboard, 0.5), None, plain(Blend::Opaque, white), at(-0.4, 0.5)),
+            (look(RenderMode::Stretch, 0.5), None, plain(Blend::Opaque, white), Instance { position: [-1.15, -0.2, 0.5], size: [0.1; 4], velocity: [0.0, 1.0, 0.0, 0.0], ..at(0.0, 0.0) }),
+            (pivoted, Some(0), plain(Blend::Opaque, white), Instance { position: [1.15, 0.0, 0.5], size: [0.1, 0.3, 0.1, 0.0], ..at(0.0, 0.0) }),
+            (look(billboard, 0.5), None, plain(Blend::Add, [1.0, 0.0, 0.0, 1.0]), at(0.0, 0.5)),
+            (look(billboard, 0.5), None, plain(Blend::Multiply, [1.0, 0.0, 0.0, 0.5]), at(-0.4, 0.7)),
+        ], vec![mesh]);
         let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
         let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
         let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
@@ -3428,24 +3426,25 @@ mod tests {
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "indices": indices, "material": 0 }] }]));
         builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.2, 0.9, 1.0], "metallicFactor": 0.0 } }]));
         let mut model = Model::parse(&builder.glb()).unwrap();
-        model.particles = crate::vrm::particles::parse(Some(&definition), model.nodes(), 0, |_| Err("no images".to_owned())).unwrap();
-        assert_eq!(model.particles.systems.len(), 7, "a system with no material is read, and draws nothing");
+        model.particles = definition;
         let skinned = model.skinned().unwrap();
         let worlds = model.worlds(&model.rest());
-        let mut particles = Particles::new(&model.particles);
-        particles.step(&worlds, Mat4::IDENTITY, 0.02);
         let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], 1.0).unwrap();
         let mut appearance = renderer.appearance(&model, &skinned).unwrap();
         appearance.update(&skinned, &worlds, Mat4::IDENTITY, &[]);
-        appearance.place_particles(&mut particles, Mat4::IDENTITY);
+        appearance.place_particles(&particles, Mat4::IDENTITY);
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), 1.5, 1.5), None], Mat4::IDENTITY, 64).unwrap();
         let pixels = renderer.read().unwrap();
-        let column = |x: f32| ((x * 1.2 + 1.5) / 3.0 * 64.0) as u32;
-        let row = ((1.5 + 0.6 * 1.2) / 3.0 * 64.0) as u32;
+        let place = |x: f32, y: f32| (((x * 1.2 + 1.5) / 3.0 * 64.0) as u32, ((1.5 - y * 1.2) / 3.0 * 64.0) as u32);
+        let row = place(0.0, -0.6).1;
+        let column = |x: f32| place(x, 0.0).0;
         let seen = |x: f32| pixel(&pixels, 128, column(x), row);
+        let covered = |x: f32, y: f32| { let (column, row) = place(x, y); pixel(&pixels, 128, column, row)[3] == 255 };
         assert_eq!(seen(-0.8), [255, 255, 255, 255], "an opaque billboard covers its spot");
         assert_eq!(pixel(&pixels, 128, column(-0.8) + 3, row)[3], 255);
         assert!(seen(0.4)[3] > 0 && pixel(&pixels, 128, column(0.4) + 3, row)[3] == 0, "a quad past its share of the view's height is held to it");
+        assert!(covered(-1.15, -0.35) && !covered(-1.15, -0.1), "a stretched one trails twice its size behind where it is");
+        assert!(covered(1.15, -0.3) && !covered(1.15, 0.0), "a mesh's pivot sits where the particle is");
         let added = seen(0.0);
         assert!(added[0] > 250 && added[1] < 5 && added[3] == 0, "an additive one adds its light and no coverage: {added:?}");
         let cut = seen(0.8);
@@ -3455,11 +3454,10 @@ mod tests {
         assert_eq!(pixel(&pixels, 128, 32, 63), [0; 4], "nothing below them");
         let behind = pixel(&pixels, 128, 32, 20);
         assert!(behind[2] > 100, "the figure still draws behind them: {behind:?}");
-        particles.reset();
-        appearance.place_particles(&mut particles, Mat4::IDENTITY);
+        particles.shown.clear();
+        appearance.place_particles(&particles, Mat4::IDENTITY);
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), 1.5, 1.5), None], Mat4::IDENTITY, 64).unwrap();
-        let cleared = renderer.read().unwrap();
-        assert_eq!(pixel(&cleared, 128, ((-0.8 * 1.2 + 1.5) / 3.0 * 64.0) as u32, ((1.5 + 0.6 * 1.2) / 3.0 * 64.0) as u32), [0; 4], "cleared particles draw nothing");
+        assert_eq!(pixel(&renderer.read().unwrap(), 128, column(-0.8), row), [0; 4], "a frame that shows none draws none");
     }
 
     #[test]

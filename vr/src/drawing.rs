@@ -4,10 +4,11 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use avatar_core::model::BlendFactor;
+use avatar_core::particles::{Alignment, Look as ParticleLook, RenderMode};
 use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::vrm::look::{MAPS, self, Features, Look, Map, MaterialData, Outlined, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
-use crate::vrm::particles::{Blend, Definition, Instance, Mode, Particles, EMPTY, UNTINTED};
+use crate::vrm::particles::{Blend, Definition, Particles};
 use crate::vrm::{Alpha, Cull, Material, Model, OutlineWidth, Skinned};
 
 pub const PAGE_HEIGHT: f32 = 2.7;
@@ -148,9 +149,10 @@ pub const CLOCK_WRAP: f64 = 20_000.0;
 pub struct ParticlePush {
     pub view_projection: [f32; 16],
     pub eye: [f32; 3],
-    pub now: f32,
-    pub right: [f32; 3],
+    /// Its place among the systems the frame draws.
     pub system: u32,
+    pub right: [f32; 3],
+    pub pad: u32,
     pub up: [f32; 3],
     pub focal: f32,
 }
@@ -159,22 +161,48 @@ pub struct ParticlePush {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SystemData {
-    pub emitter: [f32; 16],
     pub tint: [f32; 4],
     pub emission: [f32; 3],
     pub cutoff: f32,
     pub uv: [f32; 4],
     pub pivot: [f32; 3],
     pub length_scale: f32,
-    pub speed_ranges: [f32; 4],
-    pub velocity_scale: f32,
-    pub noise_frequency: f32,
-    pub damping: f32,
-    pub flags: u32,
-    pub mode: u32,
-    pub align: u32,
-    pub blend: u32,
+    pub speed_scale: f32,
     pub max_size: f32,
+    pub form: Form,
+    pub blend: u32,
+    pub untinted: u32,
+    pub pad: [u32; 3],
+}
+
+/// How a particle stands, by the numbers `particles.wgsl` names.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Form {
+    /// Along the view's own axes.
+    View,
+    /// Toward the eye.
+    Facing,
+    /// As the core turns it.
+    Turned,
+    Stretched,
+    Horizontal,
+    Vertical,
+    Mesh,
+}
+
+impl Form {
+    fn of(look: &ParticleLook) -> Form {
+        match (look.mode, look.alignment) {
+            (RenderMode::Mesh, _) => Form::Mesh,
+            (RenderMode::Stretch, _) => Form::Stretched,
+            (RenderMode::HorizontalBillboard, _) => Form::Horizontal,
+            (RenderMode::VerticalBillboard, _) => Form::Vertical,
+            (_, Alignment::View) => Form::View,
+            (_, Alignment::Facing) => Form::Facing,
+            (_, Alignment::World | Alignment::Local | Alignment::Velocity) => Form::Turned,
+        }
+    }
 }
 
 /// The view's right and up axes in the space `view_projection` maps from, and its focal length up: a perspective's
@@ -645,96 +673,75 @@ impl Scene {
     }
 }
 
-/// Where a particle system's mesh and instances lie in its figure's buffers, the instances counted.
-pub struct SystemDraw {
-    pub first: u32,
-    pub count: u32,
-    pub instances: usize,
-    pub max: usize,
-}
-
 /// What a figure's particle systems draw from, the same from frame to frame.
 pub struct ParticleMeshes {
     /// A position and a UV each.
     pub vertices: Vec<[f32; 5]>,
     pub indices: Vec<u32>,
-    pub instances: Vec<Instance>,
-    pub curves: Vec<[f32; 4]>,
-    pub draws: Vec<SystemDraw>,
+    /// Each system's first index and how many it draws.
+    pub draws: Vec<(u32, u32)>,
 }
 
 impl ParticleMeshes {
     pub fn new(definition: &Definition) -> ParticleMeshes {
         let mut vertices: Vec<[f32; 5]> = vec![[-0.5, 0.5, 0.0, 0.0, 0.0], [0.5, 0.5, 0.0, 1.0, 0.0], [0.5, -0.5, 0.0, 1.0, 1.0], [-0.5, -0.5, 0.0, 0.0, 1.0]];
         let mut indices: Vec<u32> = vec![0, 1, 2, 0, 2, 3];
+        let quad = (0, indices.len() as u32);
         let mut meshes = Vec::new();
         for mesh in &definition.meshes {
             meshes.push((indices.len() as u32, mesh.indices.len() as u32));
             indices.extend(mesh.indices.iter().map(|index| index + vertices.len() as u32));
             vertices.extend(mesh.positions.iter().zip(&mesh.uvs).map(|(p, uv)| [p.x, p.y, p.z, uv.x, uv.y]));
         }
-        let mut instances = 0;
-        let draws = definition.systems.iter().map(|system| {
-            let (first, count) = match system.renderer.mode {
-                Mode::Mesh(mesh) => meshes[mesh],
-                _ => (0, 6),
-            };
-            let draw = SystemDraw { first, count, instances, max: system.max };
-            instances += system.max;
-            draw
-        }).collect();
-        ParticleMeshes { vertices, indices, instances: vec![EMPTY; instances], curves: definition.systems.iter().flat_map(|system| system.curves()).collect(), draws }
+        let draws = definition.systems.iter().map(|system| system.mesh.map_or(quad, |mesh| meshes[mesh])).collect();
+        ParticleMeshes { vertices, indices, draws }
     }
 }
 
-/// A particle system the next frame draws: its place, its image of the definition's if it has one, its blend and its clock.
-#[derive(Clone, Copy)]
+/// A particle system the next frame draws.
+#[derive(Clone)]
 pub struct ShownSystem {
     pub system: usize,
+    /// Its image of the definition's, if it has one.
     pub image: Option<usize>,
     pub blend: Blend,
-    pub now: f32,
+    /// Its particles, among the frame's.
+    pub instances: std::ops::Range<u32>,
+    pub data: SystemData,
 }
 
-impl ShownSystem {
-    /// What the shader reads that is this draw's alone, `view_projection` mapping from the particles' world.
-    pub fn push(&self, view_projection: Mat4) -> ParticlePush {
-        let (right, up, focal) = view_axes(view_projection);
-        ParticlePush { view_projection: view_projection.to_cols_array(), eye: camera(view_projection).to_array(), now: self.now, right: right.to_array(), system: self.system as u32, up: up.to_array(), focal }
-    }
+/// What the shader reads that is one view's of the system at `system` among those shown, `view_projection` mapping from
+/// the figure's model space.
+pub fn particle_push(system: usize, view_projection: Mat4) -> ParticlePush {
+    let (right, up, focal) = view_axes(view_projection);
+    ParticlePush { view_projection: view_projection.to_cols_array(), eye: camera(view_projection).to_array(), system: system as u32, right: right.to_array(), pad: 0, up: up.to_array(), focal }
 }
 
-/// Hands each drawn system's data to `write` and returns the systems with a particle, the solid ones first.
-pub fn particle_systems(particles: &Particles, mut write: impl FnMut(usize, SystemData)) -> Vec<ShownSystem> {
-    let mut shown = Vec::new();
-    // A system that draws nothing, one without a material among them, needs no data on the GPU.
-    for at in (0..particles.len()).filter(|&at| particles.system(at).renderer.draw) {
-        let (system, material) = (particles.system(at), particles.material(at));
-        let renderer = &system.renderer;
-        write(at, SystemData {
-            emitter: particles.emitter(at).to_cols_array(),
-            tint: material.color.to_array(),
-            emission: material.emission.to_array(),
-            cutoff: if material.blend == Blend::Cutout { material.cutoff } else { 0.0 },
-            uv: material.uv,
-            pivot: renderer.pivot.to_array(),
-            length_scale: renderer.length,
-            speed_ranges: system.speed_ranges(),
-            velocity_scale: renderer.velocity_scale,
-            noise_frequency: system.noise_frequency(),
-            damping: system.damping(),
-            flags: system.flags() | if material.untinted { UNTINTED } else { 0 },
-            mode: match renderer.mode { Mode::Billboard => 0, Mode::Stretched => 1, Mode::Horizontal => 2, Mode::Vertical => 3, Mode::Mesh(_) => 4 },
-            align: renderer.align as u32,
-            blend: material.blend as u32,
-            max_size: renderer.max_size,
-        });
-        if particles.shown(at) {
-            shown.push(ShownSystem { system: at, image: material.image, blend: material.blend, now: particles.now(at) });
+/// The systems the frame draws, in order.
+pub fn particle_systems(particles: &Particles) -> Vec<ShownSystem> {
+    particles.shown.iter().map(|shown| {
+        let (look, material) = (&particles.systems()[shown.system].look, particles.material(shown));
+        ShownSystem {
+            system: shown.system,
+            image: material.image,
+            blend: material.blend,
+            instances: shown.instances.clone(),
+            data: SystemData {
+                tint: material.color.to_array(),
+                emission: material.emission.to_array(),
+                cutoff: material.cutoff,
+                uv: material.uv,
+                pivot: look.pivot.to_array(),
+                length_scale: look.length_scale,
+                speed_scale: look.speed_scale,
+                max_size: look.max_size,
+                form: Form::of(look),
+                blend: material.blend as u32,
+                untinted: material.untinted as u32,
+                pad: [0; 3],
+            },
         }
-    }
-    shown.sort_by_key(|system| !system.blend.solid());
-    shown
+    }).collect()
 }
 
 #[cfg(test)]

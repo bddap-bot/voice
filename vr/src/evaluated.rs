@@ -338,8 +338,10 @@ impl Evaluated {
         self.reach(hands, body)
     }
 
-    /// Forgets where the figure stood, for a frame it was not drawn: its next step reads no motion from the gap.
+    /// Forgets where the figure stood, for a frame it was not drawn: its next step reads no motion from the gap, and its
+    /// particle systems start again.
     pub fn lose_track(&mut self) {
+        self.evaluator.restart_particles();
         self.motion = Motion::default();
         self.clear.clear();
     }
@@ -419,8 +421,8 @@ impl Evaluated {
         &self.posed
     }
 
-    pub fn drive_particles(&self, particles: &mut crate::vrm::particles::Particles) {
-        drive_particles(&self.evaluator, particles);
+    pub fn evaluator(&self) -> &Evaluator {
+        &self.evaluator
     }
 }
 
@@ -500,15 +502,6 @@ const SWATCH_FRAMES: usize = 3;
 const SWATCH_SETTLE: usize = 45;
 const SWATCH_DELTA: f32 = 1.0 / 90.0;
 
-/// Switches and sets `particles` as `evaluator`'s last frame leaves the file's particle systems.
-pub fn drive_particles(evaluator: &Evaluator, particles: &mut crate::vrm::particles::Particles) {
-    let output = evaluator.output();
-    let parents = evaluator.parents();
-    let enabled: HashMap<u32, bool> = evaluator.renderer_nodes().iter().copied().zip(output.renderers.iter().copied()).collect();
-    let active = |node: u32| std::iter::successors(Some(node as usize), |&n| parents[n]).all(|n| output.active[n]);
-    particles.apply_evaluated(&output.particles, &output.materials, &output.slots, active, |node| enabled.get(&node).copied().unwrap_or(false));
-}
-
 fn transform(world: Mat4) -> Transform {
     let (scale, rotation, translation) = world.to_scale_rotation_translation();
     Transform { translation: core_vec3(translation), rotation: core_quat(rotation), scale: core_vec3(scale) }
@@ -522,11 +515,11 @@ fn core_quat(q: Quat) -> core_glam::Quat {
     core_glam::Quat::from_array(q.to_array())
 }
 
-fn vec3(v: core_glam::Vec3) -> Vec3 {
+pub fn vec3(v: core_glam::Vec3) -> Vec3 {
     Vec3::from_array(v.to_array())
 }
 
-fn quat(q: core_glam::Quat) -> Quat {
+pub fn quat(q: core_glam::Quat) -> Quat {
     Quat::from_array(q.to_array())
 }
 

@@ -82,11 +82,11 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
       document.addEventListener('visibilitychange', () => record(document.visibilityState));
       for (const name of ['blur', 'focus']) addEventListener(name, () => record(name));
       window.failures = [];
-      window.playback = new LivePlayback(error => failures.push(error.message), document.querySelector('#speaker'));
+      window.playback = new LivePlayback(error => failures.push(error.message), document.querySelector('#speaker'), { onMouth: mouth => { window.mouth = mouth; } });
       window.context = new AudioContext();
       const speaker = document.querySelector('#speaker');
       speaker.srcObject = await playback.attach(); await speaker.play();
-      const samples = Float32Array.from({ length: 24000 * 90 }, (_, i) => 0.4 * Math.sin(i / 8));
+      const samples = Float32Array.from({ length: 48000 * 90 }, (_, i) => 0.4 * Math.sin(i / 8));
       playback.play(samples);
       await context.audioWorklet.addModule('/probe.js');
       const probe = new AudioWorkletNode(context, 'peak-probe');
@@ -109,12 +109,14 @@ for (const mobile of [false, true]) test(`audio returns after ${mobile ? 'standa
     })()`);
     assert.equal(await evaluate('document.visibilityState'), 'hidden');
     await evaluate('silent()');
+    assert.equal(await evaluate('mouth.open'), 0, 'a figure speaks on once its speech stops');
     const returning = await evaluate('events.length');
     await call('Target.activateTarget', { targetId });
     if (mobile) await evaluate(`delete document.visibilityState; delete document.hidden; document.dispatchEvent(new Event('visibilitychange')); dispatchEvent(new Event('focus'));`);
     await evaluate(`seen(['visible', 'focus'], ${returning})`);
     assert.deepEqual(await evaluate('playback.speaker.paused'), false, 'returning did not resume playback');
     await evaluate('audible()');
+    await evaluate('(async () => { while (!(mouth.open > 0.1)) await new Promise(resolve => setTimeout(resolve)); })()');
     const state = await evaluate(`({ events, failures, state: playback.context.state, muted: document.querySelector('#speaker').muted, volume: document.querySelector('#speaker').volume, paused: document.querySelector('#speaker').paused, target: document.querySelector('a').target })`);
     for (const event of ['blur', 'hidden', 'visible', 'focus']) assert.ok(state.events.includes(event), JSON.stringify(state.events));
     assert.deepEqual(state.failures, []);

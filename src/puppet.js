@@ -1,10 +1,6 @@
 import { Figure } from './figure.js';
 import { Picture } from './picture.js';
 
-const VISEMES = ['aa', 'ih', 'ou', 'ee', 'oh'];
-// Each viseme's number among VRChat's, by which a figure without faces of its own is given its mouth.
-const VRCHAT_VISEMES = { aa: 10, ih: 12, ou: 14, ee: 11, oh: 13 };
-
 const ACTIVE_FPS = 60;
 const RESTING_FPS = 15;
 const FRAME_SLACK = 1;
@@ -18,27 +14,6 @@ const GAZE_POINTS = {
   camera: [0, 1.25, 6.4],
   away: [-1.8, 1.8, 2.8],
 };
-
-const LETTER_VISEMES = { a: 'aa', i: 'ih', u: 'ou', e: 'ee', y: 'ee', o: 'oh', w: 'oh' };
-
-export function transcriptVisemes(text) {
-  return [...text.toLowerCase()].map((letter) => LETTER_VISEMES[letter] ?? null);
-}
-
-export function loudnessViseme(name, waveform) {
-  const loud = Math.min(1, Math.max(0, (audioEnergy(waveform) - 0.018) / (0.16 - 0.018)));
-  const amount = loud * loud * (3 - 2 * loud) * 0.82;
-  return Object.fromEntries(VISEMES.map((viseme) => [viseme, viseme === name ? amount : 0]));
-}
-
-export function audioEnergy(waveform) {
-  let square = 0;
-  for (const sample of waveform) {
-    const centered = (sample - 128) / 128;
-    square += centered * centered;
-  }
-  return Math.sqrt(square / waveform.length);
-}
 
 // What an eye at `x`, `y`, `z` looking along -Z sees between `sides` of the plane `near` before it, as the figure is drawn by
 // it: clip space's Y runs down and its depth from 0 to 1.
@@ -72,11 +47,7 @@ export class PuppetRuntime {
     this.gazeMode = 'camera';
     this.gazeUntil = 0;
     this.nextSaccade = 0;
-    this.audio = null;
-    this.audioEpoch = 0;
-    this.speech = [];
-    this.speechUntil = 0;
-    this.mouthValues = Object.fromEntries(VISEMES.map((name) => [name, 0]));
+    this.mouth = { open: 0, viseme: 0 };
     this.moodName = 'sleepy';
     this.sleeping = true;
     this.waitingForHub = false;
@@ -138,56 +109,6 @@ export class PuppetRuntime {
     this.figure = null;
     this.showMenu(null);
   }
-  async attachAudio(stream, owner = stream) {
-    const epoch = ++this.audioEpoch;
-    const previous = this.audio;
-    this.audio = null;
-    previous?.source.disconnect();
-    previous?.context.close().catch(() => {});
-    const Context = globalThis.AudioContext ?? globalThis.webkitAudioContext;
-    if (!Context) throw new Error('Web Audio is unavailable');
-    const context = new Context();
-    let source;
-    try {
-      const analyser = context.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.25;
-      source = context.createMediaStreamSource(stream);
-      source.connect(analyser);
-      const audio = {
-        context,
-        source,
-        analyser,
-        owner,
-        waveform: new Uint8Array(analyser.fftSize),
-      };
-      this.audio = audio;
-      await context.resume();
-      if (epoch !== this.audioEpoch) {
-        if (this.audio === audio) this.audio = null;
-        source.disconnect();
-        await context.close().catch(() => {});
-        return false;
-      }
-      return true;
-    } catch (error) {
-      if (this.audio?.context === context) this.audio = null;
-      source?.disconnect();
-      await context.close().catch(() => {});
-      throw error;
-    }
-  }
-  async detachAudio(owner) {
-    if (owner && this.audio?.owner !== owner) return;
-    this.audioEpoch++;
-    const audio = this.audio;
-    this.audio = null;
-    this.speech = [];
-    this.speechUntil = 0;
-    audio?.source.disconnect();
-    for (const name of VISEMES) this.mouthValues[name] = 0;
-    await audio?.context.close().catch(() => {});
-  }
   fit() {
     const width = Math.max(1, this.canvas.clientWidth);
     const height = Math.max(1, this.canvas.clientHeight);
@@ -214,12 +135,9 @@ export class PuppetRuntime {
     this.waitingForHub = active;
     if (started && this.figure?.looping()) this.gesture('think');
   }
-  speak(text, playAt = performance.now()) {
-    if (playAt > this.speechUntil) this.speech = [];
-    const start = Math.max(playAt, this.speechUntil);
-    const cadence = 72;
-    this.speech.push(...transcriptVisemes(text).map((name, index) => ({ name, at: start + index * cadence })));
-    this.speechUntil = start + text.length * cadence;
+  // `mouth` as what plays has it stand: how far it is `open`, and VRChat's `viseme`.
+  speak(mouth) {
+    this.mouth = mouth;
   }
   setGaze(mode, duration, now = performance.now()) {
     this.gazeMode = mode;
@@ -249,17 +167,6 @@ export class PuppetRuntime {
     }
     this.gazePoint = this.gazePoint.map((value, axis) => toward(value, this.gazeDestination[axis], ease(0.08, delta)));
   }
-  updateMouth(now = performance.now(), delta = 1 / ACTIVE_FPS) {
-    let targets;
-    if (this.audio) {
-      this.audio.analyser.getByteTimeDomainData(this.audio.waveform);
-      while (this.speech[1]?.at <= now) this.speech.shift();
-      const speaking = this.speech[0]?.at <= now && now < this.speechUntil;
-      const name = speaking ? this.speech[0].name ?? 'aa' : 'aa';
-      targets = loudnessViseme(name, this.audio.waveform);
-    }
-    for (const name of VISEMES) this.mouthValues[name] = toward(this.mouthValues[name], targets?.[name] ?? 0, ease(0.65, delta));
-  }
   // Writes only a change of its own, so that two pages showing one figure do not undo each other's.
   keep() {
     if (!this.figure) return;
@@ -282,13 +189,11 @@ export class PuppetRuntime {
   // Steps the figure as its mouth and gaze stand, and draws it.
   show(elapsed) {
     const act = this.acts.shift();
-    const loudest = VISEMES.reduce((most, name) => this.mouthValues[name] > this.mouthValues[most] ? name : most);
     this.figure.step(this.figure.row({
       elapsed,
-      mouth: this.mouthValues[loudest],
-      viseme: VRCHAT_VISEMES[loudest],
+      mouth: this.mouth.open,
+      viseme: this.mouth.viseme,
       look: this.gazePoint,
-      mouths: this.mouthValues,
       act,
     }));
     this.picture.draw(this.view);
@@ -317,7 +222,6 @@ export class PuppetRuntime {
     const delta = Math.min(Math.max(0, now - this.stepped) / 1000, 0.1);
     this.stepped = now;
     if (this.figure) {
-      this.updateMouth(now, delta);
       this.updateGaze(now, delta);
       this.show(delta);
       if (now >= this.keptAt + KEEP_MS) {
@@ -330,7 +234,6 @@ export class PuppetRuntime {
   dispose() {
     this.pause();
     this.resize.disconnect();
-    this.detachAudio();
     this.clear();
     this.picture.dispose();
   }

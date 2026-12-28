@@ -69,7 +69,7 @@ pub fn replay(args: &[String]) -> Result<(), String> {
     let [audio] = args else { return Err("usage: voice-vr turn <audio.f32>".into()) };
     let model = Model::load(&std::env::var_os("VOICE_VR_TURN_MODEL").map(PathBuf::from).ok_or("VOICE_VR_TURN_MODEL is not set")?)?;
     let bytes = std::fs::read(audio).map_err(|error| format!("{audio}: {error}"))?;
-    let samples: Vec<f32> = crate::audio::floats(&bytes).collect();
+    let samples: Vec<f32> = voice_core::floats(&bytes).collect();
     let (mut stream, mut judge) = (model.stream(), voice_core::turn::Judge::default());
     let mut took = Vec::new();
     for (index, chunk) in samples.chunks_exact(FRAME).enumerate() {
@@ -202,7 +202,7 @@ mod tests {
         let published: Published = serde_json::from_str(include_str!("../golden/turn.json")).unwrap();
         assert!(!published.clips.is_empty());
         for (name, frames) in published.clips {
-            let samples: Vec<f32> = crate::audio::floats(&std::fs::read(format!("{directory}/{name}.16k.f32")).unwrap()).collect();
+            let samples: Vec<f32> = voice_core::floats(&std::fs::read(format!("{directory}/{name}.16k.f32")).unwrap()).collect();
             let mut stream = model.stream();
             let heard: Vec<(f32, f32)> = samples.chunks_exact(FRAME).map(|chunk| stream.run(chunk).unwrap()).collect();
             for (index, speech, turn) in frames {

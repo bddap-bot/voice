@@ -720,9 +720,9 @@ mod tests {
         for &(shown, _) in &named {
             for (viseme, weight) in weights(0.4, shown) {
                 let expected = if viseme == shown { 0.4 } else { 0.0 };
-                assert!((weight - expected).abs() < 1e-5, "{} shown at 0.4 leaves {} at {weight}", crate::viseme::NAMES[shown], crate::viseme::NAMES[viseme]);
+                assert!((weight - expected).abs() < 1e-5, "{} shown at 0.4 leaves {} at {weight}", voice_core::viseme::NAMES[shown], voice_core::viseme::NAMES[viseme]);
             }
-            assert!(weights(0.0, shown).iter().all(|&(_, weight)| weight == 0.0), "a closed mouth closes {}", crate::viseme::NAMES[shown]);
+            assert!(weights(0.0, shown).iter().all(|&(_, weight)| weight == 0.0), "a closed mouth closes {}", voice_core::viseme::NAMES[shown]);
         }
     }
 

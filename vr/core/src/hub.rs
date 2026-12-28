@@ -568,19 +568,15 @@ impl<P: Player, D> Hub<P, D> {
 mod tests {
     use super::*;
     use crate::conversation::State;
-    use crate::playback::PlaybackBuffer;
+    use crate::playback::{Playback, RATE};
     use std::cell::RefCell;
     use std::rc::Rc;
 
     /// A window unlike the broker's, so nothing passes on a number of its own.
     const WINDOW: usize = 8;
 
-    /// The overlay's output.
-    const RATE: u32 = 48_000;
-    const DELAY: usize = 7200;
-
     #[derive(Clone)]
-    struct Output(Rc<RefCell<PlaybackBuffer>>);
+    struct Output(Rc<RefCell<Playback>>);
 
     impl Player for Output {
         const RATE: u32 = RATE;
@@ -588,7 +584,7 @@ mod tests {
             self.0.borrow_mut().push(samples);
         }
         fn queued(&self) -> usize {
-            self.0.borrow().queued().len()
+            self.0.borrow().queued()
         }
         fn stop(&mut self) -> usize {
             let queued = self.queued();
@@ -611,7 +607,7 @@ mod tests {
         fn new() -> Fixture {
             let mut trace = Trace::default();
             trace.opened(WINDOW, 0);
-            let mut hub = Hub::new(Output(Rc::new(RefCell::new(PlaybackBuffer::new(RATE, DELAY)))), "test".into());
+            let mut hub = Hub::new(Output(Rc::new(RefCell::new(Playback::default()))), "test".into());
             hub.opened();
             Fixture { hub, trace, now: Duration::from_secs(1000), out: Vec::new(), cues: Vec::new(), waits: true }
         }

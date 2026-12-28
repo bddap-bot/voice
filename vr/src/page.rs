@@ -170,7 +170,7 @@ fn described(controls: &[Control], strips: &HashMap<String, Vec<[u8; 4]>>) -> Ve
     }).collect()
 }
 
-/// What the page asks of the figure once: the acts and mouths a row names, its menu's controls, and their icons, their colour
+/// What the page asks of the figure once: the acts a row names, its menu's controls, and their icons, their colour
 /// premultiplied by their alpha.
 #[no_mangle]
 pub extern "C" fn describe() -> usize {
@@ -178,7 +178,7 @@ pub extern "C" fn describe() -> usize {
         let model = &page.mover.model;
         let icons: Vec<_> = model.controls.iter().flat_map(|controls| &controls.icons).map(|icon| serde_json::json!({ "width": icon.width, "height": icon.height, "rgba": { "at": icon.rgba.as_ptr() as usize, "length": icon.rgba.len() } })).collect();
         let controls = model.controls.as_ref().map_or_else(Vec::new, |controls| described(&controls.menu, &page.mover.core.strips));
-        serde_json::json!({ "acts": Row::ACTS, "mouths": Row::MOUTHS, "controls": controls, "icons": icons, "nodes": model.nodes(), "hipsNode": model.humanoid.at(vrm::Bone::HIPS) }).to_string()
+        serde_json::json!({ "acts": Row::ACTS, "controls": controls, "icons": icons, "nodes": model.nodes(), "hipsNode": model.humanoid.at(vrm::Bone::HIPS) }).to_string()
     }))
 }
 

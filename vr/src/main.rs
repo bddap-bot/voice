@@ -20,6 +20,8 @@ mod speaker;
 mod telemetry;
 mod touch;
 mod turn;
+// rustc 1.91's LLVM overflows its stack compiling the trainer for aarch64, and the headset never trains.
+#[cfg(not(target_arch = "aarch64"))]
 mod viseme;
 mod voice;
 mod gesture;
@@ -275,12 +277,12 @@ fn dressed(Fetched { model, mut clips, core, .. }: Fetched, id: &str, renderer: 
 
 impl Puppet {
     /// Steps the figure `elapsed` seconds on, its animation by at most `mover::MAX_STEP` of them.
-    fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: f32, viseme: usize, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
+    fn step(&mut self, elapsed: f32, place: impl FnOnce(Option<[Vec3; 2]>) -> Pose, size: f32, head: Vec3, hands: &[hands::Hand], mouth: audio::Mouth, pointing: &mut point::Pointing, now: Instant, locate: impl FnOnce(&str) -> Option<Vec3>) -> (Vec<glam::Mat4>, glam::Mat4, Pose) {
         let delta = elapsed.min(mover::MAX_STEP);
         if let Some(clip) = self.animator.update(delta) {
             tracing::info!("loop {clip}");
         }
-        let acting = self.mover.acting(&self.animator, [("aa", mouth)], mouth, viseme);
+        let acting = self.mover.acting(&self.animator, mouth.open, mouth.viseme);
         let mut stand = None;
         let place = |feet: Option<[glam::Vec3; 2]>| {
             let at = place(feet.map(|feet| feet.map(|foot| foot.to_array())));
@@ -289,7 +291,7 @@ impl Puppet {
             placed
         };
         let aim = |model: &Model, pose: &mut vrm::Pose, to_model: glam::Mat4| {
-            let (target, weight) = pointing.step(now, delta, mouth, locate)?;
+            let (target, weight) = pointing.step(now, delta, mouth.open, locate)?;
             let reach = model.point_at(pose, to_model.transform_point3(target.into()), weight, pointing.hand());
             if let Some(reach) = reach {
                 pointing.made(reach);
@@ -793,7 +795,7 @@ fn host(runtime: Runtime, token: &Token, state: &std::path::Path) -> Result<(), 
         }, size, head.t, &touching(&hands, tip, |which| match shapes.get(&which) {
             Some((device, Shaped::Fitted(balls))) if runtime.hand_index(which) == Some(*device) => balls,
             _ => &[],
-        }), voice.mouth(), voice.viseme(), &mut pointing, started, |name| objects.locate(name));
+        }), voice.mouth(), &mut pointing, started, |name| objects.locate(name));
         objects.step(started, &object::View { stand, size, head, eyes: eye_offsets, tip: right.map(|(right, _)| right.apply(tip)) });
         let animated = Instant::now();
         let eye_points = eye_offsets.map(|eye: Pose| head.then(&eye).t);
@@ -980,6 +982,9 @@ fn run() -> Result<(), String> {
     #[cfg(not(target_arch = "aarch64"))]
     if args.get(1).is_some_and(|mode| mode == "visemes") {
         return viseme::train::run(&args[2..]);
+    }
+    if args.get(1).is_some_and(|mode| mode == "mouth") {
+        return hub::mouth(&args[2..]);
     }
     if args.get(1).is_some_and(|mode| mode == "turn") {
         return turn::replay(&args[2..]);

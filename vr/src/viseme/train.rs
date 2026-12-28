@@ -5,8 +5,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::{best, phonemes, Frames, Network, HIDDEN, INPUTS, NAMES};
-use crate::audio::RATE;
+use voice_core::playback::RATE;
+use voice_core::viseme::{best, Frames, Network, HIDDEN, INPUTS, NAMES};
+
+use super::phonemes;
 use crate::motion::Random;
 
 fn unit(random: &mut Random) -> f64 {
@@ -127,7 +129,7 @@ fn speak(voices: &Path, voice: &str, script: &str, work: &Path, name: &str, spee
     assert!(spoke.status.success(), "mbrola: {}", String::from_utf8_lossy(&spoke.stderr));
     let converted = Command::new("sox").arg(&wav).args(["-r", &RATE.to_string(), "-e", "floating-point", "-b", "32", "-c", "1", "-t", "raw"]).arg(&raw).args(["speed", &format!("{speed:.4}")]).status().unwrap();
     assert!(converted.success());
-    crate::audio::floats(&std::fs::read(&raw).unwrap()).collect()
+    voice_core::floats(&std::fs::read(&raw).unwrap()).collect()
 }
 
 /// `samples` through a random tilt of their spectrum, with a little noise under them.

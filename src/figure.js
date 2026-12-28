@@ -8,7 +8,7 @@ const MOUTH = 1;
 const VISEME = 2;
 const LOOK = 3;
 const ACT = 6;
-const MOUTHS = 10;
+const WIDTH = 10;
 
 const PAGE = 65536;
 
@@ -96,18 +96,16 @@ export class Figure {
   give(name, ...each) {
     return this.call(name, ...each.flatMap((bytes) => this.put(typeof bytes === 'string' ? encoder.encode(bytes) : bytes)));
   }
-  // `mouth` and `viseme` for a figure without faces of its own, `mouths` by VRM's names for one with; `act` what a touch
-  // does to its menu: a `kind` of `acts`, a press's control by its `index` on the page shown, and `at`, the share across
-  // and up it.
-  row({ elapsed, mouth = 0, viseme = 0, look, mouths = {}, act = null }) {
-    const row = new Float32Array(MOUTHS + this.mouths.length);
+  // `mouth` is how far it is open in the shape of VRChat's `viseme`; `act` what a touch does to its menu: a `kind` of
+  // `acts`, a press's control by its `index` on the page shown, and `at`, the share across and up it.
+  row({ elapsed, mouth = 0, viseme = 0, look, act = null }) {
+    const row = new Float32Array(WIDTH);
     if (act && !this.acts.includes(act.kind)) throw new Error(`no act ${act.kind}`);
     row[0] = elapsed;
     row[MOUTH] = mouth;
     row[VISEME] = viseme;
     row.set(look, LOOK);
     if (act) row.set([this.acts.indexOf(act.kind) + 1, act.index ?? 0, ...act.at ?? [0.5, 0.5]], ACT);
-    row.set(this.mouths.map((name) => mouths[name] ?? 0), MOUTHS);
     return row;
   }
   // Plays `clips`, each a motion's file and the `action` it is, in place of those it had, its chances drawn from `seed`.

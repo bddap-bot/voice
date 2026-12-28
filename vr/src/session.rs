@@ -11,7 +11,7 @@ use str0m::media::{Direction, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc};
 
-use crate::audio::{Audio, AudioGap, Playback, RATE};
+use crate::audio::{Audio, AudioGap, Mouth, Playback, RATE};
 use crate::relay::{message, split, Relay, Token, Transfer};
 use crate::speaker::{Ear, Hearing};
 use crate::turn::Tap;
@@ -95,13 +95,8 @@ impl Session {
         self.muted.store(muted, Ordering::Relaxed);
     }
 
-    /// The output energy the mouth follows.
-    pub fn level(&self) -> f32 {
-        self.played.lock().unwrap().level()
-    }
-
-    pub fn viseme(&self) -> usize {
-        self.played.lock().unwrap().viseme()
+    pub fn mouth(&self) -> Mouth {
+        self.played.lock().unwrap().mouth()
     }
 
     pub fn pause(&self, level: f32) {

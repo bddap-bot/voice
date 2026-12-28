@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::audio::Mouth;
 use crate::board::Board;
 use crate::placement::{facing, Hand, HandPose, Pose, Vec3, TIP};
 use crate::point::Pointing;
@@ -67,7 +68,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         [flag, path, rest @ ..] if flag == "--speech" => {
             ids = rest;
             let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
-            Some(crate::audio::floats(&bytes).collect::<Vec<f32>>())
+            Some(voice_core::floats(&bytes).collect::<Vec<f32>>())
         }
         _ => None,
     };
@@ -99,10 +100,10 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         let gpu_before = gpu_time();
         let mut clipped = 0;
         let mut motion = Motion::default();
-        let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, (mouth, viseme): (f32, usize), picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
+        let mut frame = |puppet: &mut crate::Puppet, pointing: &mut Pointing, stand: Pose, hand: Option<Pose>, mouth: Mouth, picture: Option<&Path>| -> Result<Vec<glam::Mat4>, String> {
             let started = Instant::now();
             let hands: Vec<HandPose> = hand.into_iter().map(|pose| HandPose { hand: Hand::Right, pose }).collect();
-            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, |_| &HANDLE), mouth, viseme, pointing, started, |_| Some(TARGET));
+            let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, 1.0, HEAD, &touching(&hands, TIP, |_| &HANDLE), mouth, pointing, started, |_| Some(TARGET));
             let quad = facing(stand.apply([0.0, -FLOOR, 0.0]), HEAD);
             let local = quad.inverse();
             puppet.draw(&posed, local.mat4() * body);
@@ -136,7 +137,6 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             let mut reply = crate::audio::Playback::default();
             let mut output = vec![0.0; (FRAME.as_secs_f64() * crate::audio::RATE as f64).round() as usize];
             let mut arriving = samples.chunks(output.len());
-            let mut mouth = 0.0;
             loop {
                 match arriving.next() {
                     Some(packet) => reply.push(packet),
@@ -146,19 +146,18 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
                 let pulled = Instant::now();
                 reply.pull(&mut output);
                 playing += pulled.elapsed();
-                mouth = crate::audio::follow(mouth, reply.level());
-                frame(&mut puppet, &mut pointing, HELD, None, (mouth, reply.viseme()), None)?;
+                frame(&mut puppet, &mut pointing, HELD, None, reply.mouth(), None)?;
             }
         }
         for at in 0..frames(IDLE) {
-            frame(&mut puppet, &mut pointing, HELD, None, (0.0, 0), (at + 1 == frames(IDLE)).then(|| pictures.join("idle.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, None, Mouth::default(), (at + 1 == frames(IDLE)).then(|| pictures.join("idle.png")).as_deref())?;
         }
         for at in 0..frames(CARRIED + SETTLE) {
-            frame(&mut puppet, &mut pointing, carried(at as f32 / frames(CARRIED) as f32), None, (0.0, 0), None)?;
+            frame(&mut puppet, &mut pointing, carried(at as f32 / frames(CARRIED) as f32), None, Mouth::default(), None)?;
         }
         for at in 0..frames(TOUCHED + SETTLE) {
             let progress = at as f32 / frames(TOUCHED) as f32;
-            frame(&mut puppet, &mut pointing, HELD, (progress < 1.0).then(|| sweeping(progress)), (0.0, 0), (at == frames(TOUCHED) / 4).then(|| pictures.join("touched.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, (progress < 1.0).then(|| sweeping(progress)), Mouth::default(), (at == frames(TOUCHED) / 4).then(|| pictures.join("touched.png")).as_deref())?;
         }
         for gesture in action::gestures() {
             if !puppet.animator.gesture(gesture) {
@@ -166,7 +165,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             }
             played.push(gesture);
             for at in 0..frames(GESTURE) {
-                frame(&mut puppet, &mut pointing, HELD, None, (speaking(at), crate::viseme::AA), (at == frames(GESTURE_PICTURE)).then(|| pictures.join(format!("gesture-{gesture}.png"))).as_deref())?;
+                frame(&mut puppet, &mut pointing, HELD, None, speaking(at), (at == frames(GESTURE_PICTURE)).then(|| pictures.join(format!("gesture-{gesture}.png"))).as_deref())?;
             }
         }
         let mut rows = String::from("seconds,probe,phase,gap_mm,bone,turn_deg_since_near\n");
@@ -190,7 +189,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
             let mut rest: HashMap<usize, glam::Quat> = HashMap::new();
             let mut picture = None;
             while phase != Phase::Done {
-                let posed = frame(&mut puppet, &mut pointing, HELD, (!matches!(phase, Phase::Settle(_))).then(|| held(at)), (0.0, 0), picture.take().map(|name: String| pictures.join(name)).as_deref())?;
+                let posed = frame(&mut puppet, &mut pointing, HELD, (!matches!(phase, Phase::Settle(_))).then(|| held(at)), Mouth::default(), picture.take().map(|name: String| pictures.join(name)).as_deref())?;
                 clock += 1;
                 let seconds = clock as f32 * FRAME.as_secs_f32();
                 let tip = puppet.mover.reach.iter().find(|reach| reach.hand == FINGERTIP).copied();
@@ -263,7 +262,7 @@ pub fn run(token: &Token, state: &Path, args: &[String]) -> Result<(), String> {
         print!("{}: contact\n{log}", avatar.id);
         pointing.start("target".into(), Instant::now());
         for at in 0..frames(POINT) {
-            frame(&mut puppet, &mut pointing, HELD, None, (speaking(at), crate::viseme::AA), (at == frames(POINT_PICTURE)).then(|| pictures.join("point.png")).as_deref())?;
+            frame(&mut puppet, &mut pointing, HELD, None, speaking(at), (at == frames(POINT_PICTURE)).then(|| pictures.join("point.png")).as_deref())?;
         }
         drop(frame);
         let gpu = shown_ms(per_frame(gpu_before, work.len()));
@@ -381,7 +380,7 @@ fn stand(puppet: &mut crate::Puppet, renderer: &mut Renderer, distance: f32, spa
     let mut last = None;
     for _ in 0..frames {
         let started = Instant::now();
-        let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], 0.0, 0, &mut Pointing::default(), started, |_| None);
+        let (posed, body, _) = puppet.step(FRAME.as_secs_f32(), |_| stand, size, head.t, &[], Mouth::default(), &mut Pointing::default(), started, |_| None);
         let figure = facing(stand.apply([0.0, -FLOOR * size, 0.0]), head.t);
         let (quad, half) = match stance {
             Stance::Grounded => grown_window(&puppet.mover.skinned, &puppet.drawn.scene.hidden, &posed, body, &head, &eyes, GROUNDED_VIEW),
@@ -501,8 +500,8 @@ fn sweeping(progress: f32) -> Pose {
 }
 
 /// A mouth opening and closing as speech does.
-fn speaking(frame: usize) -> f32 {
-    0.3 + 0.25 * (frame as f32 * 0.7).sin()
+fn speaking(frame: usize) -> Mouth {
+    Mouth { open: 0.3 + 0.25 * (frame as f32 * 0.7).sin(), viseme: voice_core::viseme::AA }
 }
 
 /// The board with its appearance library revealed and every preview drawn, `active` framed.

@@ -85,7 +85,7 @@ fn stroke(mover: &mut Mover, balls: &[Ball], stroke: &Stroke) -> Told {
     let under = on_controller(&upright(Vec3::ZERO)).inverse();
     let mut step = |mover: &mut Mover, carried: Vec3, right: Option<HandPose>| {
         animator.update(FRAME);
-        let acting = mover.acting(&animator, [], 0.0, 0);
+        let acting = mover.acting(&animator, 0.0, 0);
         let left = HandPose { hand: Hand::Left, pose: upright(carried).then(&under) };
         let hands: Vec<HandPose> = std::iter::once(left).chain(right).collect();
         mover.step(FRAME, &acting, |_| Mat4::from_translation(carried), Vec3::new(0.0, 0.3, 0.5), &crate::touching(&hands, TIP, |_| balls), |_, _, _| None, &mut hidden)

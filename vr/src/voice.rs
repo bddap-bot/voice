@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::action::{Action, Actions};
-use crate::audio::{self, Speaker};
+use crate::audio::{Mouth, Speaker};
 use crate::clock::now;
 use crate::hub::{self, Hub};
 use crate::relay::{Relay, Token};
@@ -32,7 +32,6 @@ struct Awake {
     reopened: Option<Instant>,
     audio_seconds: f64,
     activity: Instant,
-    mouth: f32,
     hub: Hub,
     due: hub::Due,
     /// Why the session is not talking yet, or why it never opened, for the board's log.
@@ -187,7 +186,7 @@ impl Voice {
         self.actions.reset();
         let hub = Hub::new(Speaker::default(), format!("{:016x}", fastrand::u64(..)));
         let session = Session::open(&self.token, &self.cache, self.trace.wake(now()), false, self.hearing.clone(), self.judge.tap(), self.ring.clone(), hub.player.0.clone());
-        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), mouth: 0.0, hub, due: Default::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
+        self.awake = Some(Awake { session, muted: false, opened: false, call_opened: false, reopened: None, audio_seconds: 0.0, activity: Instant::now(), hub, due: Default::default(), notice: None, failed: None, _span: tracing::info_span!("session") });
     }
 
     /// Ends the session and releases the microphone; an opened session hands the hub what it never heard and becomes memory for the next.
@@ -353,15 +352,8 @@ impl Voice {
         self.actions.take(now())
     }
 
-    /// The mouth opening, easing toward what the reply's output energy asks for.
-    pub fn mouth(&mut self) -> f32 {
-        let Some(awake) = &mut self.awake else { return 0.0 };
-        awake.mouth = audio::follow(awake.mouth, awake.session.level());
-        awake.mouth
-    }
-
-    pub fn viseme(&self) -> usize {
-        self.awake.as_ref().map_or(0, |awake| awake.session.viseme())
+    pub fn mouth(&self) -> Mouth {
+        self.awake.as_ref().map_or(Mouth::default(), |awake| awake.session.mouth())
     }
 }
 

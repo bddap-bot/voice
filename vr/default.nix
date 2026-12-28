@@ -89,7 +89,7 @@ let
     pname = "voice-page";
     src = pkgs.lib.fileset.toSource {
       root = ./..;
-      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ];
+      fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./core ./src ./motions ./shaders ./visemes/weights.bin ../docs/poses/standing.json ../docs/moods.json ../docs/identity.js ];
     };
     preBuild = withDeps deps;
     installPhase = "install -Dm644 -t $out target/wasm32-unknown-unknown/release/figure.wasm && install -Dm644 target/wasm32-unknown-unknown/release/voice_core.wasm $out/core.wasm";

@@ -113,7 +113,7 @@ const nudged = (clips, way) => Object.fromEntries(Object.entries(clips).map(([na
 
 function inputs(frame, act) {
   const mouth = Math.max(0, Math.sin(frame / 9));
-  return { elapsed: 1 / 60, mouth, viseme: Math.floor(frame / 12) % 15, look: [Math.sin(frame / 50), 1.4, 6.4], mouths: { aa: mouth, oh: 1 - mouth }, act };
+  return { elapsed: 1 / 60, mouth, viseme: Math.floor(frame / 12) % 15, look: [Math.sin(frame / 50), 1.4, 6.4], act };
 }
 
 function cue(figure, frame) {

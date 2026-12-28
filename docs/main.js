@@ -1052,7 +1052,6 @@ function presentWord(word, first) {
   const text = conversation?.spoken ? ` ${word}` : word;
   if (conversation) conversation.spoken = true;
   conversation?.transcript.add('model', text);
-  puppetRuntime?.speak(text, performance.now());
 }
 function tell(owner, channel, content) {
   if (owner?.channel?.readyState === 'open') owner.channel.send(JSON.stringify(contextEvent(channel, content)));
@@ -1124,6 +1123,7 @@ async function startConversation(redialed = false, renewing = null) {
   }, $('speaker'), {
     onPause: (paused) => recordSession(paused ? 'barge-pause' : 'barge-resume', '', attempt.offerId ?? null),
     onPlayed: (played) => converse({ do: 'played', ...played }),
+    onMouth: (mouth) => puppetRuntime?.speak(mouth),
   });
   starting = attempt;
   converse({ do: 'connect', name: renewing || redialed ? null : crypto.randomUUID() });
@@ -1180,7 +1180,6 @@ async function startConversation(redialed = false, renewing = null) {
     attempt.outputStream = await attempt.playback.attach();
     if (!attempt.outputStream || attempt.cancelled) return;
     $('speaker').srcObject = attempt.outputStream;
-    puppetRuntime?.attachAudio(attempt.outputStream, attempt).catch((error) => setStatus(`mouth unavailable: ${error.message}`, 'err'));
     const transcript = new TranscriptBatcher(attempt.offerId, persistenceUploads, { onTurn: (side, at) => telemetry.add({ kind: 'transcript', session_id: attempt.offerId, name: side, at }) });
     tell(attempt, 'developer', CLOSING);
     const opened = () => {
@@ -1233,7 +1232,6 @@ function release(attempt) {
   attempt.gate?.close();
   attempt.channel?.close();
   attempt.pc?.close();
-  puppetRuntime?.detachAudio(attempt).catch(recordPageError);
   attempt.playback?.close().catch(recordPageError);
   return flushed;
 }

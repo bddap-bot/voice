@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use pulseaudio::protocol;
-use voice_core::playback::PlaybackBuffer;
+pub use voice_core::playback::{Mouth, Playback, RATE};
 
 pub struct AudioGap {
     layer: &'static str,
@@ -37,101 +37,8 @@ impl Drop for AudioGap {
     }
 }
 
-pub const RATE: u32 = 48_000;
-/// Keep enough speech queued for viseme lookahead during streaming.
-const DELAY: usize = (RATE as usize * 15) / 100;
-/// The page's easing of the mouth toward its target, per frame at 60 fps.
-const MOUTH_EASING: f32 = 0.65;
-/// The page's analyser window for the mouth.
-const WINDOW: usize = 256;
 /// Server-side buffering: small, so the mouth moves with what is heard.
 const LATENCY_MS: u32 = 40;
-
-/// The reply's speech on its way out: what the core queues, with the level and viseme the mouth follows.
-pub struct Playback {
-    buffer: PlaybackBuffer,
-    level: f32,
-    visemes: crate::viseme::Visemes,
-    /// How many queued samples, from the next to play, the visemes have already been given.
-    heard_ahead: usize,
-}
-
-impl Default for Playback {
-    fn default() -> Self {
-        Playback { buffer: PlaybackBuffer::new(RATE, DELAY), level: 0.0, visemes: Default::default(), heard_ahead: 0 }
-    }
-}
-
-impl Playback {
-    pub fn push(&mut self, input: &[f32]) {
-        self.buffer.push(input);
-    }
-
-    pub fn clear(&mut self) {
-        self.buffer.clear();
-        self.level = 0.0;
-        self.visemes = Default::default();
-        self.heard_ahead = 0;
-    }
-
-    /// True if it paused.
-    pub fn pause(&mut self, level: f32) -> bool {
-        self.buffer.pause(level)
-    }
-
-    pub fn quiet(&self, duration: Duration) -> bool {
-        self.buffer.quiet(duration)
-    }
-
-    pub fn listen_for_quiet(&mut self) {
-        self.buffer.listen_for_quiet();
-    }
-
-    pub fn pull(&mut self, output: &mut [f32]) {
-        let paused = self.buffer.paused();
-        let written = self.buffer.pull(output);
-        if paused {
-            self.level = 0.0;
-            self.visemes.hush();
-            if !self.buffer.paused() {
-                tracing::info!("barge-resume: no transcript came, playing on");
-            }
-            return;
-        }
-        self.hear(output, written);
-        self.level = voice_core::level(&output[output.len().saturating_sub(WINDOW)..]);
-    }
-
-    /// Gives the visemes what plays, then the queue up to `AHEAD` past it: `output` was just pulled, its first
-    /// `written` samples from the queue.
-    fn hear(&mut self, output: &[f32], written: usize) {
-        let heard = self.heard_ahead.min(written);
-        self.heard_ahead -= heard;
-        let queue = self.buffer.queued();
-        let unheard = if queue.len() == 0 { &output[heard..] } else { &output[heard..written] };
-        self.visemes.push(unheard);
-        let ahead = crate::viseme::AHEAD.min(queue.len());
-        if ahead > self.heard_ahead {
-            let queued: Vec<f32> = queue.take(ahead).skip(self.heard_ahead).copied().collect();
-            self.visemes.push(&queued);
-            self.heard_ahead = ahead;
-        }
-    }
-
-    /// How many samples wait to play.
-    pub fn queued(&self) -> usize {
-        self.buffer.queued().len()
-    }
-
-    pub fn viseme(&self) -> usize {
-        self.visemes.viseme()
-    }
-
-    /// The root-mean-square of the latest output, which the mouth follows.
-    pub fn level(&self) -> f32 {
-        self.level
-    }
-}
 
 /// The overlay's output as the hub plays into it.
 #[derive(Clone, Default)]
@@ -154,21 +61,6 @@ impl voice_core::hub::Player for Speaker {
         playback.clear();
         queued
     }
-}
-
-/// The mouth one frame on from `mouth`, eased toward the opening `energy` asks for.
-pub fn follow(mouth: f32, energy: f32) -> f32 {
-    mouth + (self::mouth(energy) - mouth) * MOUTH_EASING
-}
-
-/// The page's `loudnessViseme` amount: the mouth opening for an output energy.
-pub fn mouth(energy: f32) -> f32 {
-    let t = ((energy - 0.018) / (0.16 - 0.018)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t) * 0.82
-}
-
-pub fn floats(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
-    bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
 }
 
 fn spec() -> protocol::SampleSpec {
@@ -195,7 +87,14 @@ impl Audio {
         let (echo, device) = crate::echo::Echo::new();
         let fill = move |data: &mut [u8]| {
             let mut samples = vec![0.0; data.len() / 4];
-            source.lock().unwrap().pull(&mut samples);
+            {
+                let mut playback = source.lock().unwrap();
+                let paused = playback.paused();
+                playback.pull(&mut samples);
+                if paused && !playback.paused() {
+                    tracing::info!("barge-resume: no transcript came, playing on");
+                }
+            }
             ring.feed(&samples);
             device.feed(&samples);
             for (chunk, sample) in data.chunks_exact_mut(4).zip(samples) {
@@ -230,7 +129,7 @@ impl Audio {
         }
         let sink = self.captured.clone();
         let write = move |data: &[u8]| {
-            sink.lock().unwrap().extend(floats(data));
+            sink.lock().unwrap().extend(voice_core::floats(data));
         };
         let params = protocol::RecordStreamParams {
             sample_spec: spec(),
@@ -255,38 +154,5 @@ impl Drop for Audio {
                 tracing::warn!("playback close: {error}");
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_level_follows_the_latest_output() {
-        let mut buffer = Playback::default();
-        buffer.push(&vec![0.5; DELAY + 1024]);
-        let mut output = vec![0.0; 512];
-        buffer.pull(&mut output);
-        assert!((buffer.level() - 0.5).abs() < 1e-6);
-        buffer.clear();
-        buffer.push(&[0.5; 256]);
-        buffer.push(&[0.002; 256]);
-        buffer.push(&vec![0.5; DELAY]);
-        buffer.pull(&mut output);
-        assert!(buffer.level() < 0.01, "the latest window, not the first");
-        buffer.clear();
-        buffer.pull(&mut output);
-        assert_eq!(buffer.level(), 0.0);
-    }
-
-    #[test]
-    fn the_mouth_opens_with_energy_as_the_page_s_does() {
-        assert_eq!(mouth(0.0), 0.0);
-        assert_eq!(mouth(0.018), 0.0);
-        assert!((mouth(0.089) - 0.41).abs() < 1e-3);
-        assert!((mouth(0.0535) - 0.128).abs() < 1e-3, "smoothstep, not linear");
-        assert!((mouth(0.16) - 0.82).abs() < 1e-6);
-        assert!((mouth(1.0) - 0.82).abs() < 1e-6);
     }
 }

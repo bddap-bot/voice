@@ -78,8 +78,7 @@ pub struct Head {
 }
 
 fn floats(encoded: &str) -> Vec<f32> {
-    let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap_or_default();
-    bytes.chunks_exact(4).map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap())).collect()
+    crate::floats(&base64::engine::general_purpose::STANDARD.decode(encoded).unwrap_or_default()).collect()
 }
 
 impl Head {

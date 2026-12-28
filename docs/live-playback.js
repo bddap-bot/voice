@@ -1,6 +1,7 @@
 import { bytes, constants } from './own-core.js';
 
 const { rate } = constants.playback;
+const SHUT = { open: 0, viseme: 0 };
 
 export async function decodeSpeech(audio) {
   const file = Uint8Array.from(atob(audio), (char) => char.charCodeAt(0));
@@ -9,22 +10,31 @@ export async function decodeSpeech(audio) {
 }
 
 export class LivePlayback {
-  constructor(onError, speaker = null, { onPause = () => {}, onPlayed = () => {} } = {}) {
+  constructor(onError, speaker = null, { onPause = () => {}, onPlayed = () => {}, onMouth = () => {} } = {}) {
     this.onError = onError;
     this.onPause = onPause;
     this.onPlayed = onPlayed;
+    this.onMouth = onMouth;
     this.speaker = speaker;
     this.quietWaiters = [];
+    this.mouth = SHUT;
     this.closed = false;
   }
   async attach() {
     const context = this.context = new AudioContext({ sampleRate: rate });
+    // The worklet reports only a mouth that moves, and none while the browser interrupts the audio.
+    const mouth = () => { if (!this.closed) this.onMouth(context.state === 'running' ? this.mouth : SHUT); };
+    context.onstatechange = mouth;
     await context.audioWorklet.addModule(new URL('./playback-worklet.js', import.meta.url));
     if (this.closed) return null;
     this.node = new AudioWorkletNode(context, 'live-playback', { outputChannelCount: [1], numberOfInputs: 0, processorOptions: { core: bytes } });
     this.node.port.onmessage = ({ data }) => {
       if ('paused' in data) this.onPause(data.paused);
       if (data.played) this.onPlayed(data.played);
+      if (data.mouth) {
+        this.mouth = data.mouth;
+        mouth();
+      }
       if (data.quiet) for (const resolve of this.quietWaiters.splice(0)) resolve();
     };
     const destination = context.createMediaStreamDestination();
@@ -69,6 +79,7 @@ export class LivePlayback {
   }
   async close() {
     this.closed = true;
+    this.onMouth(SHUT);
     for (const resolve of this.quietWaiters.splice(0)) resolve();
     this.lifecycle?.abort();
     this.node?.disconnect();

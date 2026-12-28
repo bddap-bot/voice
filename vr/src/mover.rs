@@ -30,6 +30,8 @@ pub struct Mover {
     pub fit: Fit,
     pub standing: Humanoid,
     pub gaze: Gaze,
+    /// How far a figure with faces of its own makes each of VRM's mouths.
+    mouths: [(&'static str, f32); 5],
     /// What each hand reached at the last step.
     pub reach: Vec<Reach>,
     pub particles: Particles,
@@ -43,31 +45,33 @@ pub struct Mover {
 /// What a figure plays this frame.
 pub struct Acting<'a> {
     pub humanoid: Humanoid,
-    /// The weight of each face a figure with faces of its own draws, its mouth and blink among them.
+    /// The weight of each face a figure with faces of its own draws, its blink among them.
     pub faces: Vec<(&'a str, f32)>,
-    /// The mouth's level, `Viseme` and the eyelids another figure is given in their place.
+    /// The mouth's level, its `Viseme`, and the eyelids of a figure without faces of its own.
     pub mouth: f32,
     pub viseme: usize,
     pub blink: f32,
 }
 
-/// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, where the figure looks, what a
-/// touch does to its menu (see `act`), and the weight of each of `MOUTHS`, for a figure with faces of its own.
+/// The share of the way to another of VRM's mouths left after a 60th of a second.
+const SHAPING: f32 = 0.35;
+/// VRM's mouth for each `Viseme`, none where the lips meet the teeth or each other.
+const MOUTHS: [Option<&str>; 15] = [None, None, None, Some("ih"), Some("ih"), Some("ih"), Some("ou"), Some("ee"), Some("ih"), Some("ou"), Some("aa"), Some("ee"), Some("ih"), Some("oh"), Some("ou")];
+
+/// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, where the figure looks and what a
+/// touch does to its menu (see `act`).
 pub struct Row<'a>(pub &'a [f32]);
 
 impl<'a> Row<'a> {
     const LOOK: usize = 3;
     const ACT: usize = 6;
-    const MOUTH: usize = 10;
-    /// VRM's mouths.
-    pub const MOUTHS: [&'static str; 5] = ["aa", "ih", "ou", "ee", "oh"];
-    pub const WIDTH: usize = Row::MOUTH + Row::MOUTHS.len();
+    pub const WIDTH: usize = 10;
     /// The acts, each written by its place here, counted from 1.
     pub const ACTS: [&'static str; 7] = ["open", "close", "back", "defaults", "press", "slide", "let-go"];
 
     /// Which act, the index of the control it presses, and its place on it.
     pub fn act(&self) -> Option<Act> {
-        let [act, index, x, y] = self.0[Row::ACT..Row::MOUTH] else { unreachable!("an act is four values") };
+        let [act, index, x, y] = self.0[Row::ACT..Row::WIDTH] else { unreachable!("an act is four values") };
         match *Row::ACTS.get((act as usize).checked_sub(1)?)? {
             "open" => Some(Act::Open(true)),
             "close" => Some(Act::Open(false)),
@@ -84,8 +88,7 @@ impl<'a> Row<'a> {
     pub fn step(&self, mover: &mut Mover, animator: &mut Animator, hidden: &mut HashSet<usize>) -> (Vec<Mat4>, Mat4) {
         let elapsed = self.0[0];
         animator.update(elapsed.min(MAX_STEP));
-        let mouths = Row::MOUTHS.into_iter().zip(self.0[Row::MOUTH..].iter().copied());
-        let acting = mover.acting(animator, mouths, self.0[1], self.0[2] as usize);
+        let acting = mover.acting(animator, self.0[1], self.0[2] as usize);
         mover.step(elapsed, &acting, |_| Mat4::IDENTITY, Vec3::from_slice(&self.0[Row::LOOK..]), &[], |_, _, _| None, hidden)
     }
 }
@@ -102,7 +105,7 @@ impl Mover {
         let skinned = model.skinned()?;
         let fit = Fit::new(&model, &skinned, height);
         let particles = Particles::new(&model.particles);
-        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), reach: Vec::new(), particles, changed: Vec::new(), pose: model.rest(), core, model })
+        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), mouths: ["aa", "ih", "ou", "ee", "oh"].map(|name| (name, 0.0)), reach: Vec::new(), particles, changed: Vec::new(), pose: model.rest(), core, model })
     }
 
     /// Lets go of the images once they are uploaded, which a large figure would otherwise hold beside its textures.
@@ -117,10 +120,10 @@ impl Mover {
         self.model.controls.as_ref().map(|_| self.core.kept(momentary))
     }
 
-    /// What `animator` has it play, speaking with `mouths` or, for a figure without faces of its own, `mouth` and `viseme`.
-    pub fn acting<'a>(&self, animator: &'a Animator, mouths: impl IntoIterator<Item = (&'a str, f32)>, mouth: f32, viseme: usize) -> Acting<'a> {
+    /// What `animator` has it play, its mouth open by `mouth` in the shape of `viseme`.
+    pub fn acting<'a>(&self, animator: &'a Animator, mouth: f32, viseme: usize) -> Acting<'a> {
         let blink = animator.blink();
-        let faces = animator.faces().chain([("blink", blink)]).chain(mouths).collect();
+        let faces = animator.faces().chain([("blink", blink)]).collect();
         Acting { humanoid: animator.humanoid(&self.standing, self.model.rest_hips()), faces, mouth, viseme, blink }
     }
 
@@ -149,6 +152,11 @@ impl Mover {
             for &(name, weight) in &acting.faces {
                 self.model.express(&mut pose, name, weight);
             }
+            for (name, weight) in &mut self.mouths {
+                let asked = if MOUTHS[acting.viseme] == Some(*name) { acting.mouth } else { 0.0 };
+                *weight += (asked - *weight) * (1.0 - SHAPING.powf(60.0 * delta));
+                self.model.express(&mut pose, name, *weight);
+            }
         }
         if !self.particles.is_empty() {
             self.core.drive_particles(&mut self.particles);
@@ -170,7 +178,7 @@ mod tests {
         let acts = Row::ACTS.map(|name| {
             let mut row = [0.0; Row::WIDTH];
             let number = Row::ACTS.iter().position(|&act| act == name).unwrap() + 1;
-            row[Row::ACT..Row::MOUTH].copy_from_slice(&[number as f32, 3.0, 0.25, 0.75]);
+            row[Row::ACT..Row::WIDTH].copy_from_slice(&[number as f32, 3.0, 0.25, 0.75]);
             Row(&row).act().expect(name)
         });
         assert_eq!(acts, [Act::Open(true), Act::Open(false), Act::Back, Act::Defaults, Act::Press(3, [0.25, 0.75]), Act::Slide([0.25, 0.75]), Act::LetGo]);

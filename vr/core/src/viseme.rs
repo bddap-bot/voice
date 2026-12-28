@@ -1,0 +1,185 @@
+//! VRChat's 15 visemes read from speech as it plays: the spectrum of short frames around each moment, a few before
+//! and after it, classified by a small network that `voice-vr visemes` trains on synthesized phonemes.
+
+use std::collections::VecDeque;
+use std::sync::OnceLock;
+
+use crate::playback::RATE;
+use crate::spectrum::{triangles, Fft};
+
+/// In the order of VRChat's `Viseme` parameter.
+pub const NAMES: [&str; 15] = ["sil", "PP", "FF", "TH", "DD", "kk", "CH", "SS", "nn", "RR", "aa", "E", "ih", "oh", "ou"];
+pub const AA: usize = 10;
+
+const WINDOW: usize = 1024;
+const HOP: usize = 480;
+const BANDS: usize = 24;
+const FEATURES: usize = BANDS + 1;
+const BEFORE: usize = 3;
+const AFTER: usize = 5;
+const CONTEXT: usize = BEFORE + 1 + AFTER;
+pub const INPUTS: usize = CONTEXT * FEATURES;
+pub const HIDDEN: usize = 64;
+const WEIGHTS: usize = 2 * INPUTS + HIDDEN * INPUTS + HIDDEN + NAMES.len() * HIDDEN + NAMES.len();
+// The headset's build and the page's run no tests to read weights trained for another network.
+#[cfg(any(target_arch = "aarch64", target_arch = "wasm32"))]
+const _: () = assert!(include_bytes!("../../visemes/weights.bin").len() == WEIGHTS * 4, "weights.bin was trained for another network; run vr/visemes/train.sh");
+/// How far past a moment's sound the estimator must have heard before it names that moment's viseme.
+pub const AHEAD: usize = AFTER * HOP + WINDOW / 2;
+
+struct Analysis {
+    fft: Fft,
+    hann: Vec<f64>,
+    filters: Vec<(usize, Vec<f64>)>,
+}
+
+fn analysis() -> &'static Analysis {
+    static ANALYSIS: OnceLock<Analysis> = OnceLock::new();
+    ANALYSIS.get_or_init(|| Analysis {
+        fft: Fft::new(WINDOW),
+        hann: (0..WINDOW).map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / WINDOW as f64).cos()).collect(),
+        filters: triangles(RATE as usize, WINDOW, BANDS, 100.0, 8000.0),
+    })
+}
+
+/// A frame's log band energies less their mean, so its loudness reads only in the last feature, its level.
+fn frame(samples: &[f32]) -> [f32; FEATURES] {
+    let analysis = analysis();
+    let mut re: Vec<f64> = samples.iter().zip(&analysis.hann).map(|(&sample, &weight)| sample as f64 * weight).collect();
+    let mut im = vec![0.0; WINDOW];
+    analysis.fft.transform(&mut re, &mut im);
+    let mut out = [0.0; FEATURES];
+    for (slot, (first, weights)) in out.iter_mut().zip(&analysis.filters) {
+        let power: f64 = weights.iter().enumerate().map(|(index, weight)| weight * (re[first + index].powi(2) + im[first + index].powi(2))).sum();
+        *slot = (power + 1e-9).ln() as f32;
+    }
+    let mean = out[..BANDS].iter().sum::<f32>() / BANDS as f32;
+    for slot in &mut out[..BANDS] {
+        *slot -= mean;
+    }
+    let energy = samples.iter().map(|&sample| sample as f64 * sample as f64).sum::<f64>() / WINDOW as f64;
+    out[BANDS] = ((10.0 * (energy + 1e-10).log10() + 40.0) / 20.0).clamp(-2.0, 2.0) as f32;
+    out
+}
+
+/// A stream's features, frame by frame, with the frames around each.
+#[derive(Debug, PartialEq)]
+pub struct Frames {
+    pending: Vec<f32>,
+    frames: VecDeque<[f32; FEATURES]>,
+    samples: usize,
+}
+
+impl Default for Frames {
+    fn default() -> Frames {
+        Frames { pending: Vec::new(), frames: std::iter::repeat_n(frame(&[0.0; WINDOW]), BEFORE).collect(), samples: 0 }
+    }
+}
+
+impl Frames {
+    /// Reads `samples` on; for each frame now heard `AHEAD` past, `each` gets the features around it and the sample at
+    /// its centre.
+    pub fn push(&mut self, samples: &[f32], mut each: impl FnMut(&[f32], usize)) {
+        self.pending.extend_from_slice(samples);
+        self.samples += samples.len();
+        let first = self.samples - self.pending.len();
+        let mut start = 0;
+        while self.pending.len() - start >= WINDOW {
+            self.frames.push_back(frame(&self.pending[start..start + WINDOW]));
+            if self.frames.len() == CONTEXT {
+                let inputs: Vec<f32> = self.frames.iter().flatten().copied().collect();
+                each(&inputs, first + start + WINDOW - AHEAD);
+                self.frames.pop_front();
+            }
+            start += HOP;
+        }
+        self.pending.drain(..start);
+    }
+}
+
+/// The inputs' mean and spread, then one hidden layer and the output layer, each row major.
+pub struct Network {
+    pub mean: Vec<f32>,
+    pub spread: Vec<f32>,
+    pub hidden: Vec<f32>,
+    pub hidden_bias: Vec<f32>,
+    pub out: Vec<f32>,
+    pub out_bias: Vec<f32>,
+}
+
+impl Network {
+    fn read(bytes: &[u8]) -> Network {
+        assert_eq!(bytes.len(), WEIGHTS * 4, "weights.bin was trained for another network; run vr/visemes/train.sh");
+        let mut values = crate::floats(bytes);
+        let mut take = |count: usize| values.by_ref().take(count).collect::<Vec<f32>>();
+        Network { mean: take(INPUTS), spread: take(INPUTS), hidden: take(HIDDEN * INPUTS), hidden_bias: take(HIDDEN), out: take(NAMES.len() * HIDDEN), out_bias: take(NAMES.len()) }
+    }
+
+    pub fn normalized(&self, inputs: &[f32]) -> Vec<f32> {
+        inputs.iter().zip(&self.mean).zip(&self.spread).map(|((value, mean), spread)| (value - mean) / spread).collect()
+    }
+
+    pub fn forward(&self, normalized: &[f32], hidden: &mut [f32], scores: &mut [f32]) {
+        for ((unit, row), bias) in hidden.iter_mut().zip(self.hidden.chunks_exact(INPUTS)).zip(&self.hidden_bias) {
+            *unit = (bias + row.iter().zip(normalized).map(|(a, b)| a * b).sum::<f32>()).max(0.0);
+        }
+        for ((score, row), bias) in scores.iter_mut().zip(self.out.chunks_exact(HIDDEN)).zip(&self.out_bias) {
+            *score = bias + row.iter().zip(hidden.iter()).map(|(a, b)| a * b).sum::<f32>();
+        }
+    }
+
+    pub fn scores(&self, inputs: &[f32]) -> [f32; NAMES.len()] {
+        let (mut hidden, mut scores) = ([0.0; HIDDEN], [0.0; NAMES.len()]);
+        self.forward(&self.normalized(inputs), &mut hidden, &mut scores);
+        scores
+    }
+}
+
+pub fn best(scores: &[f32]) -> usize {
+    (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap()
+}
+
+fn network() -> &'static Network {
+    static NETWORK: OnceLock<Network> = OnceLock::new();
+    NETWORK.get_or_init(|| Network::read(include_bytes!("../../visemes/weights.bin")))
+}
+
+/// The viseme of a stream's latest moment heard `AHEAD` past.
+#[derive(Default, Debug, PartialEq)]
+pub struct Visemes {
+    frames: Frames,
+    viseme: usize,
+}
+
+impl Visemes {
+    pub fn push(&mut self, samples: &[f32]) {
+        let network = network();
+        let mut viseme = self.viseme;
+        self.frames.push(samples, |inputs, _| viseme = best(&network.scores(inputs)));
+        self.viseme = viseme;
+    }
+
+    /// Reads as silence until more is heard.
+    pub fn hush(&mut self) {
+        self.viseme = 0;
+    }
+
+    pub fn viseme(&self) -> usize {
+        self.viseme
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_after_a_sound_reads_as_silence() {
+        let mut visemes = Visemes::default();
+        let buzz: Vec<f32> = (0..RATE as usize / 2).map(|n| 0.3 * ((n as f32 * 150.0 / RATE as f32).fract() - 0.5)).collect();
+        visemes.push(&buzz);
+        assert_ne!(visemes.viseme(), 0, "a loud buzz reads as a sound");
+        visemes.push(&vec![0.0; RATE as usize]);
+        assert_eq!(visemes.viseme(), 0);
+    }
+}

@@ -39,6 +39,7 @@ The figure is hidden until the gesture or the wake phrase. Turn the left control
 | `object` | Runs one 3D object against its time, instruction and memory budgets. |
 | `session` | Holds a call. |
 | `card` | Shows one display. |
+| `mouth` | Prints how the mouth moves to a phrase of speech. |
 | `turn` | Finds where turns end in a recording. |
 | `replay` | Runs the gesture recognizer over recorded movement. |
 

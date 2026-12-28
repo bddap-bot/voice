@@ -18,7 +18,7 @@ function runtimeOf(figure) {
   const runtime = Object.assign(Object.create(PuppetRuntime.prototype), {
     module: async () => null, picture: { drawn: 0, dress() {}, finish() {}, draw() { this.drawn++; } },
     poseName: 'stand', sleeping: false, moodName: null, waitingForHub: false, stepped: 0, nextSaccade: Infinity, gazeMode: 'camera', saccade: [0, 0, 0],
-    mouthValues: { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0 }, gazePoint: [0, 1.25, 6.4],
+    mouth: { open: 0, viseme: 0 }, gazePoint: [0, 1.25, 6.4],
   });
   return { runtime, load: (t, ...given) => { t.mock.method(Figure, 'load', async () => figure); return runtime.load(null, ...given); } };
 }
@@ -68,9 +68,9 @@ test('each part of what the page shows is in its own place in the row', async (t
   let row;
   t.mock.method(figure, 'step', (given) => { row = [...given]; });
   runtime.gazePoint = [1, 2, 3];
-  Object.assign(runtime.mouthValues, { ih: 0.25, ou: 0.5 });
+  runtime.speak({ open: 0.5, viseme: 14 });
   runtime.show(0.125);
-  assert.deepEqual(row, [0.125, 0.5, 14, 1, 2, 3, 0, 0, 0, 0, 0, 0.25, 0.5, 0, 0]);
+  assert.deepEqual(row, [0.125, 0.5, 14, 1, 2, 3, 0, 0, 0, 0]);
 });
 
 test('a file that holds no figure is refused with why', async () => {
@@ -333,9 +333,12 @@ test('a mood draws its face as fast at either frame rate, whether the page holds
   const [quick, slow, whole, kept] = [await shown(given), await shown(given, 15), await shown(given, 60, 1), await shown(held, 60, 1)];
   assert.ok(Math.abs(quick - slow) < 0.01 && quick > 0.3 && quick < 0.7, `${quick} ${slow}`);
   assert.ok(whole > 0.7 && Math.abs(kept - whole) < 1e-6, `${whole} ${kept}`);
-  for (const mouth of ['aa', 'ih', 'ou', 'ee', 'oh']) {
+  const visemes = { aa: [10], ih: [3, 4, 5, 8, 12], ou: [6, 9, 14], ee: [7, 11], oh: [13] };
+  for (const [mouth, its] of Object.entries(visemes)) {
     const figure = await faced(mouth);
-    figure.step(figure.row({ elapsed: 1 / 60, look: [0, 1.25, 6.4], mouths: { [mouth]: 0.5 } }));
-    assert.equal(figure.weights()[0], 0.5, mouth);
+    for (let viseme = 0; viseme < 15; viseme++) {
+      for (let frame = 0; frame < 20; frame++) figure.step(figure.row({ elapsed: 1 / 60, look: [0, 1.25, 6.4], mouth: 0.5, viseme }));
+      assert.ok(Math.abs(figure.weights()[0] - (its.includes(viseme) ? 0.5 : 0)) < 1e-6, `${mouth} for viseme ${viseme}: ${figure.weights()[0]}`);
+    }
   }
 });

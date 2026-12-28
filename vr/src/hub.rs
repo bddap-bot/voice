@@ -165,6 +165,24 @@ fn phrase(frame: Value) -> Option<(Vec<Word>, Vec<f32>)> {
     Some((words, decode(&STANDARD.decode(audio).ok()?)?))
 }
 
+/// `voice-vr mouth <frame.json>`: plays a `speech` frame's phrase 640 samples at a time to a second past its end and prints
+/// after each how far the mouth is open and its `Viseme`, for `scripts/mouth-parity.mjs` to hold the page's beside.
+pub fn mouth(args: &[String]) -> Result<(), String> {
+    let [file] = args else { return Err("usage: voice-vr mouth <frame.json>".into()) };
+    let frame = std::fs::read(file).map_err(|error| format!("{file}: {error}"))?;
+    let (_, samples) = serde_json::from_slice(&frame).ok().and_then(phrase).ok_or_else(|| format!("{file} holds no speech"))?;
+    let mut playback = crate::audio::Playback::default();
+    playback.push(&samples);
+    let mut output = [0.0; 640];
+    let stood: Vec<(f32, usize)> = (0..(samples.len() + RATE as usize) / output.len()).map(|_| {
+        playback.pull(&mut output);
+        let mouth = playback.mouth();
+        (mouth.open, mouth.viseme)
+    }).collect();
+    println!("{}", serde_json::json!(stood));
+    Ok(())
+}
+
 /// An Ogg file's packets, and the sample its last page ends on.
 fn packets(mut bytes: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
     let (mut packets, mut open, mut end) = (Vec::new(), Vec::new(), 0);

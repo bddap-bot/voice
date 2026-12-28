@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::action::{self, Actions, Asked};
 use crate::conversation::{Entry, Snapshot, Trace, Wake};
 use crate::hub::{self, Command, Cue, Hub, Player, Reply, Word};
-use crate::playback::PlaybackBuffer;
+use crate::playback::{self, Playback};
 use crate::speaker::{self, Enrollment, Gate, GrantedAudio, Listener};
 use crate::{turn, wake};
 
@@ -27,7 +27,7 @@ thread_local! {
     static HEAD: Held<wake::Head> = const { RefCell::new(None) };
     static DECISION: Held<wake::Decision> = const { RefCell::new(None) };
     static LISTENER: Held<Box<dyn Listener>> = const { RefCell::new(None) };
-    static PLAYBACK: Held<PlaybackBuffer> = const { RefCell::new(None) };
+    static PLAYBACK: Held<Playback> = const { RefCell::new(None) };
     static CLASSIFIER: Held<action::Classifier> = const { RefCell::new(None) };
     static CONVERSATION: RefCell<Conversation> = RefCell::default();
     static GRANTED: Held<GrantedAudio> = const { RefCell::new(None) };
@@ -278,10 +278,10 @@ extern "C" fn granted_heard() -> usize {
     give(&out)
 }
 
-/// Plays at `rate` afresh.
+/// Plays afresh.
 #[no_mangle]
-extern "C" fn playback_start(rate: u32) {
-    PLAYBACK.set(Some(PlaybackBuffer::new(rate, 0)));
+extern "C" fn playback_start() {
+    PLAYBACK.set(Some(Playback::default()));
 }
 
 #[no_mangle]
@@ -300,12 +300,12 @@ extern "C" fn playback_pull(length: usize) -> usize {
 
 #[no_mangle]
 extern "C" fn playback_queued() -> usize {
-    with(&PLAYBACK, |playback| playback.queued().len())
+    with(&PLAYBACK, |playback| playback.queued())
 }
 
 #[no_mangle]
 extern "C" fn playback_clear() {
-    with(&PLAYBACK, PlaybackBuffer::clear);
+    with(&PLAYBACK, Playback::clear);
 }
 
 #[no_mangle]
@@ -320,12 +320,22 @@ extern "C" fn playback_paused() -> bool {
 
 #[no_mangle]
 extern "C" fn playback_listen_for_quiet() {
-    with(&PLAYBACK, PlaybackBuffer::listen_for_quiet);
+    with(&PLAYBACK, Playback::listen_for_quiet);
 }
 
 #[no_mangle]
 extern "C" fn playback_quiet(ms: f64) -> bool {
     with(&PLAYBACK, |playback| playback.quiet(duration(ms)))
+}
+
+#[no_mangle]
+extern "C" fn playback_mouth() -> f32 {
+    with(&PLAYBACK, |playback| playback.mouth().open)
+}
+
+#[no_mangle]
+extern "C" fn playback_viseme() -> usize {
+    with(&PLAYBACK, |playback| playback.mouth().viseme)
 }
 
 fn duration(ms: f64) -> Duration {
@@ -348,7 +358,7 @@ struct Page {
 }
 
 impl Player for Page {
-    const RATE: u32 = 24_000;
+    const RATE: u32 = playback::RATE;
 
     fn play(&mut self, samples: &[f32]) {
         self.outgoing.extend_from_slice(samples);

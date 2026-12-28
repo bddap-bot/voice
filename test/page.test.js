@@ -175,12 +175,10 @@ export class PuppetRuntime {
   waiting(...args) { this.calls.push(['waiting', ...args]); }
   asleep(...args) { this.calls.push(['asleep', ...args]); }
   touchMenu(act) { this.calls.push(['menu', act]); }
-  speak(...args) { this.calls.push(['speak', ...args]); }
+  speak(mouth) { this.calls.push(['speak', mouth]); }
   start() {}
   pause() {}
   clear() {}
-  async attachAudio() {}
-  async detachAudio() {}
   dispose() {}
 }
 `;
@@ -198,7 +196,7 @@ globalThis.delegateTurn = (id) => emitLive({ type: 'delegation.created', item: {
 globalThis.told = (keep = () => true) => sentLiveEvents.filter(keep).map(({ type, channel, delegation_item_id, content }) => [type, channel, delegation_item_id ?? null, content[0].text]);
 globalThis.closeLive = (reason = 'call ended', offer_id = globalThis.lastOffer?.id) => deliverRelay(new TextEncoder().encode('closed\\n' + JSON.stringify({ reason, offer_id })));
 const relayFrame = (verb, body) => deliverRelay(new TextEncoder().encode(verb + '\\n' + JSON.stringify(body)));
-const captions = () => testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text).join('');
+const captions = () => testPuppet.calls.filter(([name]) => name === 'said').map(([, text]) => text).join('');
 ${wav}
 ${speechFrame}
 const speech = (...args) => deliverRelay(new TextEncoder().encode(speechFrame(...args)));
@@ -230,9 +228,10 @@ Object.defineProperty(globalThis, 'caches', { value: { delete: async () => { pup
 }) } });
 globalThis.microphoneOpens = 0;
 const destination = AudioContext.prototype.createMediaStreamDestination;
+globalThis.AudioContext = class extends AudioContext { constructor(options) { super(options); this.asked = options; } };
 AudioContext.prototype.createMediaStreamDestination = function () {
   const output = destination.call(this);
-  if (this.sampleRate !== 24000) globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
+  if (this.asked?.sampleRate !== 48000) globalThis.testMicrophoneOutput = output.stream.getAudioTracks()[0];
   return output;
 };
 Object.defineProperty(navigator, 'mediaDevices', { value: Object.assign(new EventTarget(), { getUserMedia: async () => {
@@ -375,7 +374,9 @@ async function pageServer(testSetup, files = {}) {
   const main = (await readFile(new URL('../docs/main.js', import.meta.url), 'utf8'))
     .replace('./relay/botq_dash_wasm.js', '/botq_dash_wasm.js')
     .replace('./puppet.js', '/fake-puppet.js');
-  const live = await readFile(new URL('../docs/live.js', import.meta.url));
+  const live = `${await readFile(new URL('../docs/live.js', import.meta.url), 'utf8')}
+const { add } = TranscriptBatcher.prototype;
+TranscriptBatcher.prototype.add = function (side, ...given) { if (side === 'model') globalThis.testPuppet?.calls.push(['said', given[0]]); return add.call(this, side, ...given); };`;
   const puppetClient = await readFile(new URL('../docs/puppet-client.js', import.meta.url));
   const requests = [];
   let destinations = 0, destinationArrived = () => {};
@@ -1855,7 +1856,7 @@ window.addEventListener('test-ready', async () => {
   hear('And the backup?');
   say('Checking now.');
   await until(() => globalThis.delegateFrames.length === 2);
-  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'speak'));
+  document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'said'));
 });
 `, { virtualTime: true });
   assert.deepEqual(result, [], stderr);
@@ -2035,7 +2036,7 @@ window.addEventListener('test-ready', async () => {
   delegateTurn('item_late');
   await until(() => records().length);
   say('Hello.');
-  const spoken = testPuppet.calls.filter(([name]) => name === 'speak').map(([, text]) => text);
+  const spoken = testPuppet.calls.filter(([name]) => name === 'said').map(([, text]) => text);
   document.body.dataset.result = JSON.stringify({ spoken, delegates: globalThis.delegateFrames.length, told: told(({ channel }) => channel === 'speakable'), joined: records().map(({ id, joined, answered }) => [id, joined === printer, answered]) });
 });
 `, { virtualTime: true });
@@ -2072,11 +2073,26 @@ window.addEventListener('test-ready', async () => {
   await until(() => globalThis.delegateFrames?.length);
   await playReply('wait_1', 'mood', 'Sorry, that was my fault.');
   until(() => testPuppet.calls.some(([name]) => name === 'mood')).then(() => {
-    document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'mood' || name === 'waiting' || name === 'speak').map(([name, value]) => [name, value]));
+    document.body.dataset.result = JSON.stringify(testPuppet.calls.filter(([name]) => name === 'mood' || name === 'waiting' || name === 'said').map(([name, value]) => [name, value]));
   });
 });
 `);
-  assert.deepEqual(result, [['waiting', true], ['waiting', false], ['speak', 'Sorry,'], ['speak', ' that'], ['speak', ' was'], ['speak', ' my'], ['speak', ' fault.'], ['mood', 'apologetic']], stderr);
+  assert.deepEqual(result, [['waiting', true], ['waiting', false], ['said', 'Sorry,'], ['said', ' that'], ['said', ' was'], ['said', ' my'], ['said', ' fault.'], ['mood', 'apologetic']], stderr);
+});
+
+test('a reply opens the figure\'s mouth, which shuts as the call ends', async () => {
+  const { result, stderr } = await runPage(`
+window.addEventListener('test-ready', async () => {
+  const mouths = () => testPuppet.calls.filter(([name]) => name === 'speak').map(([, mouth]) => mouth);
+  replyFromHub('spoken', 'spoken', ['The printer is idle.']);
+  speech('spoken', 'spoken', 'The printer is idle.', { step: 4800 });
+  await until(() => mouths().some(({ open }) => open > 0.5));
+  closeLive();
+  await until(() => mouths().at(-1).open === 0);
+  document.body.dataset.result = JSON.stringify(mouths().at(-1));
+});
+`);
+  assert.deepEqual(result, { open: 0, viseme: 0 }, stderr);
 });
 
 test('relay speech can reach a catalog clip action', async () => {
@@ -2403,7 +2419,7 @@ test('while asleep, anything short of a wake opens no session, asks the hub noth
     for (const miss of [0.2, 0.4, 0.6]) testSpotter.heard({ miss });
     testSpotter.heard({ ready: true });
     await until(() => sessionEvents('wake-miss').length === 3);
-    return { offers: count('offer') - offers, delegates: count('delegate'), pressed: document.querySelector('#puppet').getAttribute('aria-pressed'), wakes: sessionEvents('wake').length, spoken: testPuppet.calls.filter(([name]) => name === 'speak').length, live: sentLiveEvents.length };
+    return { offers: count('offer') - offers, delegates: count('delegate'), pressed: document.querySelector('#puppet').getAttribute('aria-pressed'), wakes: sessionEvents('wake').length, spoken: testPuppet.calls.filter(([name]) => name === 'said').length, live: sentLiveEvents.length };
   `);
   assert.deepEqual(result, { offers: 0, delegates: 0, pressed: 'false', wakes: 0, spoken: 0, live: 0 });
 });

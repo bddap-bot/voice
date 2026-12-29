@@ -591,6 +591,11 @@ impl<'a> Properties<'a> {
         self.record.shader == ShaderFamily::Standard
     }
 
+    /// Whether it is Unity's shader for transparent UI, which takes no light.
+    fn transparent_ui(&self) -> bool {
+        matches!(&*self.record.shader_name, "UI/Default" | "UI/Unlit/Transparent")
+    }
+
     fn toon_standard(&self) -> bool {
         self.record.shader_name == "VRChat/Mobile/Toon Standard"
     }
@@ -704,7 +709,7 @@ impl<'a> Properties<'a> {
         if self.toon_standard() {
             return Lighting::ToonStandard;
         }
-        if self.liltoon() || self.record.shader_name == "VRChat/Mobile/Toon Lit" {
+        if self.liltoon() || self.transparent_ui() || self.record.shader_name == "VRChat/Mobile/Toon Lit" {
             return Lighting::Flat;
         }
         Lighting::Lambert
@@ -736,6 +741,8 @@ impl<'a> Properties<'a> {
             self.lil_look(&mut look);
         } else if self.toon_standard() {
             self.toon_standard_look(&mut look);
+        } else if self.transparent_ui() {
+            look.unlit = 1.0;
         } else if self.standard() && self.keyword("_EMISSION") {
             let [r, g, b, _] = self.color("_EmissionColor", [0.0; 4]);
             look.emissions[0] = Emission { color: [r, g, b, 1.0], st: look.st, on: 1, opaque: 1, ..look.emissions[0] };

@@ -44,7 +44,7 @@ let
   '';
   cargoLock = {
     lockFile = ./Cargo.lock;
-    outputHashes."avatar-core-0.1.0" = "sha256-juWaABfx/RTnN4q7d8Q38O41Ex7Gj7AByxEBSMVLCTY=";
+    outputHashes."avatar-core-0.1.0" = "sha256-ei2uE5fttvm3QTQglP05mW4BmnMtw27c+JHxQeVO5rI=";
   };
   # The crate with nothing of its own in it, whose compile every edit reuses.
   empty = pkgs.runCommand "source" { } ''

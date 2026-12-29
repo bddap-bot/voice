@@ -2578,6 +2578,21 @@ pub mod tests {
     }
 
     #[test]
+    fn a_panel_of_unitys_transparent_ui_draws_unlit_from_both_sides() {
+        let model = Model::parse(&std::fs::read(fixture_path().with_file_name("unity-panel.glb")).unwrap()).unwrap();
+        let [panel] = &model.materials.iter().filter(|material| material.look.unlit == 1.0).collect::<Vec<_>>()[..] else { panic!("one unlit material") };
+        assert_eq!(panel.features, look::Features { lighting: look::Lighting::Flat, ..Default::default() });
+        assert_eq!((panel.cull, panel.alpha, panel.depth_write, panel.look.premultiplied), (Cull::None, Alpha::Blend, false, 1));
+        assert_eq!(panel.blend, (avatar_core::model::BlendFactor::One, avatar_core::model::BlendFactor::OneMinusSrcAlpha));
+        assert!(panel.base_image.is_some());
+        let lit_as = |name: &str| {
+            let (model, at) = recorded("standard", |record| (record["shader"], record["shaderName"]) = ("unknown".into(), name.into()));
+            (model.materials[at].features.lighting, model.materials[at].look.unlit)
+        };
+        assert_eq!([lit_as("UI/Default"), lit_as("UI/Lit/Transparent")], [(look::Lighting::Flat, 1.0), (look::Lighting::Lambert, 0.0)], "and so does the shader it draws by, but no lit one");
+    }
+
+    #[test]
     fn a_tinted_multilayer_poiyomi_record_draws_its_shadow_layers() {
         use look::{Lighting, Multilayer};
         let lighting_of = |edit: &dyn Fn(&mut Value)| {

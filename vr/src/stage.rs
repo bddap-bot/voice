@@ -75,6 +75,8 @@ struct SceneMeter {
     window: Option<Instant>,
     read: Option<Instant>,
     last: Option<u32>,
+    /// The scene's process and key.
+    scene: Option<(u32, String)>,
     frames: Vec<SceneFrame>,
     shown: usize,
     polls: usize,
@@ -87,30 +89,36 @@ impl SceneMeter {
     fn step(&mut self, runtime: &Runtime, now: Instant, shown: bool) {
         self.polls += 1;
         self.shown += usize::from(shown);
-        let window = *self.window.get_or_insert(now);
         if self.read.is_some_and(|read| now - read < SceneMeter::READ) {
             return;
         }
         self.read = Some(now);
-        self.take(runtime.scene_frames());
-        if now - window < REPORT {
-            return;
-        }
-        if let Some(line) = self.report() {
+        // Read before the scene, so frames of one that starts between the two are not taken for the last one's.
+        let frames = runtime.scene_frames();
+        if let Some(line) = self.take(runtime.scene(), frames, now) {
             tracing::info!("{line}");
         }
-        *self = SceneMeter { window: Some(now), read: self.read, last: self.last, ..SceneMeter::default() };
     }
 
-    /// Keeps those of `frames`, oldest first, not read before.
-    fn take(&mut self, frames: Vec<SceneFrame>) {
+    /// Keeps those of `frames`, oldest first, not read before, if `scene` is still the one they were last read under: the timings do not say whose they are. The report of a window that ends, by its time or by another scene.
+    fn take(&mut self, scene: Option<(u32, String)>, frames: Vec<SceneFrame>, now: Instant) -> Option<String> {
+        let changed = scene != self.scene;
         let last = self.last;
         self.last = frames.last().map(|frame| frame.index).or(last);
-        self.frames.extend(frames.into_iter().filter(|frame| Some(frame.index) > last));
+        if !changed {
+            self.frames.extend(frames.into_iter().filter(|frame| Some(frame.index) > last));
+        }
+        if !changed && now - *self.window.get_or_insert(now) < REPORT {
+            return None;
+        }
+        let line = self.report();
+        *self = SceneMeter { window: Some(now), read: self.read, last: self.last, scene, ..SceneMeter::default() };
+        line
     }
 
     fn report(&self) -> Option<String> {
-        // A long stall of the overlay loses timings, and a scene that ends and starts leaves a gap.
+        let (process, key) = self.scene.as_ref()?;
+        // A long stall of the overlay loses timings.
         let mut intervals: Vec<Duration> = self.frames.windows(2).filter(|pair| pair[1].index == pair[0].index + 1).map(|pair| Duration::from_secs_f64((pair[1].at - pair[0].at).max(0.0))).collect();
         let seconds = intervals.iter().sum::<Duration>().as_secs_f64();
         if seconds == 0.0 {
@@ -120,7 +128,7 @@ impl SceneMeter {
         let sum = |of: fn(&SceneFrame) -> u32| self.frames.iter().map(of).sum::<u32>();
         let (dropped, late) = (sum(|frame| frame.dropped), sum(|frame| frame.late));
         let times = |of: fn(&SceneFrame) -> Duration| summary(&mut self.frames.iter().map(of).collect::<Vec<_>>());
-        Some(format!("scene {rate:.1} fps under the overlay, shown {:.0}% of the time; frame interval {}; dropped {dropped}; late {late}; scene gpu {}; compositor gpu {}; total gpu {}", 100.0 * self.shown as f64 / self.polls as f64, summary(&mut intervals), times(|frame| frame.scene_gpu), times(|frame| frame.compositor_gpu), times(|frame| frame.total_gpu)))
+        Some(format!("scene {key} ({process}) {rate:.1} fps under the overlay, shown {:.0}% of the time; frame interval {}; dropped {dropped}; late {late}; scene gpu {}; compositor gpu {}; total gpu {}", 100.0 * self.shown as f64 / self.polls as f64, summary(&mut intervals), times(|frame| frame.scene_gpu), times(|frame| frame.compositor_gpu), times(|frame| frame.total_gpu)))
     }
 }
 
@@ -299,16 +307,21 @@ mod tests {
     }
 
     #[test]
-    fn a_scene_frame_read_twice_counts_once_and_no_scene_is_not_reported() {
-        let mut meter = SceneMeter { polls: 4, shown: 1, ..Default::default() };
-        meter.take(frames(100, 150));
-        meter.take(Vec::new());
-        meter.take(frames(120, 201));
-        meter.take(frames(300, 310));
-        let line = meter.report().unwrap();
-        assert!(line.starts_with("scene 50.0 fps under the overlay, shown 25% of the time; frame interval mean 20.0 p95 20.0 worst 20.0 ms; dropped 12; late 0; scene gpu mean 4.0"), "{line}");
-        meter.frames.clear();
-        meter.take(Vec::new());
-        assert!(meter.report().is_none(), "no scene runs");
+    fn a_scene_frame_read_twice_counts_once_under_its_scene_alone() {
+        let scene = |process: u32| Some((process, format!("app.{process}")));
+        let start = Instant::now();
+        let mut meter = SceneMeter::default();
+        assert!(meter.take(scene(1), frames(50, 100), start).is_none(), "some may be the scene's before it");
+        (meter.polls, meter.shown) = (4, 1);
+        for read in [frames(80, 150), Vec::new(), frames(120, 201)] {
+            assert!(meter.take(scene(1), read, start).is_none());
+        }
+        let line = meter.take(scene(1), frames(300, 310), start + REPORT).unwrap();
+        assert!(line.starts_with("scene app.1 (1) 50.0 fps under the overlay, shown 25% of the time; frame interval mean 20.0 p95 20.0 worst 20.0 ms; dropped 12; late 0; scene gpu mean 4.0"), "{line}");
+        assert!(meter.take(scene(1), frames(310, 320), start + REPORT).is_none());
+        let line = meter.take(scene(2), frames(320, 330), start + REPORT).unwrap();
+        assert!(line.starts_with("scene app.1 (1) 50.0 fps") && line.contains("dropped 1;"), "the window of a scene that ends is its own: {line}");
+        assert!(meter.take(None, frames(330, 340), start + REPORT).is_none(), "nothing of the second was read twice under it");
+        assert!(meter.take(None, frames(340, 350), start + 2 * REPORT).is_none(), "no scene runs");
     }
 }

@@ -12,6 +12,7 @@ pub struct Runtime {
     system: &'static sys::VR_IVRSystem_FnTable,
     overlay: &'static sys::VR_IVROverlay_FnTable,
     compositor: &'static sys::VR_IVRCompositor_FnTable,
+    applications: &'static sys::VR_IVRApplications_FnTable,
     render_models: &'static sys::VR_IVRRenderModels_FnTable,
     /// Held while SteamVR uses the queue of the device it is given images of.
     pub turn: std::sync::Arc<std::sync::Mutex<()>>,
@@ -81,7 +82,7 @@ impl Runtime {
         if error != 0 {
             return Err(init_error(error));
         }
-        Ok(Runtime { system: table(sys::IVRSystem_Version)?, overlay: table(sys::IVROverlay_Version)?, compositor: table(sys::IVRCompositor_Version)?, render_models: table(sys::IVRRenderModels_Version)?, turn: Default::default(), loaded: Default::default() })
+        Ok(Runtime { system: table(sys::IVRSystem_Version)?, overlay: table(sys::IVROverlay_Version)?, compositor: table(sys::IVRCompositor_Version)?, applications: table(sys::IVRApplications_Version)?, render_models: table(sys::IVRRenderModels_Version)?, turn: Default::default(), loaded: Default::default() })
     }
 
     pub fn instance_extensions(&self) -> Vec<CString> {
@@ -206,7 +207,19 @@ impl Runtime {
         per_radian(width, left, right)
     }
 
-    /// The compositor's frame timings of the scene application, oldest first, none where no scene runs.
+    /// The application the compositor shows a scene of, a stream from another machine's SteamVR included: its process and its key.
+    pub fn scene(&self) -> Option<(u32, String)> {
+        let process = call!(self.compositor, GetCurrentSceneFocusProcess);
+        if process == 0 {
+            return None;
+        }
+        let mut key = vec![0 as std::os::raw::c_char; sys::k_unMaxApplicationKeyLength as usize];
+        let error = call!(self.applications, GetApplicationKeyByProcessId, process, key.as_mut_ptr(), key.len() as u32);
+        let named = error == sys::EVRApplicationError_VRApplicationError_None;
+        Some((process, if named { unsafe { CStr::from_ptr(key.as_ptr()) }.to_string_lossy().into_owned() } else { "unregistered".into() }))
+    }
+
+    /// The compositor's frame timings of scene applications, oldest first.
     pub fn scene_frames(&self) -> Vec<SceneFrame> {
         const KEPT: usize = 128;
         let mut timings: Vec<sys::Compositor_FrameTiming> = vec![unsafe { std::mem::zeroed() }; KEPT];

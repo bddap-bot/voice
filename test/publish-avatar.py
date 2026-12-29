@@ -51,13 +51,14 @@ def glb(doc, spelled=lambda text: text):
 AVATAR = {
     'asset': {'version': '2.0', 'extras': {'converter': {'commit': LANDED, 'dirty': False}}},
     'extensionsUsed': ['VRCHAT_expressions'],
-    'nodes': [{'name': 'Root', 'children': [1, 2, 3]}, {'name': 'Body', 'mesh': 0}, {'name': 'Hair'}, {'name': 'Head'}],
+    'nodes': [{'name': 'Root', 'children': [1, 2, 3]}, {'name': 'Body', 'mesh': 0}, {'name': 'Hair', 'children': [4, 5]}, {'name': 'Head'}, {'name': 'Tip'}, {'name': 'Bow'}],
     'images': [{'name': 'atlas', 'mimeType': 'image/webp', 'bufferView': 0}],
     'meshes': [{'primitives': [{'attributes': {}, 'targets': [{}, {}]}], 'extras': {'targetNames': ['smile', 'blink']}}],
-    'extensions': {'VRMC_springBone': {
-        'colliders': [{'node': 3, 'shape': {'sphere': {'radius': 0.1}}}],
-        'colliderGroups': [{'colliders': [0]}],
-        'springs': [{'joints': [{'node': 2}], 'colliderGroups': [0]}],
+    'extensions': {'AW_avatar': {
+        'colliders': [{'node': 3}],
+        'physbones': [{'node': 2, 'root': 2, 'ignoreTransforms': [5], 'colliders': [0]}],
+        'clips': [{'name': 'joy'}],
+        'descriptor': {'lipSync': {'mode': 'expressions', 'visemes': [None, 0, 0]}, 'eyes': {'eyelids': {'type': 'expressions', 'blink': 0}}},
     }, 'VRCHAT_expressions': {
         'parameters': [{'name': 'Hue', 'type': 'float', 'default': 0, 'saved': True}],
         'layers': [{'states': [{'name': 'Hue'}]}],
@@ -74,6 +75,8 @@ AVATAR = {
 SPREAD = {'angle': 0.1, 'body': 'b', 'clips': 'c', 'revision': 1}
 measured = []
 publisher.measure = lambda name, data, clips=None: measured.append(data) or SPREAD
+ran = publisher.imported
+publisher.imported = lambda name, data: publisher.document(data)
 
 
 def without_arms(data):
@@ -99,6 +102,17 @@ class Publishing(unittest.TestCase):
         path = self.root / 'new.vrm'
         path.write_bytes(glb(doc))
         return path
+
+    def test_the_overlay_measures_and_imports_the_bytes_it_is_given(self):
+        fake = self.root / 'voice-vr'
+        fake.write_text('#!/bin/sh\nfor file; do :; done\nprintf \'{"mode": "%s", "name": "%s", "size": %s}\' "$1" "${file##*/}" "$(wc -c < "$file")"\n')
+        fake.chmod(0o755)
+        before = os.environ.get('VOICE_VR')
+        os.environ['VOICE_VR'] = str(fake)
+        try:
+            self.assertEqual(ran('a.vrm', b'12345'), {'mode': 'model', 'name': 'a.vrm', 'size': 5})
+        finally:
+            os.environ.pop('VOICE_VR') if before is None else os.environ.update(VOICE_VR=before)
 
     def test_a_file_losing_a_material_target_is_refused(self):
         def strip(doc):
@@ -132,14 +146,19 @@ class Publishing(unittest.TestCase):
             doc['extensions']['VRCHAT_expressions']['targets'][0]['effect'] = {'look': [{'field': 'decal', 'node': 1, 'rect': [0, 0, 1, 1], 'slot': 0}]}
         publish(self.candidate(as_look), self.catalog)
 
-    def test_a_lost_parameter_menu_control_morph_image_or_collider_is_refused(self):
+    def test_a_lost_parameter_menu_control_morph_image_collider_spring_joint_clip_blink_or_viseme_is_refused(self):
         for change, part in [
             (lambda doc: doc['extensions']['VRCHAT_expressions'].update(parameters=[]), 'parameter:Hue:float'),
             (lambda doc: doc['extensions']['VRCHAT_expressions'].update(menu=[]), 'menu:/Hue:radial:Hue'),
             (lambda doc: doc['meshes'][0]['extras'].update(targetNames=['smile']), 'morph:Body:blink'),
             (lambda doc: doc.update(images=[]), 'image'),
-            (lambda doc: doc['extensions']['VRMC_springBone'].update(colliders=[], colliderGroups=[{'colliders': []}]), 'collider:Head'),
-            (lambda doc: doc['extensions']['VRMC_springBone']['springs'][0].update(colliderGroups=[]), 'spring-collider:Hair:Head'),
+            (lambda doc: (doc['extensions']['AW_avatar'].update(colliders=[]), doc['extensions']['AW_avatar']['physbones'][0].update(colliders=[])), 'collider:Head'),
+            (lambda doc: doc['extensions']['AW_avatar']['physbones'][0].update(colliders=[]), 'spring-collider:Hair:Head'),
+            (lambda doc: doc['extensions']['AW_avatar']['physbones'][0].update(ignoreTransforms=[4, 5]), 'spring-joint:Tip'),
+            (lambda doc: doc['extensions']['AW_avatar'].update(clips=[]), 'clip:joy'),
+            (lambda doc: doc['extensions']['AW_avatar']['descriptor']['eyes'].update(eyelids={'type': 'none'}), 'blink'),
+            (lambda doc: doc['extensions']['AW_avatar']['descriptor'].update(lipSync={'mode': 'default'}), 'viseme:1'),
+            (lambda doc: doc['extensions']['AW_avatar']['descriptor'].update(lipSync={'mode': 'expressions', 'visemes': [None, 0, None]}), 'viseme:2'),
             (lambda doc: doc['extensions']['VRCHAT_expressions'].update(springs=[]), 'switched-spring:Hair'),
             (lambda doc: doc['extensions']['VRCHAT_expressions'].update(colliders=[]), 'switched-collider:Head'),
         ]:
@@ -162,14 +181,14 @@ class Publishing(unittest.TestCase):
 
     def test_a_superset_installs_and_keeps_the_replaced_file(self):
         before = self.catalog.read_bytes()
-        new = self.candidate(lambda doc: doc['extensionsUsed'].append('VRMC_vrm'))
+        new = self.candidate(lambda doc: doc['nodes'].append({'name': 'Extra'}))
         publish(new, self.catalog)
         self.assertEqual(without_arms(self.catalog.read_bytes()), publisher.document(new.read_bytes()))
         self.assertEqual((self.root / '.previous' / 'avatar.vrm').read_bytes(), before)
 
     def test_republishing_in_place_re_measures_it_and_keeps_the_replaced_file(self):
         before = self.catalog.read_bytes()
-        publish(self.candidate(lambda doc: doc['extensionsUsed'].append('VRMC_vrm')), self.catalog)
+        publish(self.candidate(lambda doc: doc['nodes'].append({'name': 'Extra'})), self.catalog)
         count = len(measured)
         publish(self.catalog, self.catalog)
         self.assertEqual(len(measured), count + 1)
@@ -177,6 +196,17 @@ class Publishing(unittest.TestCase):
         self.catalog.write_bytes(self.candidate(lambda doc: doc['asset'].pop('extras')).read_bytes())
         publisher.publish(self.catalog, self.catalog)
         self.assertEqual(len(measured), count + 2)
+
+    def test_a_file_changed_while_it_was_measured_again_is_kept(self):
+        other = glb({**AVATAR, 'nodes': AVATAR['nodes'] + [{'name': 'Extra'}]})
+        measure, publisher.measure = publisher.measure, lambda name, data, clips=None: self.catalog.write_bytes(other) and SPREAD
+        try:
+            with self.assertRaises(SystemExit) as refused:
+                publish(self.catalog, self.catalog)
+        finally:
+            publisher.measure = measure
+        self.assertIn('changed while it was measured', str(refused.exception))
+        self.assertEqual(self.catalog.read_bytes(), other)
 
     def test_a_fresh_conversion_installs_over_a_catalog_file_carrying_its_spread(self):
         publish(self.candidate(lambda doc: None), self.catalog)
@@ -197,7 +227,7 @@ class Publishing(unittest.TestCase):
 
     def test_a_figure_whose_spread_cannot_be_measured_leaves_the_catalog_and_its_backup_untouched(self):
         before = self.catalog.read_bytes()
-        new = self.candidate(lambda doc: doc['extensionsUsed'].append('VRMC_vrm'))
+        new = self.candidate(lambda doc: doc['nodes'].append({'name': 'Extra'}))
         def refuse(name, data, clips=None):
             raise RuntimeError('no drawn left thigh skin to measure')
         measure, publisher.measure = publisher.measure, refuse

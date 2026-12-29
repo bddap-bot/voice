@@ -37,7 +37,7 @@ const grounded = path.join(scratch, 'grounded.vrm');
 await writeFile(grounded, ground(await readFile(here('vr/golden/figure.vrm'))));
 const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic', 'sps'].map(fixture)];
 
-// `figure`, a VRM file, with a green slab laid on the floor about its root, the file's first node.
+// `figure`, a binary glTF, with a green slab laid on the floor about its root, the file's first node.
 function ground(figure) {
   const length = figure.readUInt32LE(12);
   const json = JSON.parse(figure.toString('utf8', 20, 20 + length));
@@ -50,8 +50,7 @@ function ground(figure) {
   const view = json.bufferViews.push(...[[0, 48], [48, 48], [96, 24]].map(([from, byteLength]) => ({ buffer: 0, byteOffset: start + from, byteLength }))) - 3;
   const [low, high] = [[-half[0], half[1], -half[2]], half];
   const accessor = json.accessors.push({ bufferView: view, componentType: 5126, count: 4, type: 'VEC3', min: low, max: high }, { bufferView: view + 1, componentType: 5126, count: 4, type: 'VEC3' }, { bufferView: view + 2, componentType: 5125, count: 6, type: 'SCALAR' }) - 3;
-  const green = [0, 1, 0];
-  const material = json.materials.push({ name: 'ground', pbrMetallicRoughness: { baseColorFactor: [...green, 1] }, extensions: { VRMC_materials_mtoon: { specVersion: '1.0', shadeColorFactor: green } } }) - 1;
+  const material = json.materials.push({ name: 'ground', pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] } }) - 1;
   const mesh = json.meshes.push({ primitives: [{ attributes: { POSITION: accessor, NORMAL: accessor + 1 }, indices: accessor + 2, material }] }) - 1;
   json.nodes[0].children.push(json.nodes.push({ name: 'Ground', mesh }) - 1);
   buffer.byteLength = start + added.length;

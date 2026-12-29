@@ -247,7 +247,7 @@ pub struct Animator {
     /// Seconds since it began, which a page left open counts for days.
     now: f64,
     random: Random,
-    /// The figure's own expressions, those its file names beyond the VRM presets.
+    /// The faces the figure's file draws beyond the moods, by name.
     own: Vec<String>,
     mood: Option<String>,
     shown: Option<(String, f64)>,

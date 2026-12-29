@@ -27,7 +27,7 @@ const PARENT = {
   rightUpperLeg: 'hips', rightLowerLeg: 'rightUpperLeg', rightFoot: 'rightLowerLeg',
 };
 
-// A VRM's normalized rest is a T-pose with straight limbs; each source bone's rest direction is turned onto it.
+// A figure's normalized rest is a T-pose with straight limbs; each source bone's rest direction is turned onto it.
 const T_POSE = {
   spine: [0, 1, 0], chest: [0, 1, 0], upperChest: [0, 1, 0], neck: [0, 1, 0], head: [0, 1, 0],
   leftShoulder: [1, 0, 0], leftUpperArm: [1, 0, 0], leftLowerArm: [1, 0, 0], leftHand: [1, 0, 0],

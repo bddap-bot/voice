@@ -2,7 +2,7 @@ use glam::{Mat4, Quat, Vec3};
 
 use crate::vrm::{Model, Pose};
 
-/// VRM's look-at settings describe only the eyes, so the neck's comfortable turn is ours.
+/// A figure's file says only how far its eyes turn, so the neck's comfortable turn is ours.
 const NECK: f32 = 0.55;
 const HEAD_SHARE: f32 = 0.6;
 /// Past this fraction of the reach the turn approaches the reach without meeting it.
@@ -68,7 +68,7 @@ impl Gaze {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vrm::tests::{Builder, Version};
+    use crate::vrm::tests::Builder;
 
     const WIDE: [f32; 3] = [1.571; 3];
 
@@ -130,17 +130,12 @@ mod tests {
         assert!((diagonal - 0.2 * std::f32::consts::SQRT_2).abs() < 1e-6, "diagonally the sideways map binds first: {diagonal}");
     }
 
-    /// Hips, neck, a head turned in its rest pose, and two eyes; each look-at range map turns an eye bone through
-    /// `outputs` = [inner, outer, down, up] degrees at a gaze of 90°, the input the core's importer maps every eye's range from.
-    fn head(version: Version, outputs: [f32; 4], offset_z: f32) -> Model {
-        let [inner, outer, down, up] = outputs;
-        let look = match version {
-            Version::One => serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "hips": { "node": 1 }, "neck": { "node": 2 }, "head": { "node": 3 }, "leftEye": { "node": 4 }, "rightEye": { "node": 5 } } },
-                "lookAt": { "type": "bone", "offsetFromHeadBone": [0.0, 0.05, offset_z], "rangeMapHorizontalInner": { "inputMaxValue": 90.0, "outputScale": inner }, "rangeMapHorizontalOuter": { "inputMaxValue": 90.0, "outputScale": outer }, "rangeMapVerticalDown": { "inputMaxValue": 90.0, "outputScale": down }, "rangeMapVerticalUp": { "inputMaxValue": 90.0, "outputScale": up } } } }),
-            Version::Zero => serde_json::json!({ "VRM": { "humanoid": { "humanBones": [{ "bone": "hips", "node": 1 }, { "bone": "neck", "node": 2 }, { "bone": "head", "node": 3 }, { "bone": "leftEye", "node": 4 }, { "bone": "rightEye", "node": 5 }] },
-                "firstPerson": { "lookAtTypeName": "Bone", "firstPersonBoneOffset": { "x": 0.0, "y": 0.05, "z": offset_z }, "lookAtHorizontalInner": { "xRange": 90.0, "yRange": inner }, "lookAtHorizontalOuter": { "xRange": 90.0, "yRange": outer }, "lookAtVerticalDown": { "xRange": 90.0, "yRange": down }, "lookAtVerticalUp": { "xRange": 90.0, "yRange": up } } } }),
-        };
-        let mut builder = Builder::new(look);
+    /// Hips, neck, a head turned in its rest pose, and two eyes, each of whose bones turns through `outputs` = [inner,
+    /// outer, down, up] degrees at a gaze of its `ranges` degrees.
+    fn head(outputs: [f32; 4], ranges: [f32; 4], offset_z: f32) -> Model {
+        let mut builder = Builder::figure(serde_json::json!({ "hips": { "node": 1 }, "neck": { "node": 2 }, "head": { "node": 3 }, "leftEye": { "node": 4 }, "rightEye": { "node": 5 } }));
+        let [inner, outer, down, up] = [0, 1, 2, 3].map(|at| serde_json::json!({ "inputMaxValue": ranges[at], "outputScale": outputs[at] }));
+        builder.given("lookAt", serde_json::json!({ "type": "bone", "offsetFromHeadBone": [0.0, 0.05, offset_z], "rangeMapHorizontalInner": inner, "rangeMapHorizontalOuter": outer, "rangeMapVerticalDown": down, "rangeMapVerticalUp": up }));
         let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 1.5, 0.0]);
         builder.set("nodes", serde_json::json!([
             { "children": [1], "mesh": 0 },
@@ -178,51 +173,47 @@ mod tests {
 
     #[test]
     fn a_sweep_around_the_head_is_followed_inside_the_reach_and_settles_short_outside() {
-        for version in [Version::Zero, Version::One] {
-            let model = head(version, [90.0; 4], 0.0);
-            let (origin, face) = model.face(&model.worlds(&model.rest())).unwrap();
-            let reach = NECK + 90f32.to_radians();
-            for degrees in (-170..=170).step_by(10) {
-                let angle = (degrees as f32).to_radians();
-                let wanted = face * Vec3::new(0.0, angle.sin(), angle.cos());
-                let pose = settled(&model, || model.rest(), origin + wanted * 100.0);
-                let ahead = face * Vec3::Z;
-                for eye in [4, 5] {
-                    let looking = points(&model, &pose, eye);
-                    let off = looking.angle_between(ahead);
-                    if angle.abs() <= KNEE * reach {
-                        assert!(looking.angle_between(wanted) < 0.01, "{version:?} at {degrees}°: eye {eye} meets the target");
-                    } else {
-                        assert!(off < reach && off > KNEE * reach - 0.01, "{version:?} at {degrees}°: eye {eye} settles between the knee and the reach, at {}°", off.to_degrees());
-                    }
-                    assert!(degrees == 0 || (looking.dot(face * Vec3::Y) > 0.0) == (degrees > 0), "{version:?} at {degrees}°: toward the target's side");
+        let model = head([90.0; 4], [90.0; 4], 0.0);
+        let (origin, face) = model.face(&model.worlds(&model.rest())).unwrap();
+        let reach = NECK + 90f32.to_radians();
+        for degrees in (-170..=170).step_by(10) {
+            let angle = (degrees as f32).to_radians();
+            let wanted = face * Vec3::new(0.0, angle.sin(), angle.cos());
+            let pose = settled(&model, || model.rest(), origin + wanted * 100.0);
+            let ahead = face * Vec3::Z;
+            for eye in [4, 5] {
+                let looking = points(&model, &pose, eye);
+                let off = looking.angle_between(ahead);
+                if angle.abs() <= KNEE * reach {
+                    assert!(looking.angle_between(wanted) < 0.01, "at {degrees}°: eye {eye} meets the target");
+                } else {
+                    assert!(off < reach && off > KNEE * reach - 0.01, "at {degrees}°: eye {eye} settles between the knee and the reach, at {}°", off.to_degrees());
                 }
-                assert!((points(&model, &pose, 3) - ahead).dot(face * Vec3::X).abs() < 1e-4, "{version:?} at {degrees}°: an upward turn takes no sideways turn");
+                assert!(degrees == 0 || (looking.dot(face * Vec3::Y) > 0.0) == (degrees > 0), "at {degrees}°: toward the target's side");
             }
+            assert!((points(&model, &pose, 3) - ahead).dot(face * Vec3::X).abs() < 1e-4, "at {degrees}°: an upward turn takes no sideways turn");
         }
     }
 
     #[test]
     fn the_eye_bones_turn_left_and_up_and_the_neck_shares_the_head_turn() {
-        for version in [Version::Zero, Version::One] {
-            let model = head(version, [90.0; 4], 0.0);
-            let (origin, face) = model.face(&model.worlds(&model.rest())).unwrap();
-            let wanted = face * toward(0.3, 0.2);
-            let pose = settled(&model, || model.rest(), origin + wanted * 100.0);
-            let (head_turn, _) = split(toward(0.3, 0.2), model.eye_reach());
-            let (worlds, rest) = (model.worlds(&pose), model.worlds(&model.rest()));
-            let angle = |at: usize| (rotation(&worlds[at]) * rotation(&rest[at]).inverse()).to_axis_angle().1;
-            let whole = head_turn.to_axis_angle().1;
-            assert!((angle(2) - whole / 2.0).abs() < 1e-3 && (angle(3) - whole).abs() < 1e-3, "{version:?}: the neck takes half, the head the whole: {} {}", angle(2), angle(3));
-            for eye in [4, 5] {
-                assert!(points(&model, &pose, eye).angle_between(wanted) < 1e-3, "{version:?}: eye {eye} meets the target");
-            }
+        let model = head([90.0; 4], [90.0; 4], 0.0);
+        let (origin, face) = model.face(&model.worlds(&model.rest())).unwrap();
+        let wanted = face * toward(0.3, 0.2);
+        let pose = settled(&model, || model.rest(), origin + wanted * 100.0);
+        let (head_turn, _) = split(toward(0.3, 0.2), model.eye_reach());
+        let (worlds, rest) = (model.worlds(&pose), model.worlds(&model.rest()));
+        let angle = |at: usize| (rotation(&worlds[at]) * rotation(&rest[at]).inverse()).to_axis_angle().1;
+        let whole = head_turn.to_axis_angle().1;
+        assert!((angle(2) - whole / 2.0).abs() < 1e-3 && (angle(3) - whole).abs() < 1e-3, "the neck takes half, the head the whole: {} {}", angle(2), angle(3));
+        for eye in [4, 5] {
+            assert!(points(&model, &pose, eye).angle_between(wanted) < 1e-3, "eye {eye} meets the target");
         }
     }
 
     #[test]
     fn each_eye_turns_on_its_own_map() {
-        let model = head(Version::One, [10.0, 30.0, 20.0, 40.0], 0.0);
+        let model = head([10.0, 30.0, 20.0, 40.0], [90.0; 4], 0.0);
         let turned = |yaw: f32, pitch: f32, eye: usize| {
             let mut pose = model.rest();
             model.turn_eyes(&mut pose, yaw, pitch);
@@ -235,18 +226,25 @@ mod tests {
         assert!(close(turned(-45.0, -45.0, 4), (-5.0, -10.0)), "rightward and down, half of each map at half the range: {:?}", turned(-45.0, -45.0, 4));
         assert!(close(turned(0.0, 120.0, 5), (0.0, 40.0)), "up to the up limit: {:?}", turned(0.0, 120.0, 5));
         assert!(close(turned(0.0, -120.0, 5), (0.0, -20.0)), "down to the down limit: {:?}", turned(0.0, -120.0, 5));
+        let model = head([10.0, 30.0, 20.0, 40.0], [50.0, 100.0, 80.0, 20.0], 0.0);
+        let mut pose = model.rest();
+        model.turn_eyes(&mut pose, 50.0, 0.0);
+        let sideways = [4, 5].map(|eye| points(&model, &pose, eye)).map(|points| points.x.atan2(points.z).to_degrees());
+        assert!((sideways[0] - 15.0).abs() < 0.05 && (sideways[1] - 10.0).abs() < 0.05, "each over its own range: {sideways:?}");
     }
 
     #[test]
     fn the_eyes_reach_their_maps_range_and_eyes_that_cannot_move_reach_nothing() {
-        let model = head(Version::One, [10.0, 30.0, 20.0, 40.0], 0.0);
+        let model = head([10.0, 30.0, 20.0, 40.0], [90.0; 4], 0.0);
         assert_eq!(model.eye_reach(), [90f32.to_radians(); 3], "the eyes follow a gaze over the range their maps take");
-        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "head": { "node": 0 } } }, "lookAt": { "type": "bone" } } }));
+        assert_eq!(head([10.0; 4], [50.0, 45.0, 60.0, 70.0], 0.0).eye_reach(), [45.0, 70.0, 60.0].map(f32::to_radians));
+        let mut builder = Builder::figure(serde_json::json!({ "head": { "node": 0 } }));
+        builder.given("lookAt", serde_json::json!({ "type": "bone" }));
         let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
         assert_eq!(Model::parse(&builder.glb()).unwrap().eye_reach(), [0.0; 3], "no eye bones");
-        let mut builder = Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": { "head": { "node": 0 }, "leftEye": { "node": 0 } } } } }));
+        let mut builder = Builder::figure(serde_json::json!({ "head": { "node": 0 }, "leftEye": { "node": 0 } }));
         let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
         builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
@@ -255,41 +253,36 @@ mod tests {
 
     #[test]
     fn the_eyes_look_from_the_offset_in_the_head_bone_frame() {
-        for version in [Version::Zero, Version::One] {
-            let model = head(version, [90.0; 4], 0.1);
-            let worlds = model.worlds(&model.rest());
-            let (origin, _) = model.face(&worlds).unwrap();
-            let ahead = if version == Version::Zero { -0.1 } else { 0.1 };
-            let expected = worlds[3].transform_point3(Vec3::new(0.0, 0.05, ahead));
-            assert!(origin.abs_diff_eq(expected, 1e-5), "{version:?}: {origin} vs {expected}");
-        }
+        let model = head([90.0; 4], [90.0; 4], 0.1);
+        let worlds = model.worlds(&model.rest());
+        let (origin, _) = model.face(&worlds).unwrap();
+        let expected = worlds[3].transform_point3(Vec3::new(0.0, 0.05, 0.1));
+        assert!(origin.abs_diff_eq(expected, 1e-5), "{origin} vs {expected}");
     }
 
     #[test]
     fn a_head_the_pose_tilts_looks_up_by_tipping_back_and_its_eyes_meet_the_target() {
-        for version in [Version::Zero, Version::One] {
-            let model = head(version, [90.0; 4], 0.0);
-            let tilted = || {
-                let mut pose = model.rest();
-                model.turn_head(&mut pose, &model.worlds(&model.rest()), Quat::from_rotation_z(0.4));
-                pose
-            };
-            let tilted_worlds = model.worlds(&tilted());
-            let (origin, face) = model.face(&tilted_worlds).unwrap();
-            let ahead = face * Vec3::Z;
-            let wanted = (ahead + Vec3::Y * 1.2).normalize();
-            let pose = settled(&model, tilted, origin + wanted * 100.0);
-            let (axis, angle) = (rotation(&model.worlds(&pose)[3]) * rotation(&tilted_worlds[3]).inverse()).to_axis_angle();
-            assert!(angle > 0.3 && axis.dot(ahead.cross(Vec3::Y).normalize()).abs() > 0.999, "{version:?}: tips back about the level side axis: {axis} {angle}");
-            for eye in [4, 5] {
-                assert!(points(&model, &pose, eye).angle_between(wanted) < 1e-3, "{version:?}: eye {eye} meets the target");
-            }
+        let model = head([90.0; 4], [90.0; 4], 0.0);
+        let tilted = || {
+            let mut pose = model.rest();
+            model.turn_head(&mut pose, &model.worlds(&model.rest()), Quat::from_rotation_z(0.4));
+            pose
+        };
+        let tilted_worlds = model.worlds(&tilted());
+        let (origin, face) = model.face(&tilted_worlds).unwrap();
+        let ahead = face * Vec3::Z;
+        let wanted = (ahead + Vec3::Y * 1.2).normalize();
+        let pose = settled(&model, tilted, origin + wanted * 100.0);
+        let (axis, angle) = (rotation(&model.worlds(&pose)[3]) * rotation(&tilted_worlds[3]).inverse()).to_axis_angle();
+        assert!(angle > 0.3 && axis.dot(ahead.cross(Vec3::Y).normalize()).abs() > 0.999, "tips back about the level side axis: {axis} {angle}");
+        for eye in [4, 5] {
+            assert!(points(&model, &pose, eye).angle_between(wanted) < 1e-3, "eye {eye} meets the target");
         }
     }
 
     #[test]
     fn the_gaze_eases_in_and_then_holds_while_the_motion_sways_the_head() {
-        let model = head(Version::One, [90.0; 4], 0.0);
+        let model = head([90.0; 4], [90.0; 4], 0.0);
         let (origin, face) = model.face(&model.worlds(&model.rest())).unwrap();
         let wanted = face * toward(0.0, 0.5);
         let target = origin + wanted * 100.0;

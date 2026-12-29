@@ -319,14 +319,6 @@ impl Style {
         live_component(&mut self.record, bound).is_some()
     }
 
-    pub fn holds(&mut self, bound: &str, value: f32) -> bool {
-        match live_component(&mut self.record, bound) {
-            Some(Component::Float(held)) => (*held - value).abs() < 1e-4,
-            Some(Component::Int(held)) => *held == value.round() as i32,
-            None => false,
-        }
-    }
-
     /// Sets the property a clip names as `bound`; says whether that moved it.
     pub fn set(&mut self, bound: &str, value: f32) -> bool {
         let moved = set(&mut self.record, bound, value);

@@ -133,8 +133,7 @@ struct Fetched {
 }
 
 /// Fetches appearance `id` from the catalog the server serves now: one read when the host started names the files of that moment, so a republish since would be refused or worn stale.
-/// An appearance the catalog serves an exporter file for is worn from it; any other from its `.vrm`, through the core's VRM importer. Either
-/// is moved by the core's evaluator.
+/// An appearance the catalog serves an exporter file for is worn from it; any other from its `.vrm`.
 /// Refuses a figure whose arm spread is missing, or was measured on another body or against other clips than the server plays now.
 fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let avatar = relay.catalog()?.avatars.into_iter().find(|avatar| avatar.id == id).ok_or_else(|| format!("appearance {id} is not in the catalog"))?;
@@ -142,9 +141,6 @@ fn fetch(relay: &mut Relay, id: &str) -> Result<Fetched, String> {
     let bytes = relay.figure(&avatar).map_err(|error| format!("{label}: {error}"))?;
     let (model, core) = Model::worn(&bytes).map_err(|error| format!("{label}: {error}"))?;
     drop(bytes);
-    if avatar.exporter.is_some() && model.imported {
-        return Err(format!("{label}: a VRM file, not an {} exporter file", vrm::EXPORTER));
-    }
     let core = core.ok_or_else(|| format!("{label}: no figure the core's evaluator moves"))?;
     let (clips, measured, _) = served(relay, &model)?;
     let spread = model.arms.as_ref().map_err(|why| format!("{label}: {why}"))?;
@@ -904,6 +900,12 @@ fn run() -> Result<(), String> {
     if args.get(1).is_some_and(|mode| mode == "reference") {
         return dress::reference(&args[2..]);
     }
+    if let [_, mode, file] = &args[..] {
+        if mode == "model" {
+            println!("{}", vrm::modelled(&std::fs::read(file).map_err(|error| format!("{file}: {error}"))?)?);
+            return Ok(());
+        }
+    }
     if let [_, mode, recording] = &args[..] {
         if mode == "replay" {
             return replay(&state, recording);
@@ -1168,14 +1170,14 @@ pub mod tests {
     }
 
     #[test]
-    fn an_appearance_the_catalog_serves_an_exporter_file_for_is_worn_from_it_and_any_other_from_its_vrm_through_the_importer() {
+    fn an_appearance_the_catalog_serves_an_exporter_file_for_is_worn_from_it_and_any_other_from_its_vrm() {
         let served = vrm::arms::clips_digest([(motion::WALK, vrm::arms::walk_source().as_str())]);
         let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
         let cache = std::env::temp_dir().join(format!("voice-vr-worn-exporter-{}", std::process::id()));
         let mut relay = serving_exporter(&cache, &figure, &vrm::arms::measured(&vrm::tests::exporter_fixture(), 0.1, &served));
-        let worn = ["a", "b"].map(|id| fetch(&mut relay, id).map(|fetched| (fetched.exporter, fetched.model.has_faces())));
+        let worn = ["a", "b"].map(|id| fetch(&mut relay, id).map(|fetched| (fetched.exporter, fetched.model.controls.is_some())));
         std::fs::remove_dir_all(&cache).ok();
-        assert_eq!(worn, [Ok((true, false)), Ok((false, true))], "the exporter file for the one it is served for, the .vrm through the core's importer for the other");
+        assert_eq!(worn, [Ok((true, true)), Ok((false, false))], "the exporter file for the one it is served for, the .vrm for the other");
     }
 
     #[test]
@@ -1185,7 +1187,7 @@ pub mod tests {
         let figure = vrm::arms::measured(include_bytes!("../golden/figure.vrm"), 0.1, &served);
         let measured = vrm::arms::measured(&exporter, 0.1, &served);
         let tampered = vrm::arms::rewritten(&measured, |json| json["extensions"][vrm::EXPORTER]["parameters"][0]["default"] = serde_json::json!({ "bool": true }));
-        for (bytes, refusal) in [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body"), (figure.clone(), "a VRM file")] {
+        for (bytes, refusal) in [(exporter.clone(), "publish-avatar"), (vrm::arms::measured(&exporter, 0.1, "other clips"), "other clips"), (tampered, "another body")] {
             let cache = std::env::temp_dir().join(format!("voice-vr-exporter-spread-{}-{refusal}", std::process::id()));
             let fetched = fetch(&mut serving_exporter(&cache, &figure, &bytes), "a");
             std::fs::remove_dir_all(&cache).ok();

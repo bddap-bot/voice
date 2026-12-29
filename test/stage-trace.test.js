@@ -113,9 +113,9 @@ test('a failing stage marks itself and its trace with the error and rethrows it'
   const sent = [];
   await assert.rejects(traceStages((span) => sent.push(span), 'avatar-load', {}, async (stage) => {
     await stage('bytes', () => 'ok');
-    await stage('parse', () => { throw new Error(`file is not a VRM puppet${' '.repeat(300)}`); });
+    await stage('parse', () => { throw new Error(`file is not a puppet${' '.repeat(300)}`); });
     await stage('fit', () => {});
-  }), /file is not a VRM puppet/);
-  const message = `file is not a VRM puppet${' '.repeat(232)}`;
+  }), /file is not a puppet/);
+  const message = `file is not a puppet${' '.repeat(236)}`;
   assert.deepEqual(sent.map((span) => [span.name, span.status]), [['bytes', undefined], ['parse', { code: 2, message }], ['avatar-load', { code: 2, message }]]);
 });

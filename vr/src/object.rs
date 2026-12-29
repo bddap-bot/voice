@@ -654,7 +654,7 @@ pub mod tests {
 
     /// `declared` adds to the program's extension object.
     fn built_with(side: f32, nodes: serde_json::Value, program: Option<(&str, f32)>, spreads: bool, declared: serde_json::Value) -> Vec<u8> {
-        let mut builder = Builder::new(serde_json::json!({}));
+        let mut builder = Builder::plain();
         let h = side / 2.0;
         let mut positions = Vec::new();
         let mut normals = Vec::new();
@@ -814,7 +814,7 @@ pub mod tests {
     fn a_file_that_is_not_a_bounded_gltf_scene_is_refused_off_the_render_thread() {
         let gpu = Rc::new(Gpu::new(None).unwrap());
         let now = Instant::now();
-        for (bytes, expected) in [(b"not a model".to_vec(), "glTF"), (Builder::new(serde_json::json!({})).glb(), "no mesh")] {
+        for (bytes, expected) in [(b"not a model".to_vec(), "glTF"), (Builder::plain().glb(), "no mesh")] {
             let mut shelf = Shelf::default();
             shelf.show(|_| Object::spawn(Handoff::new(counted()), gpu.clone(), bytes, UNBUDGETED, now));
             let deadline = Instant::now() + HANG;
@@ -1176,7 +1176,7 @@ pub mod tests {
     #[test]
     fn a_file_whose_size_is_claimed_rather_than_carried_is_refused_before_it_is_allocated() {
         let refused = |nodes: serde_json::Value, edit: &dyn Fn(&mut Builder)| {
-            let mut builder = Builder::new(serde_json::json!({}));
+            let mut builder = Builder::plain();
             let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
             builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position } }] }]));
             builder.set("nodes", nodes);

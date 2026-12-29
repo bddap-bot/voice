@@ -75,7 +75,8 @@ fn vertex(input: Vertex) -> Varying {
         let sampled = textureSampleLevel(outline_width_texture, texture_sampler, input.uv, 0.0);
         var width = (*material).outline_width * select(sampled.g, sampled.a, (*material).outline_layered > 0.5);
         if (*material).outline_screen > 0.5 {
-            width *= (frame.eyes[drawn_eye()].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[drawn_eye()].focal);
+            // A share of the view's height, which clip space holds as two.
+            width *= 2.0 * (frame.eyes[drawn_eye()].view_projection * vec4<f32>(position, 1.0)).w / abs(frame.eyes[drawn_eye()].focal);
         } else {
             let hull = drawn_look.hull;
             let far = distance(frame.eyes[drawn_eye()].camera, position) / frame.outline_scale;

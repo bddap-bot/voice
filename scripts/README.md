@@ -33,6 +33,6 @@
 
 ## Figures
 
-1. Pack a new `.vrm`: `nix-shell -p python3 imagemagick libwebp oxipng --run 'python3 scripts/pack-puppets.py model.vrm'`. It rewrites the file in place and refuses a figure whose arms do not rest in a T-pose, which the motions assume.
+1. Pack a new `.vrm`: `python3 vrm-pack/pack.py model.vrm`, in an [Avatar Workshop](https://github.com/bddap-bot/avatar-workshop) checkout, whose README names what it runs with. It rewrites the file in place and refuses a figure whose arms do not rest in a T-pose, which the motions assume.
 2. Install it: `python3 scripts/publish-avatar.py model.vrm catalog/model.vrm --converter <checkout>`, the checkout of the repository that converted the file. The script's opening text gives its checks and overrides. Never copy a file into the catalog by hand: the overlay refuses a figure whose arm spread this script has not measured.
-3. For a VRChat avatar, also install the `.glb` that [Avatar Workshop](https://github.com/bddap-bot/avatar-workshop)'s Unity exporter wrote: `python3 scripts/publish-avatar.py avatar.glb catalog/model.glb --core <Avatar Workshop checkout>`. The clients wear it in place of the `.vrm`.
+3. For a VRChat avatar, also install the `.glb` that Avatar Workshop's Unity exporter wrote: `python3 scripts/publish-avatar.py avatar.glb catalog/model.glb --core <Avatar Workshop checkout>`. The clients wear it in place of the `.vrm`.

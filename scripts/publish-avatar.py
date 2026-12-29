@@ -3,11 +3,11 @@
 usage: publish-avatar.py NEW.vrm CATALOG.vrm [--converter DIR] [--drop PREFIX ...] [--unlanded] [--rollback] [--clips DIR] [--out PATH]
        publish-avatar.py NEW.glb CATALOG.glb [--core DIR] [--drop PREFIX ...] [--clips DIR] [--out PATH]
 
-Every node, image, morph target, material, spring joint, collider a spring collides with, VRM expression and avatar
-expression part (parameter, layer, menu control, material target, curve, shown node, switched spring or collider,
-mask) the catalog file carries must survive into the new one, or match a --drop prefix naming it as an intended
-removal. The installed file carries VOICE_arms, the arm spread `voice-vr arms` (the binary $VOICE_VR names, else
-voice-vr on PATH) measures on the body it installs against the clips the server plays; the overlay refuses a figure
+Every node, image, morph target, material, spring joint, collider a spring collides with, clip and avatar expression
+part (parameter, layer, menu control, material target, curve, shown node, switched spring or collider, mask) the catalog
+file carries, as `voice-vr model` reads both, must survive into the new one, or match a --drop prefix naming it as an
+intended removal. The installed file carries VOICE_arms, the arm spread `voice-vr arms` (the binary $VOICE_VR names,
+else voice-vr on PATH) measures on the body it installs against the clips the server plays; the overlay refuses a figure
 without it.
 The replaced file stays beside the catalog in .previous/, unless NEW is CATALOG: republishing a file in place re-measures it.
 Otherwise NEW must name in its asset extras the clean converter commit that wrote it, one origin/main of DIR, the
@@ -43,6 +43,13 @@ def namer(doc):
     return lambda index: nodes[index].get('name', str(index)) if isinstance(index, int) and 0 <= index < len(nodes) else str(index)
 
 
+def chain(nodes, bone):
+    reached = [bone['root']]
+    for joint in reached:
+        reached += [c for c in nodes[joint].get('children', []) if c not in bone['ignoreTransforms']]
+    return reached
+
+
 def inventory(doc):
     nodes = doc.get('nodes', [])
     name = namer(doc)
@@ -58,16 +65,16 @@ def inventory(doc):
         names = mesh.get('extras', {}).get('targetNames') or [str(i) for i in range(max((len(p.get('targets', [])) for p in mesh['primitives']), default=0))]
         out.update(f"morph:{n.get('name', '')}:{t}" for t in names)
     extensions = doc.get('extensions', {})
-    springs = extensions.get('VRMC_springBone', {})
-    out.update('spring-joint:' + name(j['node']) for s in springs.get('springs', []) for j in s['joints'])
-    colliders = springs.get('colliders', [])
-    groups = springs.get('colliderGroups', [])
+    model = extensions.get('AW_avatar', {})
+    colliders = model.get('colliders', [])
     out.update('collider:' + name(c['node']) for c in colliders)
-    out.update(f"spring-collider:{name(s['joints'][0]['node'])}:{name(colliders[c]['node'])}"
-               for s in springs.get('springs', []) if s.get('joints')
-               for g in s.get('colliderGroups', []) for c in groups[g].get('colliders', []))
-    for group, entries in extensions.get('VRMC_vrm', {}).get('expressions', {}).items():
-        out.update(f'vrm-expression:{group}:{e}' for e in entries)
+    for bone in model.get('physbones', []):
+        out.update('spring-joint:' + name(j) for j in chain(nodes, bone))
+        out.update(f"spring-collider:{name(bone['root'])}:{name(colliders[c]['node'])}" for c in bone.get('colliders', []))
+    out.update('clip:' + c['name'] for c in model.get('clips', []))
+    worn = model.get('descriptor', {})
+    out['blink'] += worn.get('eyes', {}).get('eyelids', {}).get('blink') is not None
+    out.update(f'viseme:{i}' for i, clip in enumerate(worn.get('lipSync', {}).get('visemes', [])) if clip is not None)
     x = extensions.get('VRCHAT_expressions')
     if not x:
         return out
@@ -111,12 +118,20 @@ LAYERS = {'hueMask': 'hueMask', 'colorAtlas': 'untinted', 'untinted': 'untinted'
 ARMS = 'VOICE_arms'
 
 
-def measure(name, data, clips=None):
+def voice_vr(mode, name, data, *flags):
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / name
         path.write_bytes(data)
-        run = subprocess.run([os.environ.get('VOICE_VR', 'voice-vr'), 'arms', *(['--clips', str(clips)] if clips else []), str(path)], check=True, stdout=subprocess.PIPE, text=True)
+        run = subprocess.run([os.environ.get('VOICE_VR', 'voice-vr'), mode, *flags, str(path)], check=True, stdout=subprocess.PIPE, text=True)
     return json.loads(run.stdout)
+
+
+def measure(name, data, clips=None):
+    return voice_vr('arms', name, data, *(['--clips', str(clips)] if clips else []))
+
+
+def imported(name, data):
+    return voice_vr('model', name, data)
 
 
 def with_json(data, doc):
@@ -222,7 +237,8 @@ def publish_export(new_path, catalog_path, core=None, drops=(), clips=None, out_
         changed = subprocess.run(['git', '-C', str(core), 'status', '--porcelain', '--untracked-files=all'], stdout=subprocess.PIPE, text=True)
         if git(core, 'fetch', '--quiet', 'origin') or git(core, 'merge-base', '--is-ancestor', 'HEAD', 'origin/main') or changed.returncode or changed.stdout:
             raise SystemExit(f"{core} is not a clean checkout of a commit its origin/main contains; read with landed avatar-core")
-    data = with_spread(Path(new_path).name, Path(new_path).read_bytes(), clips)
+    new = Path(new_path).read_bytes()
+    data = with_spread(Path(new_path).name, new, clips)
     if core is not None:
         with tempfile.TemporaryDirectory() as scratch:
             read = Path(scratch) / 'avatar.glb'
@@ -230,7 +246,7 @@ def publish_export(new_path, catalog_path, core=None, drops=(), clips=None, out_
             why = core_read(read, core)
         if why:
             raise SystemExit(f"{core}'s avatar-core cannot read {new_path}:\n{why}")
-    install(data, catalog, lambda old: lost(exported(document(old)), exported(document(data)), drops), not in_place, out_path)
+    install(data, catalog, lambda old: lost(exported(document(old)), exported(document(data)), drops), new if in_place else None, out_path)
     return hashlib.sha256(data).hexdigest()
 
 
@@ -240,15 +256,18 @@ def with_spread(name, data, clips):
     return with_arms(data, measure(name, data, clips))
 
 
-def install(data, catalog, gone=lambda old: [], keep=True, out_path=None):
-    if catalog.exists():
+def install(data, catalog, gone, republished=None, out_path=None):
+    # `republished` is the catalog file's own bytes where the new file is that one, measured again.
+    if republished is not None:
+        if out_path is None and catalog.read_bytes() != republished:
+            raise SystemExit(f'{catalog} changed while it was measured; run it again')
+    elif catalog.exists():
         missing = gone(catalog.read_bytes())
         if missing:
             raise SystemExit(f'the new file would lose {len(missing)} part(s) {catalog} carries; name intended ones with --drop:\n' + '\n'.join('  ' + k for k in missing))
-        if keep:
-            previous = catalog.parent / '.previous'
-            previous.mkdir(exist_ok=True)
-            shutil.copy2(catalog, previous / catalog.name)
+        previous = catalog.parent / '.previous'
+        previous.mkdir(exist_ok=True)
+        shutil.copy2(catalog, previous / catalog.name)
     target = Path(out_path) if out_path else catalog
     with tempfile.NamedTemporaryFile(dir=target.parent, prefix='.' + target.name, delete=False) as out:
         out.write(data)
@@ -257,13 +276,13 @@ def install(data, catalog, gone=lambda old: [], keep=True, out_path=None):
 
 
 def publish(new_path, catalog_path, repo=None, drops=(), unlanded_ok=False, rollback_ok=False, clips=None, out_path=None):
-    data = Path(new_path).read_bytes()
+    new = Path(new_path).read_bytes()
     catalog = Path(catalog_path)
     in_place = catalog.exists() and catalog.samefile(new_path)
     if not in_place:
         provenance(new_path, catalog, repo, unlanded_ok, rollback_ok)
-    data = with_spread(Path(new_path).name, data, clips)
-    install(data, catalog, lambda old: lost(inventory(document(old)), inventory(document(data)), drops), not in_place, out_path)
+    data = with_spread(Path(new_path).name, new, clips)
+    install(data, catalog, lambda old: lost(inventory(imported(catalog.name, old)), inventory(imported(catalog.name, data)), drops), new if in_place else None, out_path)
     return hashlib.sha256(data).hexdigest()
 
 

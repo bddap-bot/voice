@@ -1329,7 +1329,7 @@ mod tests {
     use glam::{Quat, Vec4};
     use crate::vrm::look::{Brdf, BrdfForm, Coat, ColorBlend, CubeMap, Decal, Dissolve, Emission, Hue, LilRim, Lighting, Look, Map, Matcap, Multilayer, Rim, Shadow, Theme};
     use crate::vrm::material_records::MapImage;
-    use crate::vrm::tests::{figure, Version};
+    use crate::vrm::tests::figure;
     use crate::vrm::Image;
     use avatar_core::model::BlendFactor;
     use serde_json::Value;
@@ -1367,8 +1367,8 @@ mod tests {
         renderer.read().unwrap()
     }
 
-    fn rendered(version: Version, eyes: [Vec3; 2]) -> (Vec<u8>, u32) {
-        let model = Model::parse(&figure(version)).unwrap();
+    fn rendered(eyes: [Vec3; 2]) -> (Vec<u8>, u32) {
+        let model = Model::parse(&figure()).unwrap();
         (draw(&model, &model.rest(), [64, 64], eyes.map(|eye| eye_projection(eye, 0.2, 0.2)), Vec3::ZERO), 128)
     }
 
@@ -1383,21 +1383,19 @@ mod tests {
 
     #[test]
     fn both_eyes_draw_the_textured_figure_on_a_clear_background() {
-        for version in [Version::Zero, Version::One] {
-            let (pixels, row) = rendered(version, [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)]);
-            for eye in 0..2 {
-                assert_eq!(pixel(&pixels, row, eye * 64, 0), [0; 4], "the background stays transparent");
-                assert_eq!(pixel(&pixels, row, eye * 64 + 63, 63), [0; 4]);
-                let middle = pixel(&pixels, row, eye * 64 + 32, 40);
-                assert_eq!(middle[3], 255, "eye {eye}: the opaque cutout figure covers the middle ({version:?})");
-                assert!(middle[0] > 0 || middle[1] > 0 || middle[2] > 0);
-            }
+        let (pixels, row) = rendered([Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)]);
+        for eye in 0..2 {
+            assert_eq!(pixel(&pixels, row, eye * 64, 0), [0; 4], "the background stays transparent");
+            assert_eq!(pixel(&pixels, row, eye * 64 + 63, 63), [0; 4]);
+            let middle = pixel(&pixels, row, eye * 64 + 32, 40);
+            assert_eq!(middle[3], 255, "eye {eye}: the opaque cutout figure covers the middle");
+            assert!(middle[0] > 0 || middle[1] > 0 || middle[2] > 0);
         }
     }
 
     #[test]
     fn a_target_drawing_again_what_it_drew_before_shows_this_frames_view() {
-        let model = Model::parse(&figure(Version::One)).unwrap();
+        let model = Model::parse(&figure()).unwrap();
         let pose = model.rest();
         let eyes = [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)].map(|eye| eye_projection(eye, 0.2, 0.2));
         let aside = Mat4::from_translation(Vec3::new(0.05, 0.02, 0.0));
@@ -1423,7 +1421,7 @@ mod tests {
 
     #[test]
     fn a_growing_window_draws_as_densely_as_the_display_shows_past_its_made_size_and_returns_to_it() {
-        let model = Model::parse(&figure(Version::One)).unwrap();
+        let model = Model::parse(&figure()).unwrap();
         let mut skinned = model.skinned().unwrap();
         let pose = model.rest();
         let changed = skinned.morph(&pose.weights);
@@ -1602,7 +1600,7 @@ mod tests {
         gpu.density = 500.0;
         let renderer = Renderer::for_window(Rc::new(gpu), 0.4, 1.0).unwrap();
         assert_eq!((renderer.eye, renderer.texels(0.4, 0.5)), ([eye_texels(500.0, 0.4, NEAREST); 2], 400));
-        let model = Model::parse(&figure(Version::One)).unwrap();
+        let model = Model::parse(&figure()).unwrap();
         let mut skinned = model.skinned().unwrap();
         let changed = skinned.morph(&model.rest().weights);
         let fit = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT);
@@ -1702,7 +1700,7 @@ mod tests {
         }
 
         fn pixels(&self, view: &View) -> Vec<u8> {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let corners = |left: f32| [[left, 0.0], [left + 1.0, 0.0], [left + 1.0, 1.0], [left, 1.0]];
             let back = view.turn.inverse();
             let position = builder.accessor("VEC3", &[-1.0, 0.0].iter().flat_map(|&left| corners(left)).flat_map(|[x, y]| (back * Vec3::new(x, y, 0.0)).to_array()).collect::<Vec<_>>());
@@ -1859,7 +1857,7 @@ mod tests {
     #[test]
     fn what_a_decal_cuts_from_an_alpha_tested_surface_shows_what_is_behind_it() {
         let seen = |cuts: u32| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
             let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(4));
             let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
@@ -2976,7 +2974,7 @@ mod tests {
     #[test]
     fn a_material_draws_its_alpha_with_its_alpha_added() {
         let drawn = |(alpha, cutoff): (Alpha, f32), alpha_add: f32| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", &[-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.5, 1.0, 0.0, -0.5, 1.0, 0.0]);
             let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(4));
             let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
@@ -3201,7 +3199,7 @@ mod tests {
 
     #[test]
     fn a_cube_of_another_size_is_refused_at_upload() {
-        let mut model = Model::parse(&figure(Version::One)).unwrap();
+        let mut model = Model::parse(&figure()).unwrap();
         model.looks.cubes = vec![Image { width: 2, height: 2, rgba: vec![0; 16] }];
         let renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [16, 16], 1.0).unwrap();
         assert!(renderer.appearance(&model, &model.skinned().unwrap()).is_err());
@@ -3209,7 +3207,7 @@ mod tests {
 
     #[test]
     fn a_material_is_drawn_baked_only_while_its_numbers_are_the_baked_ones() {
-        let model = Model::parse(&figure(Version::One)).unwrap();
+        let model = Model::parse(&figure()).unwrap();
         let mut skinned = model.skinned().unwrap();
         let changed = skinned.morph(&model.rest().weights);
         let (worlds, placement) = crate::vrm::Fit::new(&model, &skinned, crate::HEIGHT).stand(&model, &mut model.rest(), crate::FLOOR);
@@ -3377,7 +3375,7 @@ mod tests {
     #[test]
     fn blended_renderers_of_a_queue_draw_from_the_farthest() {
         let over = |[first, second]: [f32; 2], queues: [i32; 2]| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
             let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(4));
             let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
@@ -3399,7 +3397,7 @@ mod tests {
 
     #[test]
     fn the_texture_reaches_the_screen_unmixed() {
-        let (pixels, row) = rendered(Version::One, [Vec3::new(0.0, 0.0, 0.4); 2]);
+        let (pixels, row) = rendered([Vec3::new(0.0, 0.0, 0.4); 2]);
         let column = covered_columns(&pixels, row, 0, 58);
         let lower_left = pixel(&pixels, row, column[0] + 2, 58);
         let lower_right = pixel(&pixels, row, column[column.len() / 2 + 2], 58);
@@ -3412,7 +3410,7 @@ mod tests {
     fn a_screen_outline_keeps_its_width_when_the_lit_frame_turns_from_the_window() {
         let corners = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
         let outlined = |factor: f32, space: Mat4| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", corners.as_flattened());
             let normal = builder.accessor("VEC3", corners.as_flattened());
             let indices = builder.indices(&[0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]);
@@ -3460,7 +3458,7 @@ mod tests {
             (look(billboard, 0.5), None, plain(Blend::Add, [1.0, 0.0, 0.0, 1.0]), at(0.0, 0.5)),
             (look(billboard, 0.5), None, plain(Blend::Multiply, [1.0, 0.0, 0.0, 0.5]), at(-0.4, 0.7)),
         ], vec![mesh]);
-        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({"VRMC_vrm": {"humanoid": {"humanBones": {}}}}));
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
         let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
         let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
         builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
@@ -3505,7 +3503,7 @@ mod tests {
     fn a_layered_outline_takes_its_colour_from_the_layer_lit_flat() {
         let corners = [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]];
         let toned = |texel: [u8; 4], factor: f32, tint: f32, hued: bool, hull: look::Hull| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", corners.as_flattened());
             let normal = builder.accessor("VEC3", corners.as_flattened());
             let indices = builder.indices(&[0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 0, 4, 2, 0, 5, 1, 2, 5, 3, 1, 5, 0, 3, 5]);
@@ -3559,7 +3557,7 @@ mod tests {
     #[test]
     fn a_layered_outline_draws_no_hull_where_the_layer_gives_no_width() {
         let drawn = |share: u8| {
-            let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
             let position = builder.accessor("VEC3", &[-1.0, -1.0, 0.0, 0.0, 1.0, 0.0, 1.0, -1.0, 0.0]);
             let normal = builder.accessor("VEC3", &[0.0, 0.0, -1.0, 0.0, 0.0, -1.0, 0.0, 0.0, -1.0]);
             builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
@@ -3582,11 +3580,11 @@ mod tests {
 
     #[test]
     fn the_two_eyes_see_the_figure_with_parallax() {
-        let (pixels, row) = rendered(Version::One, [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)]);
+        let (pixels, row) = rendered([Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)]);
         let [left, right] = [0, 1].map(|eye| covered_columns(&pixels, row, eye, 58));
         assert!(!left.is_empty() && left.len() == right.len());
         assert_eq!(left, right, "geometry on the window plane has no disparity");
-        let model = Model::parse(&figure(Version::One)).unwrap();
+        let model = Model::parse(&figure()).unwrap();
         let pixels = draw(&model, &model.rest(), [64, 64], [Vec3::new(-0.032, 0.0, 0.4), Vec3::new(0.032, 0.0, 0.4)].map(|eye| eye_projection(eye, 0.2, 0.2)), Vec3::new(0.0, 0.0, 0.05));
         let [left, right] = [0, 1].map(|eye| covered_columns(&pixels, row, eye, 58));
         assert!(left[0] > right[0], "in front of the window the left eye sees it further right: {left:?} {right:?}");
@@ -3594,7 +3592,7 @@ mod tests {
 
     #[test]
     fn a_transparent_surface_that_writes_depth_hides_a_later_one_behind_it() {
-        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
         let quad = |z: f32| [-1.0, 0.0, z, 1.0, 0.0, z, 1.0, 1.0, z, -1.0, 1.0, z];
         let positions: Vec<f32> = quad(0.5).iter().chain(&quad(0.0)).copied().collect();
         let position = builder.accessor("VEC3", &positions);
@@ -3606,7 +3604,7 @@ mod tests {
             { "attributes": { "POSITION": position, "NORMAL": normal }, "indices": near, "material": 0 },
             { "attributes": { "POSITION": position, "NORMAL": normal }, "indices": far, "material": 1 }
         ] }]));
-        let toon = |zwrite: bool, color: [f32; 4]| serde_json::json!({ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": color }, "extensions": { "VRMC_materials_mtoon": { "transparentWithZWrite": zwrite } } });
+        let toon = |zwrite: bool, color: [f32; 4]| crate::vrm::tests::toon(serde_json::json!({ "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": color } }), serde_json::json!({ "transparentWithZWrite": zwrite }));
         builder.set("materials", serde_json::json!([toon(true, [1.0, 0.0, 0.0, 0.5]), toon(false, [0.0, 0.0, 1.0, 0.5])]));
         let model = Model::parse(&builder.glb()).unwrap();
         let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
@@ -3616,7 +3614,7 @@ mod tests {
 
     #[test]
     fn a_plain_puppet_material_is_lit_by_the_key_light() {
-        let mut builder = crate::vrm::tests::Builder::new(serde_json::json!({ "VRMC_vrm": { "humanoid": { "humanBones": {} } } }));
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
         let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]);
         let [toward, away] = [[0.4685, 0.7496, 0.5622], [-0.4685, -0.7496, 0.5622]];
         let normal = builder.accessor("VEC3", &[toward.repeat(4), away.repeat(4)].concat());
@@ -3683,7 +3681,8 @@ mod tests {
         let mut animator = crate::motion::Animator::new([("idle".to_owned(), clip)].into(), Vec::new(), crate::motion::Random::seeded());
         animator.update(golden.time);
         let mut pose = model.pose(&animator.humanoid(&standing, model.rest_hips()));
-        model.express(&mut pose, "blink", 1.0);
+        // The figure's one blendshape shuts its eyes.
+        pose.weights = crate::vrm::Weights::new([[1.0].as_slice()]);
         let eyes = [eye_projection(Vec3::from(golden.eye), golden.quad / 2.0, golden.quad / 2.0), None];
         let pixels = draw_at(model, &pose, [golden.size; 2], eyes, Vec3::ZERO, golden.height, golden.floor);
         left_eye(&pixels, golden.size)

@@ -47,12 +47,15 @@ pub fn body_digest(text: &[u8], json: &Value, binary: &[u8]) -> Result<String, S
     fn parts(text: &str) -> Result<HashMap<String, &RawValue>, String> {
         serde_json::from_str(text).map_err(|error| error.to_string())
     }
-    let top = parts(std::str::from_utf8(text).map_err(|error| error.to_string())?)?;
+    let text = std::str::from_utf8(text).map_err(|error| error.to_string())?;
+    let top = parts(text)?;
     let extensions = top.get("extensions").map_or(Ok(HashMap::new()), |raw| parts(raw.get()))?;
-    let humanoid = |name: &str| -> Result<Option<&RawValue>, String> { extensions.get(name).map_or(Ok(None), |raw| Ok(parts(raw.get())?.get("humanoid").copied())) };
+    let part = |name: &str| top.get(name).map_or("", |raw| raw.get());
+    let humanoid = avatar_core::vrm::humanoid_text(text).map_err(|error| error.to_string())?;
     let mut hasher = Sha256::new();
-    for part in [top.get("nodes").copied(), top.get("skins").copied(), top.get("meshes").copied(), top.get("accessors").copied(), top.get("bufferViews").copied(), humanoid("VRMC_vrm")?, humanoid("VRM")?, extensions.get("VRCHAT_expressions").copied()] {
-        hasher.update(part.map_or("", RawValue::get));
+    let menu = extensions.get("VRCHAT_expressions").map_or("", |raw| raw.get());
+    for part in ["nodes", "skins", "meshes", "accessors", "bufferViews"].map(part).into_iter().chain(humanoid).chain([menu]) {
+        hasher.update(part);
         hasher.update([0]);
     }
     // Hashed only where present, so a figure without it keeps the digest it was measured under.

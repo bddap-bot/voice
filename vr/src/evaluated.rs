@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use avatar_core::contacts::Sender;
 use avatar_core::evaluate::{Evaluator, Input};
-use avatar_core::model::{material_channel, ContactShape, LipSync, SourceFormat};
+use avatar_core::model::{material_channel, ContactShape, ClipIndex, LipSync};
 use avatar_core::physbones::{HandCollider, Toucher, Transform};
 use glam::{Mat4, Quat, Vec3};
 
@@ -55,23 +55,11 @@ impl Targets {
     pub fn new(avatar: &avatar_core::Avatar, evaluator: &Evaluator, styles: Vec<Style>) -> Targets {
         let output = evaluator.output();
         let shapes = output.blendshapes.iter().map(|(node, name, _)| morph_target(avatar, *node as usize, name)).collect();
-        // A clip the importer made of a VRM expression moves the materials the expression names, which hold its value at
-        // rest, and not the others of their renderer.
-        let imported = matches!(avatar.model.source.format, SourceFormat::Vrm0 | SourceFormat::Vrm1);
-        let mut rests: HashMap<(u32, &str), Vec<(&str, f32)>> = HashMap::new();
-        for (node, bound, value) in &output.materials {
-            rests.entry((*node, material_channel(bound).0)).or_default().push((bound, *value));
-        }
         let mut styles: Vec<(usize, Style)> = styles.into_iter().enumerate().collect();
         let mut reached: Vec<Vec<usize>> = output
             .materials
             .iter()
-            .map(|(node, bound, _)| {
-                let rest = &rests[&(*node, material_channel(bound).0)];
-                material_records::slots(avatar, *node).filter(|&material| {
-                    styles.get_mut(material).is_some_and(|(_, style)| style.takes(bound) && (!imported || rest.iter().all(|(bound, value)| style.holds(bound, *value))))
-                }).collect()
-            })
+            .map(|(node, bound, _)| material_records::slots(avatar, *node).filter(|&material| styles.get_mut(material).is_some_and(|(_, style)| style.takes(bound))).collect())
             .collect();
         // Where renderers share a material, the last binding of a property holds it.
         let mut bound_later = std::collections::HashSet::new();
@@ -148,13 +136,59 @@ impl std::ops::DerefMut for Whole {
     }
 }
 
+/// The blendshapes the clip at `clip` holds: mesh, morph target and weight.
+pub fn shapes(avatar: &avatar_core::Avatar, clip: ClipIndex) -> Vec<(usize, usize, f32)> {
+    let curves = avatar.model.clips[clip.0 as usize].curves.iter();
+    curves
+        .filter_map(|curve| {
+            let avatar_core::model::Binding::BlendShape { node, name } = &curve.binding else { return None };
+            let (mesh, target) = morph_target(avatar, node.0 as usize, name)?;
+            Some((mesh, target, curve.curve.evaluate(0.0) / 100.0))
+        })
+        .collect()
+}
+
+/// The share of the way to another of a figure's mouths left after a 60th of a second.
+const SHAPING: f32 = 0.35;
+
+/// The mouths a figure's descriptor has a host ease between: the clip each `Viseme` makes, and by clip its blendshapes
+/// and how far it is made.
+struct Mouths {
+    visemes: [Option<ClipIndex>; 15],
+    made: Vec<(ClipIndex, Vec<(usize, usize, f32)>, f32)>,
+}
+
+impl Mouths {
+    fn new(avatar: &avatar_core::Avatar) -> Mouths {
+        let visemes = match avatar.model.descriptor.lip_sync {
+            LipSync::Expressions { visemes } => visemes,
+            _ => [None; 15],
+        };
+        let clips: std::collections::BTreeSet<u32> = visemes.iter().flatten().map(|clip| clip.0).collect();
+        Mouths { visemes, made: clips.into_iter().map(|clip| (ClipIndex(clip), shapes(avatar, ClipIndex(clip)), 0.0)).collect() }
+    }
+
+    /// Eases toward `viseme`'s mouth made `mouth` of the way, over `delta` seconds, and adds them to `pose`.
+    fn step(&mut self, pose: &mut Pose, mouth: f32, viseme: usize, delta: f32) {
+        let share = 1.0 - SHAPING.powf(60.0 * delta);
+        for (clip, shapes, weight) in &mut self.made {
+            let asked = if self.visemes[viseme] == Some(*clip) { mouth } else { 0.0 };
+            *weight += (asked - *weight) * share;
+            for &(mesh, target, shape) in shapes.iter() {
+                pose.weights[mesh][target] += *weight * shape;
+            }
+        }
+    }
+}
+
 pub struct Evaluated {
     evaluator: Whole,
     pub targets: Targets,
     /// The humanoid bones the overlay poses, parents first.
     posed: Vec<usize>,
-    /// Whether the descriptor shapes the mouth by `Viseme`.
+    /// Whether the core shapes the mouth by `Viseme`.
     lips: bool,
+    mouths: Mouths,
     /// Each viseme's mesh and morph target, in `Viseme`'s order, which the overlay's mouth level scales.
     visemes: Vec<Option<(usize, usize)>>,
     pub tips: Vec<Tip>,
@@ -254,7 +288,7 @@ impl Evaluated {
             })
             .collect();
         let defaults = evaluator.animator().parameters().iter().filter(|parameter| parameter.expression).map(|parameter| (parameter.name.clone(), parameter.value)).collect();
-        Ok(Evaluated { evaluator: Whole(evaluator), targets, posed, lips, visemes, tips, bones, clear: Vec::new(), given: Vec::new(), defaults, strips: swatches(avatar, SWATCHES)?, motion: Motion::default() })
+        Ok(Evaluated { evaluator: Whole(evaluator), targets, posed, lips, mouths: Mouths::new(avatar), visemes, tips, bones, clear: Vec::new(), given: Vec::new(), defaults, strips: swatches(avatar, SWATCHES)?, motion: Motion::default() })
     }
 
     /// Sets every saved expression parameter as `remembered` keeps it, the rest at the file's value.
@@ -328,11 +362,13 @@ impl Evaluated {
             let known = self.evaluator.set_builtin(name, value);
             debug_assert!(known, "{name} is a built-in parameter");
         }
-        self.evaluator.evaluate(&Input { dt: delta, root, poses: &self.given, held: &[], senders: &senders, hands: &colliders, sockets: &[] });
+        // The animator, which moves the eyelids, steps only over some time, and a figure put on is drawn before any passes.
+        self.evaluator.evaluate_clocked(&Input { dt: delta, root, poses: &self.given, held: &[], senders: &senders, hands: &colliders, sockets: &[] }, delta.max(1e-6));
         self.targets.apply(&self.evaluator, pose, hidden);
         if let (true, Some(&Some((mesh, target)))) = (speaking && viseme != 0, self.visemes.get(viseme)) {
             pose.weights[mesh][target] *= mouth.clamp(0.0, 1.0);
         }
+        self.mouths.step(pose, mouth, viseme, delta);
         self.reach(hands, body)
     }
 
@@ -542,6 +578,38 @@ mod tests {
     /// The farthest any tip of `a` lies from the same tip of `b`, in its chain's length.
     fn parted(a: &Evaluated, b: &Evaluated) -> f32 {
         a.tip_places().iter().zip(b.tip_places()).zip(&a.tips).map(|((a, b), tip)| a.distance(b) / tip.length).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn mouths_ease_to_the_level_and_from_one_to_the_next_beside_the_blink() {
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
+        let shape = |index: usize| serde_json::json!({ "morphTargetBinds": [{ "node": 0, "index": index, "weight": 1.0 }] });
+        builder.given("expressions", serde_json::json!({ "preset": { "aa": shape(0), "oh": shape(1), "blink": shape(2) } }));
+        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        let targets: Vec<_> = (0..3).map(|_| serde_json::json!({ "POSITION": position })).collect();
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("scenes", serde_json::json!([{ "nodes": [0] }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "targets": targets }] }]));
+        let (model, live) = worn(&builder.glb());
+        let mut live = live.unwrap();
+        let mut first = model.rest();
+        live.step(&model, &mut first, Mat4::IDENTITY, &[], Inputs { blink: 1.0, ..Inputs::default() }, 0.0, &mut HashSet::new());
+        assert_eq!(first.weights[0][2], 1.0, "shut before any time passes");
+        let mut frame = |viseme: usize, mouth: f32, blink: f32| {
+            let mut pose = model.rest();
+            live.step(&model, &mut pose, Mat4::IDENTITY, &[], Inputs { mouth, viseme, blink, ..Inputs::default() }, 1.0 / 60.0, &mut HashSet::new());
+            [pose.weights[0][0], pose.weights[0][1], pose.weights[0][2]]
+        };
+        let near = |a: [f32; 3], b: [f32; 3]| assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-4), "{a:?}, not {b:?}");
+        near(frame(10, 0.4, 1.0), [0.4 * 0.65, 0.0, 1.0]);
+        for _ in 0..30 {
+            frame(10, 0.4, 0.0);
+        }
+        near(frame(13, 0.4, 0.0), [0.4 * 0.35, 0.4 * 0.65, 0.0]);
+        for _ in 0..30 {
+            frame(13, 0.4, 0.0);
+        }
+        near(frame(13, 0.4, 0.0), [0.0, 0.4, 0.0]);
     }
 
     #[test]

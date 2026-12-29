@@ -31,8 +31,6 @@ pub struct Mover {
     pub fit: Fit,
     pub standing: Humanoid,
     pub gaze: Gaze,
-    /// How far a figure with faces of its own makes each of VRM's mouths.
-    mouths: [(&'static str, f32); 5],
     /// What each hand reached at the last step.
     pub reach: Vec<Reach>,
     pub particles: Particles,
@@ -47,18 +45,13 @@ pub struct Mover {
 /// What a figure plays this frame.
 pub struct Acting<'a> {
     pub humanoid: Humanoid,
-    /// The weight of each face a figure with faces of its own draws, its blink among them.
+    /// The weight of each face it draws, of those its file has.
     pub faces: Vec<(&'a str, f32)>,
-    /// The mouth's level, its `Viseme`, and the eyelids of a figure without faces of its own.
+    /// The mouth's level, its `Viseme`, and the eyelids.
     pub mouth: f32,
     pub viseme: usize,
     pub blink: f32,
 }
-
-/// The share of the way to another of VRM's mouths left after a 60th of a second.
-const SHAPING: f32 = 0.35;
-/// VRM's mouth for each `Viseme`, none where the lips meet the teeth or each other.
-const MOUTHS: [Option<&str>; 15] = [None, None, None, Some("ih"), Some("ih"), Some("ih"), Some("ou"), Some("ee"), Some("ih"), Some("ou"), Some("aa"), Some("ee"), Some("ih"), Some("oh"), Some("ou")];
 
 /// A frame as the page writes it: seconds since the last, the mouth's level, `Viseme`, where the figure looks and what a
 /// touch does to its menu (see `act`).
@@ -107,7 +100,7 @@ impl Mover {
         let fit = Fit::new(&model, &skinned, height);
         let particles = Particles::new(&model.particles, core.evaluator());
         let bends = Bends::new(&model, &skinned, core.evaluator());
-        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), mouths: ["aa", "ih", "ou", "ee", "oh"].map(|name| (name, 0.0)), reach: Vec::new(), particles, bends, changed: Vec::new(), pose: model.rest(), core, model })
+        Ok(Mover { standing: model.standing(), fit, skinned, gaze: Gaze::default(), reach: Vec::new(), particles, bends, changed: Vec::new(), pose: model.rest(), core, model })
     }
 
     /// Lets go of the images once they are uploaded, which a large figure would otherwise hold beside its textures.
@@ -124,9 +117,7 @@ impl Mover {
 
     /// What `animator` has it play, its mouth open by `mouth` in the shape of `viseme`.
     pub fn acting<'a>(&self, animator: &'a Animator, mouth: f32, viseme: usize) -> Acting<'a> {
-        let blink = animator.blink();
-        let faces = animator.faces().chain([("blink", blink)]).collect();
-        Acting { humanoid: animator.humanoid(&self.standing, self.model.rest_hips()), faces, mouth, viseme, blink }
+        Acting { humanoid: animator.humanoid(&self.standing, self.model.rest_hips()), faces: animator.faces().collect(), mouth, viseme, blink: animator.blink() }
     }
 
     /// Steps the figure `elapsed` seconds on. `place` sets the fitted figure in the world by where its feet are, `head`
@@ -145,20 +136,10 @@ impl Mover {
             worlds = self.model.worlds(&pose);
         }
         self.gaze.look(&self.model, &mut pose, &worlds, to_model.transform_point3(head), delta);
-        // A figure with faces of its own draws its mood, blink and mouth from them; another through the descriptor's eyelids and visemes.
-        let faces = self.model.has_faces();
-        let (mouth, blink) = if faces { (0.0, 0.0) } else { (acting.mouth, acting.blink) };
-        let inputs = Inputs { mouth, viseme: acting.viseme, blink, gestures: builtins::hands(&self.model, &pose, aimed.and_then(|aimed| aimed.hand)), elapsed: Some(elapsed) };
+        let inputs = Inputs { mouth: acting.mouth, viseme: acting.viseme, blink: acting.blink, gestures: builtins::hands(&self.model, &pose, aimed.and_then(|aimed| aimed.hand)), elapsed: Some(elapsed) };
         self.reach = self.core.step(&self.model, &mut pose, body, hands, inputs, delta, hidden);
-        if faces {
-            for &(name, weight) in &acting.faces {
-                self.model.express(&mut pose, name, weight);
-            }
-            for (name, weight) in &mut self.mouths {
-                let asked = if MOUTHS[acting.viseme] == Some(*name) { acting.mouth } else { 0.0 };
-                *weight += (asked - *weight) * (1.0 - SHAPING.powf(60.0 * delta));
-                self.model.express(&mut pose, name, *weight);
-            }
+        for &(name, weight) in &acting.faces {
+            self.model.express(&mut pose, name, weight);
         }
         let worlds = self.model.worlds(&pose);
         self.changed = self.bends.morph(&mut self.skinned, &pose.weights, self.core.evaluator(), &worlds);

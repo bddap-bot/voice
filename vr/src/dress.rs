@@ -464,8 +464,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
         let (left_edge, top) = ((side - width) / 2, (side - height) / 2);
         let image = image::RgbImage::from_fn(width, height, |x, y| {
             let at = (((y + top) * side + x + left_edge) * 4) as usize;
-            let cover = picture[at + 3] as f32 / 255.0;
-            image::Rgb([0, 1, 2].map(|channel| (picture[at + channel] as f32 + background[channel] * 255.0 * (1.0 - cover)).round().min(255.0) as u8))
+            image::Rgb(over_backdrop(picture[at..at + 4].try_into().unwrap(), background))
         });
         for name in names {
             let path = out.join(name);
@@ -476,6 +475,13 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     meta["particles"] = serde_json::json!({"systems": drew.len(), "drawn": drawn});
     let path = out.join("tips.tsv");
     std::fs::write(&path, written).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// A texel of premultiplied light over `background`, both encoded in sRGB, laid over it in linear light as Unity blends.
+fn over_backdrop([red, green, blue, cover]: [u8; 4], background: [f32; 3]) -> [u8; 3] {
+    use avatar_core::srgb::{decode, encode};
+    let light = [red, green, blue];
+    [0, 1, 2].map(|channel| (encode(decode(light[channel] as f32 / 255.0) + decode(background[channel]) * (1.0 - cover as f32 / 255.0)).min(1.0) * 255.0).round() as u8)
 }
 
 /// An exporter file replayed through the core: its evaluator fed the recording's script as the core's own `run` feeds it,
@@ -581,6 +587,14 @@ mod tests {
     fn lighting() -> serde_json::Value {
         let flat = |constant: f32| serde_json::json!([0.0, 0.0, 0.0, constant]);
         serde_json::json!({ "light_color": [1, 1, 1], "ambient_sh": { "unity_SHAr": flat(0.1), "unity_SHAg": flat(0.1), "unity_SHAb": flat(0.1), "unity_SHBr": flat(0.0), "unity_SHBg": flat(0.0), "unity_SHBb": flat(0.0), "unity_SHC": [0, 0, 0, 1] }, "environment": "environment.exr", "reflection": { "size": [1, 1], "levels": ["environment.exr"] } })
+    }
+
+    #[test]
+    fn a_see_through_texel_lies_over_the_backdrop_in_linear_light() {
+        assert_eq!(over_backdrop([0, 0, 0, 0], [0.5, 0.25, 0.0]), [128, 64, 0], "nothing drawn leaves the backdrop");
+        assert_eq!(over_backdrop([10, 20, 30, 255], [0.5; 3]), [10, 20, 30], "an opaque texel hides it");
+        // 0.5 is 0.2140 linear; half of it encodes to 0.3625, and with the light of 188, 0.5029 linear, to 0.8023.
+        assert_eq!(over_backdrop([0, 188, 255, 128], [0.5; 3]), [92, 205, 255]);
     }
 
     #[test]

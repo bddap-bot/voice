@@ -11,7 +11,7 @@ const SYSTEM = 0;
 const SLOTS = { [FRAME]: 0, [DRAW]: 1, [MATERIAL]: 2, [LOOK]: 3, [SYSTEM]: 2 };
 const ALIGNED = 256;
 // The figure is blended and resolved in linear light in an image of its own, as the overlay's is, since a canvas blends the
-// sRGB it holds.
+// sRGB it holds and clamps light above 1 at each blend.
 const SHOW = [`#version 300 es
 void main() { gl_Position = vec4(vec2(gl_VertexID & 1, gl_VertexID >> 1) * 4.0 - 1.0, 0.0, 1.0); }`, `#version 300 es
 precision highp float;
@@ -53,9 +53,12 @@ export class Picture {
     this.freeTargets();
     const held = [];
     this.images = { width, height, held };
+    const half = gl.getExtension('EXT_color_buffer_float') || gl.getExtension('EXT_color_buffer_half_float');
+    // A browser may draw half floats and still not multisample them.
+    const light = half && gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)?.[0] >= samples ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     const drawn = this.hold('Framebuffer', held);
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
-    for (const [attachment, format] of [[gl.COLOR_ATTACHMENT0, gl.SRGB8_ALPHA8], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT32F]]) {
+    for (const [attachment, format] of [[gl.COLOR_ATTACHMENT0, light], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT32F]]) {
       const buffer = this.hold('Renderbuffer', held);
       gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
       gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
@@ -64,7 +67,7 @@ export class Picture {
     const image = this.hold('Texture', held);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, image);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.SRGB8_ALPHA8, width, height);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, light, width, height);
     const resolved = this.hold('Framebuffer', held);
     gl.bindFramebuffer(gl.FRAMEBUFFER, resolved);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image, 0);

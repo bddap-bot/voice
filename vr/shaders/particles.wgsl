@@ -29,9 +29,8 @@ struct System {
 const FACING = 1u;
 const TURNED = 2u;
 const STRETCHED = 3u;
-const HORIZONTAL = 4u;
-const VERTICAL = 5u;
-const MESH = 6u;
+const VERTICAL = 4u;
+const MESH = 5u;
 
 struct Corner {
     @location(0) position: vec3<f32>,
@@ -87,8 +86,6 @@ fn vertex(corner: Corner, particle: Instance) -> Varying {
         let across = normalize(cross(along, eye_way));
         let stretch = size.x * system.length_scale + length(velocity) * system.speed_scale;
         world = at + across * flat.x * size.x + along * (flat.y - 0.5) * stretch;
-    } else if system.form == HORIZONTAL {
-        world = at + vec3<f32>(turned.x, 0.0, -turned.y);
     } else if system.form == VERTICAL || system.form == FACING {
         let right = select(vec3<f32>(1.0, 0.0, 0.0), normalize(vec3<f32>(to_eye.z, 0.0, -to_eye.x)), length(to_eye.xz) > 1e-6);
         world = at + right * turned.x + select(cross(eye_way, right), vec3<f32>(0.0, 1.0, 0.0), system.form == VERTICAL) * turned.y;

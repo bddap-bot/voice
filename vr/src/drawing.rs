@@ -186,7 +186,6 @@ pub enum Form {
     /// As the core turns it.
     Turned,
     Stretched,
-    Horizontal,
     Vertical,
     Mesh,
 }
@@ -196,7 +195,7 @@ impl Form {
         match (look.mode, look.alignment) {
             (RenderMode::Mesh, _) => Form::Mesh,
             (RenderMode::Stretch, _) => Form::Stretched,
-            (RenderMode::HorizontalBillboard, _) => Form::Horizontal,
+            (RenderMode::HorizontalBillboard, _) => Form::Turned,
             (RenderMode::VerticalBillboard, _) => Form::Vertical,
             (_, Alignment::View) => Form::View,
             (_, Alignment::Facing) => Form::Facing,
@@ -747,6 +746,14 @@ pub fn particle_systems(particles: &Particles) -> Vec<ShownSystem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_horizontal_billboard_lies_as_the_core_turns_it_whatever_its_alignment() {
+        for alignment in [Alignment::View, Alignment::Facing, Alignment::World, Alignment::Velocity] {
+            let look = ParticleLook { mode: RenderMode::HorizontalBillboard, alignment, pivot: Default::default(), mesh: None, length_scale: 1.0, speed_scale: 0.0, max_size: 0.5 };
+            assert_eq!(Form::of(&look), Form::Turned, "{alignment:?}");
+        }
+    }
 
     #[test]
     fn a_half_float_is_the_nearest_to_its_value() {

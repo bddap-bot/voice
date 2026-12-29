@@ -14,6 +14,8 @@ use crate::vrm::{Cull, Model, Skinned, Vertex};
 use crate::vulkan::{vk_error, Buffer, Device, Gpu};
 
 pub const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
+/// What the figure is blended and resolved in: light above 1 stays so until the finished image is clamped, as under Unity's HDR camera.
+const LIGHT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
 const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
 const RING: usize = 3;
 const NEAR: f32 = 0.01;
@@ -84,7 +86,6 @@ impl Drop for Fence {
 
 struct Target {
     texture: Texture,
-    framebuffer: vk::Framebuffer,
     commands: vk::CommandBuffer,
     fence: Arc<Fence>,
     frame: Buffer,
@@ -151,6 +152,8 @@ pub struct Renderer {
     targets: Vec<Target>,
     depth: Texture,
     samples: Texture,
+    resolved: Texture,
+    framebuffer: vk::Framebuffer,
     pub tailor: Arc<Tailor>,
     baker: Option<Baker>,
     frame_layout: SetLayout,
@@ -759,7 +762,7 @@ impl Renderer {
         let device = &gpu.device;
         let attachments = [
             vk::AttachmentDescription::default()
-                .format(FORMAT)
+                .format(LIGHT)
                 .samples(SAMPLES)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
@@ -773,7 +776,7 @@ impl Renderer {
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
-                .format(FORMAT)
+                .format(LIGHT)
                 .samples(vk::SampleCountFlags::TYPE_1)
                 .load_op(vk::AttachmentLoadOp::DONT_CARE)
                 .store_op(vk::AttachmentStoreOp::STORE)
@@ -784,7 +787,14 @@ impl Renderer {
         let depth_reference = vk::AttachmentReference::default().attachment(1).layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
         let resolve_reference = [vk::AttachmentReference::default().attachment(2).layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)];
         let subpasses = [vk::SubpassDescription::default().pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS).color_attachments(&color_reference).resolve_attachments(&resolve_reference).depth_stencil_attachment(&depth_reference)];
-        let render_pass = unsafe { device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses), None) }.map_err(vk_error("vkCreateRenderPass"))?;
+        let drawing = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let written = vk::AccessFlags::COLOR_ATTACHMENT_WRITE | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        // Every drawing in the ring takes the same images, so each waits for the one before to be drawn and copied out.
+        let dependencies = [
+            vk::SubpassDependency::default().src_subpass(vk::SUBPASS_EXTERNAL).dst_subpass(0).src_stage_mask(drawing | vk::PipelineStageFlags::TRANSFER).src_access_mask(written).dst_stage_mask(drawing).dst_access_mask(written | vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ),
+            vk::SubpassDependency::default().src_subpass(0).dst_subpass(vk::SUBPASS_EXTERNAL).src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT).src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags::TRANSFER).dst_access_mask(vk::AccessFlags::TRANSFER_READ),
+        ];
+        let render_pass = unsafe { device.create_render_pass(&vk::RenderPassCreateInfo::default().attachments(&attachments).subpasses(&subpasses).dependencies(&dependencies), None) }.map_err(vk_error("vkCreateRenderPass"))?;
 
         let both = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
         let binding = |at: u32, kind: vk::DescriptorType, stages: vk::ShaderStageFlags| vk::DescriptorSetLayoutBinding::default().binding(at).descriptor_type(kind).descriptor_count(1).stage_flags(stages);
@@ -845,6 +855,8 @@ impl Renderer {
         let mut renderer = Renderer {
             depth: null_texture(),
             samples: null_texture(),
+            resolved: null_texture(),
+            framebuffer: vk::Framebuffer::null(),
             gpu,
             eye,
             made: eye,
@@ -880,14 +892,17 @@ impl Renderer {
             let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.frame_sets).set_layouts(&[self.frame_layout.layout])) }.map_err(vk_error("vkAllocateDescriptorSets"))?[0];
             let info = [vk::DescriptorBufferInfo::default().buffer(frame.0).range(vk::WHOLE_SIZE)];
             unsafe { device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)], &[]) };
-            self.targets.push(Target { texture: null_texture(), framebuffer: vk::Framebuffer::null(), commands, fence, frame, set, recorded: Vec::new() });
+            self.targets.push(Target { texture: null_texture(), commands, fence, frame, set, recorded: Vec::new() });
         }
         self.remake()
     }
 
     fn attach(&mut self) -> Result<(), String> {
         self.depth = self.attachment(DEPTH, SAMPLES, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::DEPTH)?;
-        self.samples = self.attachment(FORMAT, SAMPLES, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?;
+        self.samples = self.attachment(LIGHT, SAMPLES, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?;
+        self.resolved = self.attachment(LIGHT, vk::SampleCountFlags::TYPE_1, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC, vk::ImageAspectFlags::COLOR)?;
+        let views = [self.samples.view, self.depth.view, self.resolved.view];
+        self.framebuffer = unsafe { self.gpu.device.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.tailor.maker.render_pass).attachments(&views).width(self.eye[0] * 2).height(self.eye[1]).layers(1), None) }.map_err(vk_error("vkCreateFramebuffer"))?;
         Ok(())
     }
 
@@ -896,20 +911,21 @@ impl Renderer {
         let device = &self.gpu.device;
         self.gpu.idle();
         unsafe {
+            device.destroy_framebuffer(std::mem::replace(&mut self.framebuffer, vk::Framebuffer::null()), None);
             for target in &mut self.targets {
                 target.recorded.clear();
-                device.destroy_framebuffer(std::mem::replace(&mut target.framebuffer, vk::Framebuffer::null()), None);
                 destroy(&self.gpu, &std::mem::replace(&mut target.texture, null_texture()));
             }
         }
         destroy(&self.gpu, &std::mem::replace(&mut self.depth, null_texture()));
         destroy(&self.gpu, &std::mem::replace(&mut self.samples, null_texture()));
+        destroy(&self.gpu, &std::mem::replace(&mut self.resolved, null_texture()));
     }
 
     fn remake(&mut self) -> Result<(), String> {
         self.attach()?;
         for at in 0..RING {
-            (self.targets[at].texture, self.targets[at].framebuffer) = self.images()?;
+            self.targets[at].texture = self.attachment(FORMAT, vk::SampleCountFlags::TYPE_1, vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR)?;
         }
         Ok(())
     }
@@ -974,18 +990,6 @@ impl Renderer {
         let range = vk::ImageSubresourceRange::default().aspect_mask(aspect).level_count(1).layer_count(1);
         let view = unsafe { self.gpu.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(range), None) }.map_err(vk_error("vkCreateImageView"))?;
         Ok(Texture { image, memory, view })
-    }
-
-    fn images(&self) -> Result<(Texture, vk::Framebuffer), String> {
-        let texture = self.attachment(FORMAT, vk::SampleCountFlags::TYPE_1, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::SAMPLED, vk::ImageAspectFlags::COLOR)?;
-        let views = [self.samples.view, self.depth.view, texture.view];
-        match unsafe { self.gpu.device.create_framebuffer(&vk::FramebufferCreateInfo::default().render_pass(self.tailor.maker.render_pass).attachments(&views).width(self.eye[0] * 2).height(self.eye[1]).layers(1), None) } {
-            Ok(framebuffer) => Ok((texture, framebuffer)),
-            Err(error) => {
-                destroy(&self.gpu, &texture);
-                Err(vk_error("vkCreateFramebuffer")(error))
-            }
-        }
     }
 
     /// Reads the GPU time of the drawing `target` finished.
@@ -1057,7 +1061,7 @@ impl Renderer {
             }
             device.cmd_begin_render_pass(
                 target.commands,
-                &vk::RenderPassBeginInfo::default().render_pass(self.tailor.maker.render_pass).framebuffer(target.framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: texels * 2, height: texels } }).clear_values(&clear),
+                &vk::RenderPassBeginInfo::default().render_pass(self.tailor.maker.render_pass).framebuffer(self.framebuffer).render_area(vk::Rect2D { offset: vk::Offset2D::default(), extent: vk::Extent2D { width: texels * 2, height: texels } }).clear_values(&clear),
                 vk::SubpassContents::INLINE,
             );
             {
@@ -1092,6 +1096,13 @@ impl Renderer {
                 }
             }
             device.cmd_end_render_pass(target.commands);
+            let turned = |from, to, src, dst| device.cmd_pipeline_barrier(target.commands, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[barrier(target.texture.image, color_range(1), from, to, src, dst)]);
+            turned(vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::AccessFlags::empty(), vk::AccessFlags::TRANSFER_WRITE);
+            let color = vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+            // A blit clamps to what its image holds and encodes to sRGB.
+            let whole = [vk::Offset3D::default(), vk::Offset3D { x: 2 * texels as i32, y: texels as i32, z: 1 }];
+            device.cmd_blit_image(target.commands, self.resolved.image, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, target.texture.image, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[vk::ImageBlit::default().src_subresource(color).src_offsets(whole).dst_subresource(color).dst_offsets(whole)], vk::Filter::NEAREST);
+            turned(vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::TRANSFER_WRITE, vk::AccessFlags::TRANSFER_READ);
             if let Some(pool) = self.timestamps {
                 device.cmd_write_timestamp(target.commands, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * self.next as u32 + 1);
             }
@@ -3438,6 +3449,24 @@ mod tests {
         }
     }
 
+    /// A renderer of 64 texels and a blue figure two metres wide, a metre high, standing on the origin with `particles` to draw.
+    fn behind_particles(particles: crate::vrm::particles::Definition) -> (Renderer, Appearance) {
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
+        let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
+        let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "indices": indices, "material": 0 }] }]));
+        builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.2, 0.9, 1.0], "metallicFactor": 0.0 } }]));
+        let mut model = Model::parse(&builder.glb()).unwrap();
+        model.particles = particles;
+        let skinned = model.skinned().unwrap();
+        let worlds = model.worlds(&model.rest());
+        let renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], 1.0).unwrap();
+        let mut appearance = renderer.appearance(&model, &skinned).unwrap();
+        appearance.update(&skinned, &worlds, Mat4::IDENTITY, &[]);
+        (renderer, appearance)
+    }
+
     #[test]
     fn particle_systems_draw_as_they_look_in_their_blend() {
         use crate::vrm::particles::tests::{plain, still};
@@ -3458,19 +3487,7 @@ mod tests {
             (look(billboard, 0.5), None, plain(Blend::Add, [1.0, 0.0, 0.0, 1.0]), at(0.0, 0.5)),
             (look(billboard, 0.5), None, plain(Blend::Multiply, [1.0, 0.0, 0.0, 0.5]), at(-0.4, 0.7)),
         ], vec![mesh]);
-        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
-        let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
-        let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
-        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
-        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position }, "indices": indices, "material": 0 }] }]));
-        builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [0.2, 0.2, 0.9, 1.0], "metallicFactor": 0.0 } }]));
-        let mut model = Model::parse(&builder.glb()).unwrap();
-        model.particles = definition;
-        let skinned = model.skinned().unwrap();
-        let worlds = model.worlds(&model.rest());
-        let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], 1.0).unwrap();
-        let mut appearance = renderer.appearance(&model, &skinned).unwrap();
-        appearance.update(&skinned, &worlds, Mat4::IDENTITY, &[]);
+        let (mut renderer, mut appearance) = behind_particles(definition);
         appearance.place_particles(&particles, Mat4::IDENTITY);
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), 1.5, 1.5), None], Mat4::IDENTITY, 64).unwrap();
         let pixels = renderer.read().unwrap();
@@ -3497,6 +3514,23 @@ mod tests {
         appearance.place_particles(&particles, Mat4::IDENTITY);
         renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), 1.5, 1.5), None], Mat4::IDENTITY, 64).unwrap();
         assert_eq!(pixel(&renderer.read().unwrap(), 128, column(-0.8), row), [0; 4], "a frame that shows none draws none");
+    }
+
+    /// Unity's HDR camera draws these two as 1.0, 0.584 and 1.0 in sRGB; blended in an image that clamps, red comes to 0.77.
+    #[test]
+    fn light_above_white_is_clamped_only_once_all_is_blended() {
+        use crate::vrm::particles::tests::{plain, still};
+        use avatar_core::particles::{Alignment, Look, RenderMode};
+        let look = Look { mode: RenderMode::Billboard, alignment: Alignment::View, pivot: Default::default(), mesh: None, length_scale: 1.0, speed_scale: 0.0, max_size: 1.0 };
+        let at = |z: f32| Instance { position: [0.0, 0.0, z], roll: 0.0, size: [0.5, 0.5, 0.5, 0.0], rotation: [0.0, 0.0, 0.0, 1.0], color: [1.0; 4], velocity: [0.0; 4] };
+        let (definition, particles) = still(vec![
+            (look, None, plain(Blend::Opaque, [3.0, 0.5, 0.25, 1.0]), at(0.5)),
+            (look, None, plain(Blend::Alpha, [0.1, 0.1, 2.0, 0.5]), at(0.7)),
+        ], vec![]);
+        let (mut renderer, mut appearance) = behind_particles(definition);
+        appearance.place_particles(&particles, Mat4::IDENTITY);
+        renderer.render(&appearance, [eye_projection(Vec3::new(0.0, 0.0, 3.0), 1.5, 1.5), None], Mat4::IDENTITY, 64).unwrap();
+        close(pixel(&renderer.read().unwrap(), 128, 32, 32), [1.0, 0.3, 1.0], "a bright one behind a see-through one");
     }
 
     #[test]

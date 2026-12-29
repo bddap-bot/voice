@@ -3,7 +3,7 @@
 //
 // usage: picture-parity.mjs [--out DIRECTORY] [FIGURE...]
 //
-// Without FIGURE it takes the golden figure, stood on a slab its root carries, and avatar-core's fixtures. The page is the one
+// Without FIGURE it takes the golden figure, stood on a slab its root carries beside a lamp behind glass, and avatar-core's fixtures. The page is the one
 // `npm run build` left in docs/; the overlay is the binary $VOICE_VR names, else the one vr/default.nix builds. DIRECTORY
 // takes both drawings of each figure, premultiplied RGBA with the top row first.
 //
@@ -37,27 +37,37 @@ const grounded = path.join(scratch, 'grounded.vrm');
 await writeFile(grounded, ground(await readFile(here('vr/golden/figure.vrm'))));
 const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic', 'unity-panel', 'sps'].map(fixture)];
 
-// `figure`, a binary glTF, with a green slab laid on the floor about its root, the file's first node.
+// `figure`, a binary glTF, with a green slab laid on the floor about its root, the file's first node, and beside the figure a
+// lamp behind black glass that lets half of it through, bright enough that the page's light leaves it above white there.
 function ground(figure) {
   const length = figure.readUInt32LE(12);
   const json = JSON.parse(figure.toString('utf8', 20, 20 + length));
-  const binary = figure.subarray(28 + length);
-  const [half, up] = [[0.5, 0.01, 0.3], [0, 1, 0]];
-  const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([x, z]) => [x * half[0], half[1], -z * half[2]]);
-  const added = Buffer.concat([new Float32Array([...corners, ...corners.map(() => up)].flat()), new Uint32Array([0, 1, 2, 0, 2, 3])].map(({ buffer }) => Buffer.from(buffer)));
+  const parts = [figure.subarray(28 + length)];
   const buffer = json.buffers[0];
-  const start = binary.length;
-  const view = json.bufferViews.push(...[[0, 48], [48, 48], [96, 24]].map(([from, byteLength]) => ({ buffer: 0, byteOffset: start + from, byteLength }))) - 3;
-  const [low, high] = [[-half[0], half[1], -half[2]], half];
-  const accessor = json.accessors.push({ bufferView: view, componentType: 5126, count: 4, type: 'VEC3', min: low, max: high }, { bufferView: view + 1, componentType: 5126, count: 4, type: 'VEC3' }, { bufferView: view + 2, componentType: 5125, count: 6, type: 'SCALAR' }) - 3;
-  const material = json.materials.push({ name: 'ground', pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] } }) - 1;
-  const mesh = json.meshes.push({ primitives: [{ attributes: { POSITION: accessor, NORMAL: accessor + 1 }, indices: accessor + 2, material }] }) - 1;
-  json.nodes[0].children.push(json.nodes.push({ name: 'Ground', mesh }) - 1);
-  buffer.byteLength = start + added.length;
+  buffer.byteLength = parts[0].length;
+  const accessor = (data, componentType, type, bounds) => {
+    const bytes = Buffer.from(data.buffer);
+    const view = json.bufferViews.push({ buffer: 0, byteOffset: buffer.byteLength, byteLength: bytes.length }) - 1;
+    parts.push(bytes);
+    buffer.byteLength += bytes.length;
+    return json.accessors.push({ bufferView: view, componentType, count: data.length / { VEC3: 3, SCALAR: 1 }[type], type, ...bounds }) - 1;
+  };
+  const slab = (name, corners, normal, material) => {
+    const [min, max] = [Math.min, Math.max].map((most) => [0, 1, 2].map((axis) => most(...corners.map((corner) => corner[axis]))));
+    const attributes = { POSITION: accessor(new Float32Array(corners.flat()), 5126, 'VEC3', { min, max }), NORMAL: accessor(new Float32Array(corners.flatMap(() => normal)), 5126, 'VEC3') };
+    const indices = accessor(new Uint32Array([0, 1, 2, 0, 2, 3]), 5125, 'SCALAR');
+    const mesh = json.meshes.push({ primitives: [{ attributes, indices, material: json.materials.push({ name, ...material }) - 1 }] }) - 1;
+    json.nodes[0].children.push(json.nodes.push({ name, mesh }) - 1);
+  };
+  const square = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+  const upright = (half, z) => square.map(([x, y]) => [0.75 + x * half, 1.25 + y * half, z]);
+  slab('Ground', square.map(([x, z]) => [x * 0.5, 0.01, -z * 0.3]), [0, 1, 0], { pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] } });
+  slab('Lamp', upright(0.3, 0), [0, 0, 1], { pbrMetallicRoughness: { baseColorFactor: [100, 100, 100, 1] } });
+  slab('Glass', upright(0.4, 0.1), [0, 0, 1], { alphaMode: 'BLEND', pbrMetallicRoughness: { baseColorFactor: [0, 0, 0, 0.5] } });
   const text = Buffer.from(JSON.stringify(json));
   const words = Buffer.concat([text, Buffer.alloc((4 - text.length % 4) % 4, 0x20)]);
   const chunk = (kind, bytes) => { const head = Buffer.alloc(8); head.writeUInt32LE(bytes.length); head.write(kind, 4, 'latin1'); return [head, bytes]; };
-  const body = Buffer.concat([...chunk('JSON', words), ...chunk('BIN\0', Buffer.concat([binary, added]))]);
+  const body = Buffer.concat([...chunk('JSON', words), ...chunk('BIN\0', Buffer.concat(parts))]);
   const head = Buffer.from(figure.subarray(0, 12));
   head.writeUInt32LE(12 + body.length, 8);
   return Buffer.concat([head, body]);

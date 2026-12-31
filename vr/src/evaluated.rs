@@ -693,6 +693,50 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_drives_the_contact_receiver_it_reaches() {
+        let mut avatar = avatar_core::read(&unity_fixture()).unwrap();
+        let receiver = &mut avatar.model.contacts.receivers[0];
+        receiver.collision_tags = vec!["HandR".into()];
+        (receiver.allow_self, receiver.allow_others) = (false, true);
+        let (node, position, parameter) = (receiver.node.0 as usize, receiver.position, receiver.parameter.clone());
+        let (model, live) = worn(&avatar_core::write(&avatar).unwrap());
+        let mut live = live.unwrap();
+        let size = 0.2;
+        let body = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0)) * Mat4::from_scale(Vec3::splat(size));
+        let mut hidden = HashSet::new();
+        // The hand lies along X from `end`, in the figure's own metres, so only its near end reaches the receiver.
+        let mut read = |hand: Option<(&'static str, Vec3)>| {
+            let hands: Vec<Hand> = hand.map(|(name, end)| Hand { name, balls: [end, end + Vec3::X].map(|center| Ball { center: body.transform_point3(center), radius: 0.02 * size }).into() }).into_iter().collect();
+            for _ in 0..5 {
+                live.step(&model, &mut model.rest(), body, &hands, Inputs::default(), DELTA, &mut hidden);
+            }
+            (live.evaluator.animator().get(&parameter).unwrap(), vec3(live.evaluator.output().space[node].point(position.into())))
+        };
+        let (alone, at) = read(None);
+        let (touched, _) = read(Some(("right controller", at + Vec3::X * 0.1)));
+        let (untagged, _) = read(Some(("left controller", at + Vec3::X * 0.1)));
+        let (beside, _) = read(Some(("right controller", at + Vec3::Y * 0.3)));
+        assert!((touched - 0.6).abs() < 0.01, "a ball of 0.02 m, 0.1 m from the centre of a receiver of 0.2 m, reaches 0.12 m into it: {touched}");
+        assert_eq!([alone, untagged, beside], [0.0; 3], "no hand, a hand without its tag, a hand 0.3 m off");
+    }
+
+    #[test]
+    fn a_playing_clip_drives_its_animator_parameter() {
+        let (model, live) = worn(&unity_fixture());
+        let mut live = live.unwrap();
+        let mut hidden = HashSet::new();
+        let mut driven = |frames: usize| {
+            for _ in 0..frames {
+                live.step(&model, &mut model.rest(), Mat4::IDENTITY, &[], Inputs::default(), DELTA, &mut hidden);
+            }
+            // A clip writes its own controller's parameter, which `get` does not read.
+            live.evaluator.animator().curve_parameters().into_iter().flatten().find(|(name, _)| name == "Driven").unwrap().1
+        };
+        let (start, peak) = (driven(1), driven((1.0 / DELTA).round() as usize));
+        assert!(start < 0.1 && peak > 0.95, "the fixture's clip takes it from 0 to 1 in its first second: {start}, {peak}");
+    }
+
+    #[test]
     fn every_ball_of_a_controller_pushes_as_a_fingertip_there_does() {
         let bytes = unity_fixture();
         let (model, probe) = worn(&bytes);

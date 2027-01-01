@@ -805,7 +805,10 @@ fn widened(perceptual: f32, gsaa: vec2<f32>, curvature: f32) -> f32 {
 fn key_highlight(normal: vec3<f32>, view: vec3<f32>, rough: f32, f0: vec3<f32>) -> vec3<f32> {
     let half_way = normalize(KEY_DIRECTION + view);
     let nl = saturate(dot(normal, KEY_DIRECTION));
-    let nv = saturate(dot(normal, view));
+    var nv = dot(normal, view);
+    // Unity's Standard lights a surface leaning from the view as one leaning toward it.
+    if keeps_back_normal { nv = abs(nv); }
+    nv = saturate(nv);
     let nh = saturate(dot(normal, half_way));
     let lh = saturate(dot(KEY_DIRECTION, half_way));
     var ggx = 0.0;
@@ -1067,7 +1070,7 @@ fn shaded(input: Varying, front: bool, mask: vec4<f32>, dress: Dressed) -> vec4<
     let material = &drawn_material;
     if outline_kind == OUTLINE_UNLIT || outline_kind == OUTLINE_LAYERED { return outlined(input, vec3<f32>(1.0), dress); }
     let l = &drawn_look;
-    let side = select(-1.0, 1.0, front);
+    let side = select(-1.0, 1.0, front || keeps_back_normal);
     let flat_normal = normalize(input.normal);
     let mesh_normal = flat_normal * side;
     var normal = mesh_normal;

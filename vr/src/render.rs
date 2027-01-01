@@ -2895,6 +2895,41 @@ mod tests {
     }
 
     #[test]
+    fn a_standard_back_face_is_lit_by_its_own_normal() {
+        let turned = Surface::lit([200; 3]).with(|surface| surface.features.lighting = Lighting::Lambert);
+        let own = turned.with(|surface| surface.features.keeps_back_normal = true);
+        // Both lean from the viewer, the first toward the key light.
+        let normals = [[0.4685, 0.7496, -0.5622], [-0.4685, -0.7496, -0.5622]];
+        let back = View { back: true, ..facing(normals[0], normals[1]) };
+        let key = Lights::PAGE.key_direction.normalize();
+        let lit = |toward: f32| (Lights::PAGE.key_color * toward.max(0.0) + (Lights::PAGE.sky + Lights::PAGE.ground) * 0.5).to_array();
+        let (drawn, drawn_turned) = (own.seen(&back), turned.seen(&back));
+        for (at, normal) in normals.into_iter().enumerate() {
+            let toward = Vec3::from(normal).normalize().dot(key);
+            close(drawn[at], by(light([200; 3]), lit(toward)), &format!("{normal:?} lit by its own normal"));
+            close(drawn_turned[at], by(light([200; 3]), lit(-toward)), &format!("{normal:?} lit by its normal turned to the viewer"));
+        }
+        // 218 leans the normal along the bitangent by 0.71.
+        let bumped = own.mapped(Map::Normal, [128, 218, 0, 255], false).with(|surface| surface.features.normal = true);
+        let square = View { back: true, tangent: Some([1.0, 0.0, 0.0, -1.0]), ..facing([0.0, 0.0, -1.0], [0.0, 0.0, -1.0]) };
+        close(bumped.seen(&square)[0], by(light([200; 3]), lit(Vec3::new(0.0, 0.71, -0.704).dot(key))), "its normal map leans it along its own bitangent");
+        // A metal keeps none of its diffuse light.
+        let metal = own.with(|surface| {
+            surface.features.brdf = true;
+            surface.look.brdf = Brdf { levels: [1.0, 0.5, 1.0, 1.0], specular_tint: [1.0; 4], reflection_tint: [0.0; 4], cube: -1, form: BrdfForm::Grazing as u32, ..Brdf::default() };
+        });
+        let normal = Vec3::from(normals[0]).normalize();
+        let view = Vec3::new(0.1, 0.0, 0.4).normalize();
+        let half_way = (key + view).normalize();
+        let (nl, nv, nh, lh, rough) = (normal.dot(key), normal.dot(view).abs(), normal.dot(half_way), key.dot(half_way), 0.25f32);
+        let visible = 0.5 / (nl * (nv * (1.0 - rough) + rough) + nv * (nl * (1.0 - rough) + rough) + 1e-5);
+        let spread = (nh * rough * rough - nh) * nh + 1.0;
+        let fresnel = linear(200) + (1.0 - linear(200)) * (1.0 - lh).powi(5);
+        let highlight = Lights::PAGE.key_color * (visible * rough * rough / (spread * spread) * nl * nl * fresnel);
+        close(metal.seen(&back)[0], highlight.to_array(), "its highlight takes the magnitude of its lean from the view");
+    }
+
+    #[test]
     fn a_normal_map_turns_the_light_as_a_mesh_turned_that_way_does() {
         let lambert = Surface::lit([200; 3]).with(|surface| surface.features.lighting = Lighting::Lambert);
         let mapped = |texel: [u8; 4]| lambert.mapped(Map::Normal, texel, false).with(|surface| surface.features.normal = true);

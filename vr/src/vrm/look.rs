@@ -860,12 +860,13 @@ features! {
     distortion: bool => "distorts",
     distorted_normal: bool => "distorts_normal",
     subsurface: bool => "subsurface_reached",
+    keeps_back_normal: bool => "keeps_back_normal",
 }
 
 impl Features {
     #[cfg(test)]
     pub fn every() -> Features {
-        Features { lighting: Lighting::Lit, lit_map: LitMap::Border, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true, matcap_normals: 0b1111, scroll: true, light_emission: true, glitter: true, anisotropy: true, parallax: true, distortion: true, distorted_normal: true, subsurface: true }
+        Features { lighting: Lighting::Lit, lit_map: LitMap::Border, decals: 0b1111, cutting: 0b1111, matcaps: 0b1111, rims: 0b11, emissions: 0b1111, adjust: true, normal: true, detail_normal: true, shadow: true, second_shadow: true, lil_rim: true, rim_shade: true, audio_link: true, brdf: true, cube_map: true, coat: true, dissolve: true, alpha: true, post: true, matcap_normals: 0b1111, scroll: true, light_emission: true, glitter: true, anisotropy: true, parallax: true, distortion: true, distorted_normal: true, subsurface: true, keeps_back_normal: true }
     }
 
     /// Whether anything it draws turns with the mesh's tangents.

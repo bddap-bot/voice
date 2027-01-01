@@ -2512,6 +2512,11 @@ pub mod tests {
         let avatar = avatar_core::read(&exporter_fixture()).unwrap().model;
         let at = avatar.materials.iter().position(|record| record.shader_name == "Standard").unwrap();
         assert_eq!(standard.materials[at].features, look::Features { lighting: Lighting::Lambert, brdf: true, ..Default::default() }, "Standard is lit by angle with its highlight");
+        let two_sided = |name: &str| {
+            let (model, at) = recorded("standard", |record| (record["shaderName"], record["cull"]) = (name.into(), "off".into()));
+            (model.materials[at].cull, model.materials[at].features.keeps_back_normal)
+        };
+        assert_eq!([two_sided("Copied Standard"), two_sided("Standard")], [(Cull::None, true), (Cull::None, false)], "a two-sided copy of it keeps its back faces' normals, and a glTF material does not");
     }
 
     #[test]

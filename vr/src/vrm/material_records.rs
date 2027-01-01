@@ -691,6 +691,9 @@ impl<'a> Properties<'a> {
             distortion,
             distorted_normal,
             subsurface: look.subsurface.strength != 0.0,
+            // Unity's Standard has no culling setting, so a two-sided record of that name is a glTF material's, whose
+            // back faces glTF turns to the viewer.
+            keeps_back_normal: self.standard() && self.record.shader_name != "Standard",
         }
     }
 

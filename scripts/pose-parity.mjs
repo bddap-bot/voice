@@ -14,8 +14,9 @@
 // It fails where a clip never posed the figure.
 //
 // It fails past 1 mm or 0.001, with one allowance. A spring at the edge of a contact amplifies float rounding, so the overlay
-// is then also stepped over the same input with each value but the time, those of the clips too, moved a float or two. `own` is how far that parts it
-// from itself, and the page may stand twice as far.
+// is then also stepped over the same input with each value but the time and whole numbers, those of the clips too, moved a float or two, up to
+// `NUDGINGS` times or until the page is within the allowance: each node, weight and parameter of the page may stand twice as far
+// as the furthest those `nudgings` parted that one of the overlay's from itself. `own` is the largest of each kind, for `shown` the sum.
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -25,6 +26,8 @@ import { fixture, overlay } from '../test/avatar-core.js';
 
 const FRAMES = 1500;
 const SEED = 0.4;
+// A bone may take one of two ways at a contact, and most nudgings leave it on the overlay's.
+const NUDGINGS = 32;
 // What the animator is told, and before which frame. Between them the idle standing is left long enough to change.
 const CUES = [
   [0, { sit: true }], [0, { sleep: true }], [0, { mood: 'sleepy' }],
@@ -88,8 +91,18 @@ const beside = (float, way) => {
   return value[0];
 };
 
+// Moves each value by a float or two, either way, the same in every run.
+function nudging(seed) {
+  let state = seed;
+  return (value) => {
+    state = Math.imul(state, 1103515245) + 12345 >>> 0;
+    return beside(value, [-2, -1, 1, 2][state >>> 30]);
+  };
+}
+
 // The clips the cues reach: `motion` as long as `seconds`, each bone turned by `share` of how far it turns it and a little more,
-// its hips at `height` of their own. A figure held quite straight stands where the synthetic one's head, aimed at its hips, may
+// its hips at `height` of their own. The little more differs by clip: between two alike, a handover is timed by the angle of
+// rounding alone. A figure held quite straight stands where the synthetic one's head, aimed at its hips, may
 // turn either way.
 function clips(motion) {
   const LEAN = 0.08;
@@ -98,7 +111,7 @@ function clips(motion) {
     const [x, y, z] = values.slice(4, 7);
     return values.flatMap((w, at) => {
       if (at % 4 !== 3) return [];
-      const half = Math.acos(w) * share + LEAN;
+      const half = Math.acos(w) * share + LEAN * (1 + share);
       return [...[x, y, z].map((axis) => axis / Math.hypot(x, y, z) * Math.sin(half)), Math.cos(half)];
     });
   };
@@ -109,7 +122,7 @@ function clips(motion) {
   })) }]));
 }
 
-const nudged = (clips, way) => Object.fromEntries(Object.entries(clips).map(([name, clip]) => [name, { ...clip, tracks: clip.tracks.map((track) => ({ ...track, values: track.values.map((value) => beside(Math.fround(value), way)) })) }]));
+const nudged = (clips, nudge) => Object.fromEntries(Object.entries(clips).map(([name, clip]) => [name, { ...clip, tracks: clip.tracks.map((track) => ({ ...track, values: track.values.map((value) => nudge(Math.fround(value))) })) }]));
 
 function inputs(frame, act) {
   const mouth = Math.max(0, Math.sin(frame / 9));
@@ -174,42 +187,47 @@ for (const [index, file] of files.entries()) {
     return poses;
   };
   const poses = await overlaid(rows, played);
+  // The largest difference of each node's place and axes, each weight, each parameter and each node's showing.
   const apart = (of) => {
-    const far = Object.fromEntries(Object.keys(scale).map((name) => [name, 0]));
+    const weights = 16 * figure.nodes;
+    const valued = width - parameters;
+    const shown = valued - figure.nodes;
+    const far = { millimetres: new Float64Array(figure.nodes), axes: new Float64Array(figure.nodes), weights: new Float64Array(shown - weights), parameters: new Float64Array(parameters), shown: new Float64Array(figure.nodes) };
+    const widen = (name, at, by) => {
+      if (!Number.isFinite(by)) throw new Error(`${index}: a pose is not finite`);
+      if (by > far[name][at]) far[name][at] = by;
+    };
     for (let from = 0, frame = 0; frame < rows.length; from += width, frame++) {
       const other = of(frame);
-      const weights = 16 * figure.nodes;
-      const valued = width - parameters;
-      const shown = valued - figure.nodes;
       const off = (offset) => Math.abs(other[offset] - poses[from + offset]);
       for (let node = 0; node < figure.nodes; node++) {
         const world = 16 * node;
-        far.millimetres = Math.max(far.millimetres, 1000 * Math.hypot(off(world + 12), off(world + 13), off(world + 14)));
+        widen('millimetres', node, 1000 * Math.hypot(off(world + 12), off(world + 13), off(world + 14)));
         for (const axis of [world, world + 4, world + 8]) {
           const long = Math.hypot(...poses.subarray(from + axis, from + axis + 3));
-          far.axes = Math.max(far.axes, Math.hypot(off(axis), off(axis + 1), off(axis + 2)) / (long || 1));
+          widen('axes', node, Math.hypot(off(axis), off(axis + 1), off(axis + 2)) / (long || 1));
         }
-        far.shown += off(shown + node) !== 0;
+        far.shown[node] += off(shown + node) !== 0;
       }
-      for (let slot = weights; slot < shown; slot++) far.weights = Math.max(far.weights, off(slot));
-      for (let slot = valued; slot < width; slot++) far.parameters = Math.max(far.parameters, off(slot));
+      for (let slot = weights; slot < shown; slot++) widen('weights', slot - weights, off(slot));
+      for (let slot = valued; slot < width; slot++) widen('parameters', slot - valued, off(slot));
     }
-    if (!Object.values(far).every(Number.isFinite)) throw new Error(`${index}: a pose is not finite`);
     return far;
   };
+  const names = Object.keys(scale);
+  const most = (each) => Object.fromEntries(names.map((name) => [name, each[name].reduce((a, b) => name === 'shown' ? a + b : Math.max(a, b), 0)]));
   const far = apart((frame) => pages[frame]);
-  const over = (allowed) => Object.keys(scale).some((name) => far[name] > allowed(name));
-  let own;
-  if (over((name) => scale[name])) {
-    own = Object.fromEntries(Object.keys(scale).map((name) => [name, 0]));
-    for (const way of [1, -1, 2, -2]) {
-      const moved = await overlaid(rows.map((row) => row.map((value, part) => part === 0 ? value : beside(value, way))), nudged(played, way));
-      const drift = apart((frame) => moved.subarray(frame * width, (frame + 1) * width));
-      for (const name of Object.keys(own)) own[name] = Math.max(own[name], drift[name]);
-    }
-    parted += over((name) => Math.max(scale[name], 2 * own[name]));
+  const own = Object.fromEntries(names.map((name) => [name, new Float64Array(far[name].length)]));
+  const over = () => names.some((name) => far[name].some((value, at) => value > Math.max(scale[name], 2 * own[name][at])));
+  let nudgings = 0;
+  while (over() && nudgings < NUDGINGS) {
+    const nudge = nudging(++nudgings);
+    const moved = await overlaid(rows.map((row) => row.map((value, part) => part === 0 ? value : nudge(value))), nudged(played, nudge));
+    const drift = apart((frame) => moved.subarray(frame * width, (frame + 1) * width));
+    for (const name of names) drift[name].forEach((value, at) => { own[name][at] = Math.max(own[name][at], value); });
   }
-  console.log(JSON.stringify({ figure: index + 1, nodes: figure.nodes, stepMs: Number((spent / rows.length).toFixed(3)), memoryMB: Math.round(figure.exports.memory.buffer.byteLength / 2 ** 20), ...far, own, frames: rows.length, controls }));
+  parted += over();
+  console.log(JSON.stringify({ figure: index + 1, nodes: figure.nodes, stepMs: Number((spent / rows.length).toFixed(3)), memoryMB: Math.round(figure.exports.memory.buffer.byteLength / 2 ** 20), ...most(far), nudgings, own: nudgings ? most(own) : undefined, frames: rows.length, controls }));
   for (const [kind, [, moves]] of Object.entries(controls)) kinds[kind] += moves;
 }
 await rm(scratch, { recursive: true });

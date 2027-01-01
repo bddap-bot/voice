@@ -29,7 +29,7 @@ fastrand = "2"
 naga = { version = "26", features = ["wgsl-in", "spv-out", "glsl-out"] }
 # The core's own glam, in which its evaluator takes and gives poses.
 core-glam = { package = "glam", version = "0.34", features = ["libm"] }
-avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "bb786b14f7cffb174e87e270b63ee156c4016f24" }
+avatar-core = { git = "https://github.com/bddap-bot/avatar-workshop", rev = "9a6aa1e48a33ff15d88e62c633e585bfdc3ff6c9" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 openvr_sys = "2"

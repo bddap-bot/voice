@@ -164,7 +164,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "avatar-core"
 version = "0.1.0"
-source = "git+https://github.com/bddap-bot/avatar-workshop?rev=bb786b14f7cffb174e87e270b63ee156c4016f24#bb786b14f7cffb174e87e270b63ee156c4016f24"
+source = "git+https://github.com/bddap-bot/avatar-workshop?rev=9a6aa1e48a33ff15d88e62c633e585bfdc3ff6c9#9a6aa1e48a33ff15d88e62c633e585bfdc3ff6c9"
 dependencies = [
  "glam 0.34.3",
  "libm",

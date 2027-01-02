@@ -16,7 +16,7 @@ use crate::vulkan::{vk_error, Buffer, Device, Gpu};
 pub const FORMAT: vk::Format = vk::Format::R8G8B8A8_SRGB;
 /// What the figure is blended and resolved in: light above 1 stays so until the finished image is clamped, as under Unity's HDR camera.
 const LIGHT: vk::Format = vk::Format::R16G16B16A16_SFLOAT;
-const DEPTH: vk::Format = vk::Format::D32_SFLOAT;
+const DEPTH: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 const RING: usize = 3;
 const NEAR: f32 = 0.01;
 const FAR: f32 = 10.0;
@@ -418,6 +418,11 @@ impl Maker {
         let (equal, write) = key.depth();
         let compare = if equal { vk::CompareOp::EQUAL } else { vk::CompareOp::LESS_OR_EQUAL };
         let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(write).depth_compare_op(compare);
+        let depth = key.stencil.map_or(depth, |stencil| {
+            let operation = |replaces: bool| if replaces { vk::StencilOp::REPLACE } else { vk::StencilOp::KEEP };
+            let face = vk::StencilOpState { fail_op: vk::StencilOp::KEEP, pass_op: operation(stencil.replaces_drawn), depth_fail_op: operation(stencil.replaces_hidden), compare_op: comparison(stencil.compare), compare_mask: 255, write_mask: 255, reference: stencil.reference as u32 };
+            depth.stencil_test_enable(true).front(face).back(face)
+        });
         let attachment = [match key.colors() {
             true => blending(key.blends()),
             false => vk::PipelineColorBlendAttachmentState::default(),
@@ -777,6 +782,8 @@ impl Renderer {
                 .samples(SAMPLES)
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 .store_op(vk::AttachmentStoreOp::DONT_CARE)
+                .stencil_load_op(vk::AttachmentLoadOp::CLEAR)
+                .stencil_store_op(vk::AttachmentStoreOp::DONT_CARE)
                 .initial_layout(vk::ImageLayout::UNDEFINED)
                 .final_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL),
             vk::AttachmentDescription::default()
@@ -904,7 +911,7 @@ impl Renderer {
     }
 
     fn attach(&mut self) -> Result<(), String> {
-        self.depth = self.attachment(DEPTH, SAMPLES, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::DEPTH)?;
+        self.depth = self.attachment(DEPTH, SAMPLES, vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)?;
         self.samples = self.attachment(LIGHT, SAMPLES, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSIENT_ATTACHMENT, vk::ImageAspectFlags::COLOR)?;
         self.resolved = self.attachment(LIGHT, vk::SampleCountFlags::TYPE_1, vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_SRC, vk::ImageAspectFlags::COLOR)?;
         let views = [self.samples.view, self.depth.view, self.resolved.view];
@@ -1135,6 +1142,20 @@ impl Renderer {
 pub fn left_eye(both: &[u8], texels: u32) -> Vec<u8> {
     let row = 4 * texels as usize;
     both.chunks_exact(2 * row).flat_map(|line| &line[..row]).copied().collect()
+}
+
+fn comparison(compare: avatar_core::model::CompareFunction) -> vk::CompareOp {
+    use avatar_core::model::CompareFunction::*;
+    match compare {
+        Never => vk::CompareOp::NEVER,
+        Less => vk::CompareOp::LESS,
+        Equal => vk::CompareOp::EQUAL,
+        LessEqual => vk::CompareOp::LESS_OR_EQUAL,
+        Greater => vk::CompareOp::GREATER,
+        NotEqual => vk::CompareOp::NOT_EQUAL,
+        GreaterEqual => vk::CompareOp::GREATER_OR_EQUAL,
+        Always => vk::CompareOp::ALWAYS,
+    }
 }
 
 fn blend_factor(factor: avatar_core::model::BlendFactor) -> vk::BlendFactor {
@@ -3478,6 +3499,50 @@ mod tests {
         assert!(down != up, "its slanting edges cover other samples");
     }
 
+    /// Of two or three squares one behind another, named nearest first, which is seen in the middle.
+    #[test]
+    fn a_nearer_surface_gives_way_to_a_farther_one_that_wrote_the_stencil() {
+        use avatar_core::model::CompareFunction;
+
+        use crate::vrm::Stencil;
+        const NAMES: [&str; 3] = ["nearest", "second", "third"];
+        let seen = |squares: &[(i32, Alpha, Option<Stencil>)]| {
+            let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
+            let position = builder.accessor("VEC3", &[-1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0]);
+            let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(4));
+            let indices = builder.indices(&[0, 1, 2, 0, 2, 3]);
+            let range = 0..squares.len();
+            builder.set("nodes", range.clone().map(|at| serde_json::json!({ "mesh": at, "translation": [0.0, 0.0, -0.25 * at as f32] })).collect());
+            builder.set("meshes", range.clone().map(|material| serde_json::json!({ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": material }] })).collect());
+            builder.set("materials", range.map(|at| serde_json::json!({ "pbrMetallicRoughness": { "baseColorFactor": std::array::from_fn::<f32, 4, _>(|channel| (channel == at || channel == 3) as u8 as f32) } })).collect());
+            let mut model = Model::parse(&builder.glb()).unwrap();
+            for (material, &(queue, alpha, stencil)) in model.materials.iter_mut().zip(squares) {
+                (material.queue, material.alpha, material.stencil, material.features.lighting) = (queue, alpha, stencil, Lighting::Flat);
+            }
+            let pixels = draw(&model, &model.rest(), [32, 32], [eye_projection(Vec3::new(0.0, 0.0, 0.4), 0.2, 0.2), None], Vec3::ZERO);
+            let drawn = pixel(&pixels, 64, 16, 16);
+            NAMES.into_iter().zip(drawn).max_by_key(|(_, channel)| *channel).filter(|(_, channel)| *channel > 0).map_or("none", |(name, _)| name)
+        };
+        let keeps = Stencil { reference: 150, compare: CompareFunction::Always, replaces_drawn: false, replaces_hidden: false };
+        let writes = Some(Stencil { replaces_drawn: true, ..keeps });
+        let tests = |compare| Some(Stencil { compare, ..keeps });
+        let behind = (2450, Alpha::Opaque, writes);
+        for alpha in [Alpha::Opaque, Alpha::Blend] {
+            assert_eq!(seen(&[(2460, alpha, None), behind]), "nearest", "{alpha:?}: the nearer hides one that only writes");
+            assert_eq!(seen(&[(2460, alpha, tests(CompareFunction::Greater)), behind]), "second", "{alpha:?}: and gives way where its own value is held");
+            assert_eq!(seen(&[(2460, alpha, tests(CompareFunction::Greater)), (2450, Alpha::Opaque, None)]), "nearest", "{alpha:?}: but not where nothing is");
+            assert_eq!(seen(&[(2460, alpha, tests(CompareFunction::Equal)), (2450, Alpha::Opaque, None)]), "second", "{alpha:?}: one for where it is held draws nowhere else");
+            assert_eq!(seen(&[(2460, alpha, tests(CompareFunction::Equal)), behind]), "nearest", "{alpha:?}: and there");
+        }
+        assert_eq!(seen(&[(3000, Alpha::Opaque, tests(CompareFunction::Greater)), (3000, Alpha::Opaque, writes)]), "second", "the farther of a queue past the opaque ones draws first, whatever order the file holds them in");
+        assert_eq!(seen(&[(2450, Alpha::Opaque, Some(Stencil { compare: CompareFunction::NotEqual, replaces_drawn: true, ..keeps }))]), "nearest", "one that gives way to what it writes is drawn once");
+        assert_eq!(seen(&[(2450, Alpha::Opaque, tests(CompareFunction::Equal)), (2460, Alpha::Opaque, tests(CompareFunction::Equal))]), "none", "one that fails its test writes nothing");
+        assert_eq!(seen(&[(2470, Alpha::Opaque, tests(CompareFunction::Greater)), (2460, Alpha::Opaque, None), behind]), "second", "a later surface does not keep the one it hides from writing");
+        let over = |writer| seen(&[(2470, Alpha::Opaque, tests(CompareFunction::Greater)), (2440, Alpha::Opaque, None), (2450, Alpha::Opaque, Some(writer))]);
+        assert_eq!(over(Stencil { replaces_drawn: true, ..keeps }), "nearest", "a hidden surface writes nothing");
+        assert_eq!(over(Stencil { replaces_hidden: true, ..keeps }), "second", "but for one that writes where it is hidden");
+    }
+
     #[test]
     fn the_texture_reaches_the_screen_unmixed() {
         let (pixels, row) = rendered([Vec3::new(0.0, 0.0, 0.4); 2]);
@@ -3501,7 +3566,7 @@ mod tests {
             builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": 0 }] }]));
             builder.set("materials", serde_json::json!([{ "doubleSided": true, "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] } }]));
             let mut model = Model::parse(&builder.glb()).unwrap();
-            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::Screen, factor, width_image: None, color: [0.0; 3], lighting_mix: 0.0, layer: None, tint: 0.0 });
+            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::Screen, factor, width_image: None, color: [0.0; 3], lighting_mix: 0.0, layer: None, tint: 0.0, stencil: None });
             let skinned = model.skinned().unwrap();
             let worlds = model.worlds(&model.rest());
             let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [64, 64], crate::HEIGHT / PAGE_HEIGHT).unwrap();
@@ -3618,7 +3683,7 @@ mod tests {
             builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [1.0, 0.0, 0.0, 1.0] } }]));
             let mut model = Model::parse(&builder.glb()).unwrap();
             model.looks.images.push(MapImage { image: one(texel), srgb: true });
-            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint });
+            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint, stencil: None });
             model.materials[0].features.adjust = hued;
             (model.materials[0].look.hued, model.materials[0].look.hue) = (1, Hue { shift: 1.0 / 3.0, space: 1.0, select: 1.0, ..Hue::default() });
             let look = &mut model.materials[0].look;
@@ -3671,7 +3736,7 @@ mod tests {
             builder.set("materials", serde_json::json!([{ "pbrMetallicRoughness": { "baseColorFactor": [1.0, 1.0, 1.0, 1.0] } }]));
             let mut model = Model::parse(&builder.glb()).unwrap();
             model.looks.images.push(MapImage { image: one([0, 255, 0, share]), srgb: true });
-            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor: 0.2, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint: 0.0 });
+            model.materials[0].outline = Some(crate::vrm::Outline { width: crate::vrm::OutlineWidth::World, factor: 0.2, width_image: None, color: [1.0; 3], lighting_mix: 0.0, layer: Some(0), tint: 0.0, stencil: None });
             let skinned = model.skinned().unwrap();
             let worlds = model.worlds(&model.rest());
             let mut renderer = Renderer::new(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT).unwrap();

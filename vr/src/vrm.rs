@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use glam::{Mat4, Quat, Vec2, Vec3};
-use avatar_core::model::BlendFactor;
+use avatar_core::model::{BlendFactor, CompareFunction};
 use serde_json::Value;
 
 pub mod arms;
@@ -54,6 +54,17 @@ pub struct Outline {
     pub layer: Option<usize>,
     /// How far the albedo tints a layer's colour.
     pub tint: f32,
+    pub stencil: Option<Stencil>,
+}
+
+/// How a surface tests the stencil and writes it, each keeping the value held where it does not replace it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stencil {
+    pub reference: u8,
+    pub compare: CompareFunction,
+    /// Whether the reference replaces what is held where the surface is drawn, and where a nearer one hides it.
+    pub replaces_drawn: bool,
+    pub replaces_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +86,7 @@ pub struct Material {
     pub shading_toony: f32,
     pub equalization: f32,
     pub queue: i32,
+    pub stencil: Option<Stencil>,
     pub outline: Option<Outline>,
     /// How a blended one lays its colour over what is behind it.
     pub blend: (BlendFactor, BlendFactor),
@@ -82,6 +94,16 @@ pub struct Material {
     /// Each of `look::Map`'s textures it has, an image of the looks.
     pub maps: [Option<usize>; look::MAPS],
     pub features: look::Features,
+}
+
+impl Material {
+    pub fn stenciled(&self) -> bool {
+        self.stencil.is_some() || self.outline.as_ref().is_some_and(|outline| outline.stencil.is_some())
+    }
+
+    fn ordered(&self) -> bool {
+        self.alpha == Alpha::Blend || self.stenciled()
+    }
 }
 
 struct Node {
@@ -741,6 +763,7 @@ fn material_one(document: &Document, material: &Value) -> Material {
         shading_toony,
         equalization,
         queue,
+        stencil: None,
         outline: None,
         blend: (BlendFactor::SrcAlpha, BlendFactor::OneMinusSrcAlpha),
         look: Box::new(look::Look::plain()),
@@ -824,6 +847,7 @@ fn mtoon(record: &avatar_core::model::Material, still: Material) -> Material {
         lighting_mix: float("_OutlineLightingMix", 1.0),
         layer: None,
         tint: 0.0,
+        stencil: None,
     });
     Material { shade: colour("_ShadeColor", [0.0; 3]), shading_shift: float("_ShadingShiftFactor", 0.0), shading_toony: float("_ShadingToonyFactor", 0.9), equalization: float("_GiEqualization", 0.9), outline, ..still }
 }
@@ -1505,7 +1529,7 @@ impl Model {
                 }
                 indices.extend(primitive.indices.iter().map(|&vertex| vertex + base));
             }
-            // Unity sorts a blended renderer whole, from the middle of its bounds, by queue past its opaque ones.
+            // Unity sorts a renderer whole, from the middle of its bounds, by queue past its opaque ones.
             let drawn: &[Vertex] = &vertices[start..];
             if let Some((low, high)) = (!drawn.is_empty()).then(|| bounds(&drawn.iter().map(|vertex| vertex.position.into()).collect::<Vec<Vec3>>())) {
                 let mut carried: HashMap<u16, f32> = HashMap::new();
@@ -1513,16 +1537,16 @@ impl Model {
                     *carried.entry(joint).or_default() += weight;
                 }
                 let joint = carried.into_iter().max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0))).map_or(own, |(joint, _)| joint);
-                for draw in draws[drawn_before..].iter_mut().filter(|draw: &&mut Draw| self.materials[draw.material].alpha == Alpha::Blend && self.materials[draw.material].queue > 2500) {
+                for draw in draws[drawn_before..].iter_mut().filter(|draw: &&mut Draw| self.materials[draw.material].ordered() && self.materials[draw.material].queue > 2500) {
                     draw.centre = Some((joint, (low + high) * 0.5));
                 }
             }
             spans.insert(node, start..vertices.len());
         }
-        // Blended draws keep node order; the rest are order-independent, so each material's index ranges, kept apart by switched renderer and swapped slot, are laid end to end and draw in one call.
+        // Blended and stenciled draws keep node order; the rest are order-independent, so each material's index ranges, kept apart by switched renderer and swapped slot, are laid end to end and draw in one call.
         let key = |at: usize, draw: &Draw| {
             let material = &self.materials[draw.material];
-            (material.queue, if material.alpha == Alpha::Blend { (usize::MAX, at) } else { (draw.material, draw.switched.map_or(0, |node| node + 1)) })
+            (material.queue, if material.ordered() { (usize::MAX, at) } else { (draw.material, draw.switched.map_or(0, |node| node + 1)) })
         };
         let mut order: Vec<(usize, Draw)> = draws.into_iter().enumerate().collect();
         order.sort_by_key(|(at, draw)| key(*at, draw));
@@ -2658,6 +2682,34 @@ pub mod tests {
         let (turned, at) = model_of(&|record| put(record, "_CubeMapRotation", serde_json::json!({"vector": [0.0, 90.0, 0.0, 0.0]})));
         let features = turned.materials[at].features;
         assert!(!features.cube_map && features.brdf, "a turned cube map is not drawn");
+    }
+
+    #[test]
+    fn a_record_tests_and_writes_the_stencil_as_it_saved_it() {
+        for (shader, [compare, drawn, hidden]) in [("poiyomi", ["CompareFunction", "PassOp", "ZFailOp"]), ("liltoon", ["Comp", "Pass", "ZFail"])] {
+            let of = |saved: &[(&str, f64)]| {
+                let (model, at) = recorded(shader, |record| {
+                    record["shaderName"] = if shader == "liltoon" { "Hidden/lilToonOutline" } else { ".poiyomi/Poiyomi Toon" }.into();
+                    for (name, value) in saved.iter().copied().chain([("_EnableOutlines", 1.0), ("_LineWidth", 1.0), ("_OutlineWidth", 1.0)]) {
+                        record["declared"][name] = serde_json::json!({ "float": value });
+                    }
+                });
+                let material = &model.materials[at];
+                (material.stencil, material.outline.as_ref().unwrap().stencil)
+            };
+            let [compared, replaced, replaced_hidden] = [compare, drawn, hidden].map(|name| format!("_Stencil{name}"));
+            let keeps = Stencil { reference: 7, compare: CompareFunction::Always, replaces_drawn: false, replaces_hidden: false };
+            assert_eq!(of(&[("_StencilRef", 7.0), (&compared, 8.0)]), (None, None), "{shader}: one that always draws and keeps what is held");
+            for (number, compare) in [CompareFunction::Never, CompareFunction::Less, CompareFunction::Equal, CompareFunction::LessEqual, CompareFunction::Greater, CompareFunction::NotEqual, CompareFunction::GreaterEqual].into_iter().enumerate() {
+                assert_eq!(of(&[("_StencilRef", 7.0), (&compared, number as f64 + 1.0)]), (Some(Stencil { compare, ..keeps }), None), "{shader}: Unity's comparison {}", number + 1);
+            }
+            assert_eq!(of(&[("_StencilRef", 300.0), (&replaced, 2.0)]).0, Some(Stencil { reference: 255, replaces_drawn: true, ..keeps }), "{shader}: a reference is held to a byte");
+            assert_eq!(of(&[("_StencilRef", 7.0), (&replaced_hidden, 2.0)]).0, Some(Stencil { replaces_hidden: true, ..keeps }), "{shader}: a hidden surface's own");
+            for ignored in [(&*replaced, 3.0), ("_StencilWriteMask", 0.0), ("_StencilType", 1.0)] {
+                assert_eq!(of(&[("_StencilRef", 7.0), (&replaced, 2.0), ignored]).0, None, "{shader}: {ignored:?}");
+            }
+            assert_eq!(of(&[("_OutlineStencilRef", 7.0), (&format!("_OutlineStencil{drawn}"), 2.0)]), (None, Some(Stencil { replaces_drawn: true, ..keeps })), "{shader}: an outline's own");
+        }
     }
 
     #[test]

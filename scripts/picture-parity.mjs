@@ -3,12 +3,13 @@
 //
 // usage: picture-parity.mjs [--out DIRECTORY] [FIGURE...]
 //
-// Without FIGURE it takes the golden figure, stood on a slab its root carries beside a lamp behind glass, and avatar-core's fixtures. The page is the one
-// `npm run build` left in docs/; the overlay is the binary $VOICE_VR names, else the one vr/default.nix builds. DIRECTORY
-// takes both drawings of each figure, premultiplied RGBA with the top row first.
+// Without FIGURE it takes the golden figure, stood on a slab its root carries beside a lamp behind glass, avatar-core's fixtures
+// and one of them beside an eye that shows through a fringe. The page is the one `npm run build` left in docs/; the overlay is
+// the binary $VOICE_VR names, else the one vr/default.nix builds. DIRECTORY takes both drawings of each figure, premultiplied
+// RGBA with the top row first.
 //
 // For each figure it prints how far the two drawings part, as `apart` counts, and for the slab how many pixels to the side of
-// the feet each draws it.
+// the feet each draws it, and whether each shows the eye.
 import { execFileSync } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -25,6 +26,10 @@ const FRAMES = 60;
 const SEED = 0.4;
 // The most a figure's drawings may part by, as `apart` counts, and how many pixels to a side the ground may lie.
 const [MEAN, FAR, ASIDE] = [0.5, 0.01, 2];
+// The pixel the middle of the eye is drawn at.
+const EYE = [386, 238];
+const square = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
+const upright = (half, z) => square.map(([x, y]) => [0.75 + x * half, 1.25 + y * half, z]);
 const args = process.argv.slice(2);
 const out = args[0] === '--out' ? args.splice(0, 2)[1] : null;
 const here = (name) => new URL(`../${name}`, import.meta.url).pathname;
@@ -35,11 +40,13 @@ const idle = await readFile(here('vr/golden/idle.json'), 'utf8');
 const scratch = await mkdtemp(path.join(tmpdir(), 'picture-parity-'));
 const grounded = path.join(scratch, 'grounded.vrm');
 await writeFile(grounded, ground(await readFile(here('vr/golden/figure.vrm'))));
-const files = args.length ? args : [grounded, ...['synthetic', 'unity-synthetic', 'unity-panel', 'sps'].map(fixture)];
+const fringed = path.join(scratch, 'fringed.glb');
+await writeFile(fringed, fringe(await readFile(fixture('unity-synthetic'))));
+const files = args.length ? args : [grounded, fringed, ...['synthetic', 'unity-synthetic', 'unity-panel', 'sps'].map(fixture)];
 
-// `figure`, a binary glTF, with a green slab laid on the floor about its root, the file's first node, and beside the figure a
-// lamp behind black glass that lets half of it through, bright enough that the page's light leaves it above white there.
-function ground(figure) {
+// `figure`, a binary glTF, with the slabs `lay` lays about its root, the file's first node, by their name, corners, normal and
+// material.
+function slabbed(figure, lay) {
   const length = figure.readUInt32LE(12);
   const json = JSON.parse(figure.toString('utf8', 20, 20 + length));
   const parts = [figure.subarray(28 + length)];
@@ -59,11 +66,7 @@ function ground(figure) {
     const mesh = json.meshes.push({ primitives: [{ attributes, indices, material: json.materials.push({ name, ...material }) - 1 }] }) - 1;
     json.nodes[0].children.push(json.nodes.push({ name, mesh }) - 1);
   };
-  const square = [[-1, -1], [1, -1], [1, 1], [-1, 1]];
-  const upright = (half, z) => square.map(([x, y]) => [0.75 + x * half, 1.25 + y * half, z]);
-  slab('Ground', square.map(([x, z]) => [x * 0.5, 0.01, -z * 0.3]), [0, 1, 0], { pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] } });
-  slab('Lamp', upright(0.3, 0), [0, 0, 1], { pbrMetallicRoughness: { baseColorFactor: [100, 100, 100, 1] } });
-  slab('Glass', upright(0.4, 0.1), [0, 0, 1], { alphaMode: 'BLEND', pbrMetallicRoughness: { baseColorFactor: [0, 0, 0, 0.5] } });
+  lay(slab, json);
   const text = Buffer.from(JSON.stringify(json));
   const words = Buffer.concat([text, Buffer.alloc((4 - text.length % 4) % 4, 0x20)]);
   const chunk = (kind, bytes) => { const head = Buffer.alloc(8); head.writeUInt32LE(bytes.length); head.write(kind, 4, 'latin1'); return [head, bytes]; };
@@ -71,6 +74,40 @@ function ground(figure) {
   const head = Buffer.from(figure.subarray(0, 12));
   head.writeUInt32LE(12 + body.length, 8);
   return Buffer.concat([head, body]);
+}
+
+// `figure` on a green slab, and beside it a lamp behind black glass that lets half of it through, bright enough that the
+// page's light leaves it above white there.
+function ground(figure) {
+  return slabbed(figure, (slab) => {
+    slab('Ground', square.map(([x, z]) => [x * 0.5, 0.01, -z * 0.3]), [0, 1, 0], { pbrMetallicRoughness: { baseColorFactor: [0, 1, 0, 1] } });
+    slab('Lamp', upright(0.3, 0), [0, 0, 1], { pbrMetallicRoughness: { baseColorFactor: [100, 100, 100, 1] } });
+    slab('Glass', upright(0.4, 0.1), [0, 0, 1], { alphaMode: 'BLEND', pbrMetallicRoughness: { baseColorFactor: [0, 0, 0, 0.5] } });
+  });
+}
+
+// `figure`, an exporter file, and beside it a green eye that writes the stencil behind a red fringe, drawn whole where the
+// stencil does not hold the eye's value and half clear where it does.
+function fringe(figure) {
+  return slabbed(figure, (slab, { extensions: { AW_avatar: avatar }, nodes, materials }) => {
+    const toon = (name, half, z, color, renderQueue, stencil, state) => {
+      slab(name, upright(half, z), [0, 0, 1], {});
+      avatar.nodes.push({ active: true });
+      avatar.renderers.push({ node: nodes.length - 1, enabled: true, materials: [materials.length - 1] });
+      const floats = Object.entries({ _LightingMode: 5, _StencilRef: 150, ...stencil }).map(([property, float]) => [property, { float }]);
+      avatar.materials.push({ shader: 'poiyomi', shaderName: '.poiyomi/Poiyomi Toon', properties: {}, declared: { _Color: { color }, ...Object.fromEntries(floats) }, keywords: [], renderQueue, cull: 'back', depthWrite: true, depthTest: 'lessEqual', ...state });
+    };
+    const clear = { depthWrite: false, blend: { srcColor: 'srcAlpha', dstColor: 'oneMinusSrcAlpha', srcAlpha: 'one', dstAlpha: 'one', colorOp: 'add', alphaOp: 'max' } };
+    toon('Fringe', 0.4, 0.1, [1, 0, 0, 1], 2460, { _StencilCompareFunction: 5 });
+    toon('Clear fringe', 0.4, 0.1, [1, 0, 0, 0.5], 3000, { _StencilCompareFunction: 3 }, clear);
+    toon('Eye', 0.2, 0, [0, 1, 0, 1], 2450, { _StencilPassOp: 2 });
+  });
+}
+
+// Whether the eye's green and the fringe's red are both drawn at the middle of the eye.
+function eyeShown(pixels) {
+  const at = 4 * (EYE[1] * SIZE + EYE[0]);
+  return pixels[at] > 100 && pixels[at + 1] > 100;
 }
 
 // How many pixels to the right of the figure's feet, which the camera faces, the middle of the slab is drawn.
@@ -180,8 +217,9 @@ try {
     const { covered, mean, far } = apart(page, native);
     const parted = mean > MEAN || far > FAR;
     const aside = file === grounded ? [page, native].map(slabAside) : undefined;
-    failed ||= parted || aside?.some((pixels) => Math.abs(pixels) > ASIDE);
-    console.log(JSON.stringify({ figure: index + 1, covered, mean: Number(mean.toFixed(3)), far: Number(far.toFixed(4)), aside }));
+    const eye = file === fringed ? [page, native].map(eyeShown) : undefined;
+    failed ||= parted || aside?.some((pixels) => Math.abs(pixels) > ASIDE) || eye?.includes(false);
+    console.log(JSON.stringify({ figure: index + 1, covered, mean: Number(mean.toFixed(3)), far: Number(far.toFixed(4)), aside, eye }));
     if (out) for (const [name, image] of [['page', page], ['overlay', native]]) await writeFile(path.join(out, `${index + 1}-${name}.rgba`), image);
   }
 } finally {
@@ -189,4 +227,4 @@ try {
   server.close();
   await rm(scratch, { recursive: true });
 }
-if (failed) { console.error('the page and the overlay draw a figure apart, or the ground from under its feet'); process.exit(1); }
+if (failed) { console.error('the page and the overlay draw a figure apart, the ground from under its feet, or no eye through its fringe'); process.exit(1); }

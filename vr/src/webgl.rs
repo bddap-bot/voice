@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use avatar_core::model::BlendFactor;
+use avatar_core::model::{BlendFactor, CompareFunction};
 use glam::Mat4;
 use serde::Serialize;
 
@@ -11,7 +11,7 @@ use crate::drawing::{bytes_of, put, camera, particle_blends, particle_shader, pa
 use crate::mover::Mover;
 use crate::vrm::look::{Features, Look, Map, MaterialData, MAPS};
 use crate::vrm::particles::{Instance, MAX_PARTICLES};
-use crate::vrm::{Cull, Vertex};
+use crate::vrm::{Cull, Stencil, Vertex};
 
 /// Joints across a row of the palette's texture, four texels each.
 const PALETTE_JOINTS: usize = 256;
@@ -103,6 +103,20 @@ fn factor(factor: BlendFactor) -> u32 {
     }
 }
 
+fn comparison(compare: CompareFunction) -> u32 {
+    use CompareFunction::*;
+    match compare {
+        Never => 0x200,
+        Less => 0x201,
+        Equal => 0x202,
+        LessEqual => 0x203,
+        Greater => 0x204,
+        NotEqual => 0x205,
+        GreaterEqual => 0x206,
+        Always => 0x207,
+    }
+}
+
 /// A pipeline: its shaders' places among the `shaders`, and what WebGL is set to while it draws.
 #[derive(Serialize)]
 struct Pipeline {
@@ -114,6 +128,23 @@ struct Pipeline {
     depth: bool,
     color: bool,
     blend: Option<[u32; 4]>,
+    stencil: Option<StencilTest>,
+}
+
+/// WebGL's numbers for a comparison and for what happens to the value held.
+#[derive(Serialize)]
+struct StencilTest {
+    compare: u32,
+    reference: u8,
+    on_hidden: u32,
+    on_drawn: u32,
+}
+
+impl StencilTest {
+    fn of(stencil: Stencil) -> StencilTest {
+        let operation = |replaces: bool| if replaces { 0x1e01 } else { 0x1e00 };
+        StencilTest { compare: comparison(stencil.compare), reference: stencil.reference, on_hidden: operation(stencil.replaces_hidden), on_drawn: operation(stencil.replaces_drawn) }
+    }
 }
 
 #[derive(Serialize)]
@@ -260,7 +291,7 @@ impl Screen {
                 Cull::Front => 0x404,
                 Cull::Back => 0x405,
             };
-            pipelines.push(Pipeline { vertex, fragment, cull, equal, depth, color: key.colors(), blend: key.blends().map(|blends| blends.map(factor)) });
+            pipelines.push(Pipeline { vertex, fragment, cull, equal, depth, color: key.colors(), blend: key.blends().map(|blends| blends.map(factor)), stencil: key.stencil.map(StencilTest::of) });
         }
         let materials = scene.uniforms();
         let mut draws = vec![0; ALIGNED * scene.pushes().len()];
@@ -281,7 +312,7 @@ impl Screen {
             let mut made = HashMap::new();
             for blend in definition.systems.iter().flat_map(|system| system.choices.iter().map(|choice| choice.material.blend)) {
                 made.entry(blend).or_insert_with(|| {
-                    pipelines.push(Pipeline { vertex, fragment, cull: 0, equal: false, depth: blend.solid(), color: true, blend: particle_blends(blend).map(|blends| blends.map(factor)) });
+                    pipelines.push(Pipeline { vertex, fragment, cull: 0, equal: false, depth: blend.solid(), color: true, blend: particle_blends(blend).map(|blends| blends.map(factor)), stencil: None });
                     pipelines.len() - 1
                 });
             }

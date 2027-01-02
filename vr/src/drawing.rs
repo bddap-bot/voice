@@ -9,7 +9,7 @@ use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 
 use crate::vrm::look::{MAPS, self, Features, Look, Map, MaterialData, Outlined, FALLBACK_LEVELS, FALLBACK_LEVEL_HEIGHT, FALLBACK_RANGE, FALLBACK_WIDTH};
 use crate::vrm::particles::{Blend, Definition, Particles};
-use crate::vrm::{Alpha, Cull, Material, Model, OutlineWidth, Skinned};
+use crate::vrm::{Alpha, Cull, Material, Model, OutlineWidth, Skinned, Stencil};
 
 pub const PAGE_HEIGHT: f32 = 2.7;
 /// The widest anisotropic filtering the avatar's textures take: on the Frame 16x cost about 0.3 ms a frame more than 4x.
@@ -229,6 +229,7 @@ pub struct PipelineKey {
     pub blend: Option<(BlendFactor, BlendFactor)>,
     pub cull: Cull,
     pub depth_write: bool,
+    pub stencil: Option<Stencil>,
     pub pass: Pass,
     pub shading: Shading,
 }
@@ -242,11 +243,18 @@ pub enum Pass {
     /// Shades where the depth pass left this surface's own depth. An alpha-tested surface still discards here, where
     /// another surface coplanar with its holes left that depth; with depth writes off a discard keeps the early test.
     Equal { cutout: bool },
-    /// Shades whatever passes the depth test: a blended surface that discards none.
+    /// Shades whatever passes the depth test: a surface whose depth is not laid down before, and that discards none.
     Shade,
-    /// Shades what passes the alpha test: an outline hull, a blended surface that discards, or an alpha-tested one that
-    /// writes no depth.
+    /// Shades what passes the alpha test: an outline hull, or a surface that may discard and whose depth is not laid down before.
     Cutout,
+}
+
+/// What of a material one draw draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Depth,
+    Surface { prepassed: bool },
+    Outline,
 }
 
 impl std::hash::Hash for PipelineKey {
@@ -256,7 +264,8 @@ impl std::hash::Hash for PipelineKey {
 }
 
 impl PipelineKey {
-    fn new(material: &Material, outline: bool, depth: bool) -> PipelineKey {
+    fn new(material: &Material, part: Part) -> PipelineKey {
+        let (outline, depth) = (part == Part::Outline, part == Part::Depth);
         let outlined = match material.outline.as_ref().filter(|_| outline) {
             None => Outlined::None,
             Some(outline) if outline.layer.is_some() => Outlined::Layered,
@@ -275,13 +284,13 @@ impl PipelineKey {
             blend: (material.alpha == Alpha::Blend).then_some(material.blend),
             cull: if outline { Cull::Front } else { material.cull },
             depth_write: material.depth_write,
+            stencil: if outline { material.outline.as_ref().and_then(|outline| outline.stencil) } else { material.stencil },
             shading: Shading { features, outline: outlined, base_textured: material.base_image.is_some(), shade_textured: !depth && shaded && material.shade_image.is_some() },
-            pass: match (outline, depth) {
-                (true, _) => Pass::Cutout,
-                (false, true) => Pass::Depth { cutout: material.alpha == Alpha::Cutout },
-                (false, false) if prepassed(material) => Pass::Equal { cutout: material.alpha == Alpha::Cutout },
-                (false, false) if material.discards => Pass::Cutout,
-                (false, false) => Pass::Shade,
+            pass: match part {
+                Part::Depth => Pass::Depth { cutout: material.alpha == Alpha::Cutout },
+                Part::Surface { prepassed: true } => Pass::Equal { cutout: material.alpha == Alpha::Cutout },
+                Part::Surface { prepassed: false } if !material.discards => Pass::Shade,
+                Part::Surface { prepassed: false } | Part::Outline => Pass::Cutout,
             },
         }
     }
@@ -332,11 +341,6 @@ pub fn particle_blends(blend: Blend) -> Option<[BlendFactor; 4]> {
         Blend::Add => Some([One; 4]),
         Blend::Multiply => Some([DstColor, Zero, Zero, One]),
     }
-}
-
-/// Whether its depth is laid down before anything is shaded.
-fn prepassed(material: &Material) -> bool {
-    material.alpha != Alpha::Blend && material.depth_write
 }
 
 #[derive(Clone, Copy)]
@@ -517,9 +521,9 @@ pub struct DrawCall {
     root: u16,
     switched: Option<usize>,
     pub slot: Option<(usize, usize)>,
-    /// Its place among the draws, which a run of blended ones of one queue shares: they draw farthest first.
+    /// Its place among the draws, which a run of sorted ones of one queue shares: they draw farthest first.
     run: usize,
-    /// Where a blended one is sorted from: a joint and a point it carries.
+    /// Where a sorted one is sorted from: a joint and a point it carries.
     centre: Option<(u16, Vec3)>,
     /// Its place among the scene's `pushes`.
     pub at: usize,
@@ -563,9 +567,12 @@ impl Scene {
             keys.push(key);
             keys.len() - 1
         });
+        // The depth of a surface that gives way to the stencil, or is drawn after one that may write it, must not be there first.
+        let first_stenciled_queue = model.materials.iter().filter(|material| material.stenciled()).map(|material| material.queue).min();
         let (mut drawn, mut sorting, mut run) = (Vec::new(), None, 0);
         for draw in &skinned.draws {
             let material = &model.materials[draw.material];
+            let prepassed = material.alpha != Alpha::Blend && material.depth_write && !material.stenciled() && first_stenciled_queue.is_none_or(|queue| material.queue <= queue);
             let queue = draw.centre.map(|_| material.queue);
             run += (queue.is_none() || queue != sorting) as usize;
             sorting = queue;
@@ -573,8 +580,8 @@ impl Scene {
                 drawn.push(DrawCall {
                     first: draw.first,
                     count: draw.count,
-                    depth: (!outline && prepassed(material)).then(|| place(PipelineKey::new(material, false, true))),
-                    pipeline: place(PipelineKey::new(material, outline, false)),
+                    depth: (!outline && prepassed).then(|| place(PipelineKey::new(material, Part::Depth))),
+                    pipeline: place(PipelineKey::new(material, if outline { Part::Outline } else { Part::Surface { prepassed } })),
                     material: draw.material,
                     outline,
                     root: draw.root,
@@ -599,7 +606,7 @@ impl Scene {
     }
 
     /// What is drawn, in order, each by its pipeline's place in `keys`: the depth of the solid surfaces, then every
-    /// surface, the blended ones of each queue farthest from `camera` first.
+    /// surface, the sorted ones of each queue farthest from `camera` first.
     pub fn draws(&self, camera: Vec3) -> Vec<(&DrawCall, usize)> {
         let mut shown: Vec<&DrawCall> = self.drawn.iter().filter(|drawn| drawn.switched.is_none_or(|node| !self.hidden.contains(&node)) && drawn.slot.is_none_or(|slot| self.slots.get(&slot) == Some(&drawn.material))).collect();
         // A float that is not negative sorts as its bits do.
@@ -746,6 +753,15 @@ pub fn particle_systems(particles: &Particles) -> Vec<ShownSystem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_outline_tests_and_writes_its_own_stencil() {
+        let of = |reference| Some(Stencil { reference, compare: avatar_core::model::CompareFunction::Always, replaces_drawn: true, replaces_hidden: false });
+        let mut material = crate::vrm::tests::plain([1.0; 4]).materials.remove(0);
+        material.stencil = of(1);
+        material.outline = Some(crate::vrm::Outline { width: OutlineWidth::World, factor: 1.0, width_image: None, color: [0.0; 3], lighting_mix: 0.0, layer: None, tint: 0.0, stencil: of(2) });
+        assert_eq!([Part::Surface { prepassed: false }, Part::Outline].map(|part| PipelineKey::new(&material, part).stencil), [of(1), of(2)]);
+    }
 
     #[test]
     fn a_horizontal_billboard_lies_as_the_core_turns_it_whatever_its_alignment() {

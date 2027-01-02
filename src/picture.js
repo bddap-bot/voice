@@ -58,7 +58,7 @@ export class Picture {
     const light = half && gl.getInternalformatParameter(gl.RENDERBUFFER, gl.RGBA16F, gl.SAMPLES)?.[0] >= samples ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     const drawn = this.hold('Framebuffer', held);
     gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
-    for (const [attachment, format] of [[gl.COLOR_ATTACHMENT0, light], [gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT32F]]) {
+    for (const [attachment, format] of [[gl.COLOR_ATTACHMENT0, light], [gl.DEPTH_STENCIL_ATTACHMENT, gl.DEPTH32F_STENCIL8]]) {
       const buffer = this.hold('Renderbuffer', held);
       gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
       gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
@@ -84,7 +84,7 @@ export class Picture {
     gl.colorMask(true, true, true, true);
     gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    for (const each of [gl.DEPTH_TEST, gl.CULL_FACE, gl.BLEND]) gl.disable(each);
+    for (const each of [gl.DEPTH_TEST, gl.STENCIL_TEST, gl.CULL_FACE, gl.BLEND]) gl.disable(each);
     gl.useProgram(this.showing);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, image);
@@ -272,6 +272,12 @@ export class Picture {
     if (pipeline.color !== before?.color) gl.colorMask(pipeline.color, pipeline.color, pipeline.color, pipeline.color);
     gl[pipeline.blend ? 'enable' : 'disable'](gl.BLEND);
     if (pipeline.blend) gl.blendFuncSeparate(...pipeline.blend);
+    gl[pipeline.stencil ? 'enable' : 'disable'](gl.STENCIL_TEST);
+    if (pipeline.stencil) {
+      const { compare, reference, on_hidden, on_drawn } = pipeline.stencil;
+      gl.stencilFunc(compare, reference, 255);
+      gl.stencilOp(gl.KEEP, on_hidden, on_drawn);
+    }
   }
   read(units, textures) {
     const { gl, dressed } = this;
@@ -304,7 +310,7 @@ export class Picture {
     gl.enable(gl.DEPTH_TEST);
     gl.depthMask(true);
     gl.colorMask(true, true, true, true);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT | gl.STENCIL_BUFFER_BIT);
     gl.bindBufferBase(gl.UNIFORM_BUFFER, SLOTS[FRAME], dressed.frame);
     gl.bindVertexArray(dressed.shape);
     let before = null;

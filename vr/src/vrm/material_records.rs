@@ -3,8 +3,8 @@
 //! packed into one image's channels.
 
 use super::look::*;
-use super::{srgb_to_linear, Alpha, Image, Material, Outline, OutlineWidth};
-use avatar_core::model::{material_channel, BlendFactor, Material as Record, MaterialProperty, ShaderFamily};
+use super::{srgb_to_linear, Alpha, Image, Material, Outline, OutlineWidth, Stencil};
+use avatar_core::model::{material_channel, BlendFactor, CompareFunction, Material as Record, MaterialProperty, ShaderFamily};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
@@ -388,6 +388,7 @@ pub fn read(avatar: &avatar_core::Avatar, mut records: Vec<Record>, still: impl 
                 still.discards |= state.cutoff(still.alpha) > 0.0;
             }
             still.features = features;
+            still.stencil = drawn.stencil("_Stencil");
             textures.load(&drawn, &mut still);
             if hulled {
                 textures.outline(&drawn, &mut still);
@@ -1498,6 +1499,33 @@ impl<'a> Properties<'a> {
         name.contains("Outline") || self.declares("_EnableOutlines") || name.starts_with("Hidden/Locked/") && !old() && self.property("_EnableOutlines").is_some()
     }
 
+    /// The stencil state saved under `prefix`, None where it neither tests nor writes. A partial mask is
+    /// read as a whole one; a state for each side, what a failed test does, and operations but Replace are ignored.
+    fn stencil(&self, prefix: &str) -> Option<Stencil> {
+        let [compare, drawn, hidden] = match self.record.shader {
+            ShaderFamily::Poiyomi => ["CompareFunction", "PassOp", "ZFailOp"],
+            ShaderFamily::Liltoon => ["Comp", "Pass", "ZFail"],
+            _ => return None,
+        };
+        let count = |name: &str, otherwise: u32| self.count(&format!("{prefix}{name}"), otherwise);
+        if count("Type", 0) == 1 {
+            return None;
+        }
+        let compare = match count(compare, 8) {
+            1 => CompareFunction::Never,
+            2 => CompareFunction::Less,
+            3 => CompareFunction::Equal,
+            4 => CompareFunction::LessEqual,
+            5 => CompareFunction::Greater,
+            6 => CompareFunction::NotEqual,
+            7 => CompareFunction::GreaterEqual,
+            _ => CompareFunction::Always,
+        };
+        const REPLACE: u32 = 2;
+        let [replaces_drawn, replaces_hidden] = [drawn, hidden].map(|operation| count("WriteMask", 255) != 0 && count(operation, 0) == REPLACE);
+        (compare != CompareFunction::Always || replaces_drawn || replaces_hidden).then(|| Stencil { reference: count("Ref", 0).min(255) as u8, compare, replaces_drawn, replaces_hidden })
+    }
+
     /// The outline pass's width in the model's units, its colour and how far the albedo tints it.
     fn outline(&self) -> Option<(f32, [f32; 3], f32)> {
         if self.liltoon() {
@@ -1838,7 +1866,7 @@ impl Textures<'_> {
             [texel[0], texel[1], texel[2], share].map(byte)
         }).collect();
         self.looks.images.push(MapImage { image: Image { width: size.0, height: size.1, rgba }, srgb: true });
-        still.outline = Some(Outline { width: OutlineWidth::World, factor: width, width_image: None, layer: Some(self.looks.images.len() - 1), color, lighting_mix: 0.0, tint });
+        still.outline = Some(Outline { width: OutlineWidth::World, factor: width, width_image: None, layer: Some(self.looks.images.len() - 1), color, lighting_mix: 0.0, tint, stencil: m.stencil("_OutlineStencil") });
     }
 
     fn cube(&mut self, m: &Properties, name: &str) -> i32 {

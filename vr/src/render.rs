@@ -161,6 +161,7 @@ pub struct Renderer {
     recording: Vec<u64>,
     recordings: usize,
     pub outline_scale: f32,
+    bottom_up: bool,
     next: usize,
     last: Option<(usize, u32)>,
     /// Two timestamps a target, bracketing its drawing; None where the queue keeps no time.
@@ -381,6 +382,7 @@ struct Maker {
     render_pass: vk::RenderPass,
     layout: vk::PipelineLayout,
     shader: Arc<Shader>,
+    front_face: vk::FrontFace,
 }
 
 impl Maker {
@@ -412,7 +414,7 @@ impl Maker {
             Cull::Back => vk::CullModeFlags::BACK,
             Cull::Front => vk::CullModeFlags::FRONT,
         };
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(cull).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).cull_mode(cull).front_face(self.front_face).line_width(1.0);
         let (equal, write) = key.depth();
         let compare = if equal { vk::CompareOp::EQUAL } else { vk::CompareOp::LESS_OR_EQUAL };
         let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(write).depth_compare_op(compare);
@@ -751,14 +753,16 @@ impl Renderer {
     }
 
     pub fn new(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32) -> Result<Renderer, String> {
-        Renderer::shaded(gpu, eye, outline_scale, AVATAR_SHADER.clone())
+        Renderer::shaded(gpu, eye, outline_scale, AVATAR_SHADER.clone(), false)
     }
 
-    pub fn with_lights(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, lights: Lights) -> Result<Renderer, String> {
-        Renderer::shaded(gpu, eye, outline_scale, Arc::new(lights.shader(BINDINGS)))
+    /// One that draws as the camera of a recording lit by `lights` did, from the picture's bottom row up: a pixel's samples
+    /// are not placed alike from top and bottom, so a thin slanting strand covers others of them drawn the other way up.
+    pub fn of_recording(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, lights: Lights) -> Result<Renderer, String> {
+        Renderer::shaded(gpu, eye, outline_scale, Arc::new(lights.shader(BINDINGS)), true)
     }
 
-    fn shaded(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, shader: Arc<Shader>) -> Result<Renderer, String> {
+    fn shaded(gpu: Rc<Gpu>, eye: [u32; 2], outline_scale: f32, shader: Arc<Shader>, bottom_up: bool) -> Result<Renderer, String> {
         let device = &gpu.device;
         let attachments = [
             vk::AttachmentDescription::default()
@@ -840,7 +844,8 @@ impl Renderer {
         let particle_set_layouts = [particle_set_layout.layout];
         let particle_push = [vk::PushConstantRange::default().stage_flags(both).size(std::mem::size_of::<ParticlePush>() as u32)];
         let particle_layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&particle_set_layouts).push_constant_ranges(&particle_push), None) }.map_err(vk_error("vkCreatePipelineLayout"))?;
-        let maker = Maker { device: device.clone(), render_pass, layout, shader };
+        let front_face = if bottom_up { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
+        let maker = Maker { device: device.clone(), render_pass, layout, shader, front_face };
         let tailor = Arc::new(Tailor {
             gpu: gpu.shared.clone(),
             maker,
@@ -868,6 +873,7 @@ impl Renderer {
             recording: Vec::new(),
             recordings: 0,
             outline_scale,
+            bottom_up,
             next: 0,
             last: None,
             timestamps: None,
@@ -1008,6 +1014,7 @@ impl Renderer {
 
     /// Draws each eye's image `texels` square, packed from the target's top left; the overlay shows that part through `Overlay::part`.
     pub fn render(&mut self, appearance: &Appearance, eyes: [Option<Mat4>; 2], space: Mat4, texels: u32) -> Result<Drawing, String> {
+        let eyes = if self.bottom_up { eyes.map(|eye| eye.map(|projection| Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * projection)) } else { eyes };
         let eye = self.target_for(texels);
         if eye != self.eye {
             self.resize(eye)?;
@@ -1116,7 +1123,11 @@ impl Renderer {
         let [width, height] = self.eye;
         let (target, texels) = self.last.ok_or("nothing rendered")?;
         let whole = self.gpu.read(self.targets[target].texture.image, width * 2, height)?;
-        Ok(whole.chunks_exact(width as usize * 8).take(texels as usize).flat_map(|row| &row[..texels as usize * 8]).copied().collect())
+        let mut rows: Vec<&[u8]> = whole.chunks_exact(width as usize * 8).take(texels as usize).map(|row| &row[..texels as usize * 8]).collect();
+        if self.bottom_up {
+            rows.reverse();
+        }
+        Ok(rows.concat())
     }
 }
 
@@ -1736,7 +1747,7 @@ mod tests {
             }
             (model.looks.matcaps, model.looks.cubes) = (self.matcaps.clone(), self.cubes.clone());
             let skinned = model.skinned().unwrap();
-            let mut renderer = Renderer::shaded(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT, view.shader.clone()).unwrap();
+            let mut renderer = Renderer::shaded(Rc::new(Gpu::new(None).unwrap()), [32, 32], crate::HEIGHT / PAGE_HEIGHT, view.shader.clone(), false).unwrap();
             let mut appearance = renderer.appearance(&model, &skinned).unwrap();
             appearance.scene.seconds = view.seconds;
             let placement = Mat4::from_translation(Vec3::new(0.0, crate::FLOOR, 0.0)) * Mat4::from_scale(Vec3::splat(crate::HEIGHT)) * Mat4::from_quat(view.turn);
@@ -3439,6 +3450,32 @@ mod tests {
         };
         assert!(over([0.5, 0.0], [3000; 2]) && !over([0.0, 0.5], [3000; 2]), "the nearer lies over the farther");
         assert!(!over([0.5, 0.0], [3000, 3001]) && over([0.0, 0.5], [3001, 3000]), "a later queue lies over an earlier one");
+    }
+
+    #[test]
+    fn a_picture_drawn_from_its_bottom_row_is_the_same_but_at_its_edges() {
+        let mut builder = crate::vrm::tests::Builder::figure(serde_json::json!({}));
+        let position = builder.accessor("VEC3", &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.3, 1.0, 0.0]);
+        let normal = builder.accessor("VEC3", &[0.0, 0.0, 1.0].repeat(3));
+        let indices = builder.indices(&[0, 1, 2]);
+        builder.set("nodes", serde_json::json!([{ "mesh": 0 }]));
+        builder.set("meshes", serde_json::json!([{ "primitives": [{ "attributes": { "POSITION": position, "NORMAL": normal }, "indices": indices, "material": 0 }] }]));
+        builder.set("materials", serde_json::json!([{}]));
+        let model = Model::parse(&builder.glb()).unwrap();
+        let skinned = model.skinned().unwrap();
+        let [down, up] = [false, true].map(|bottom_up| {
+            let mut renderer = Renderer::shaded(Rc::new(Gpu::new(None).unwrap()), [32, 32], 1.0, AVATAR_SHADER.clone(), bottom_up).unwrap();
+            let mut appearance = renderer.appearance(&model, &skinned).unwrap();
+            appearance.update(&skinned, &model.worlds(&model.rest()), Mat4::IDENTITY, &[]);
+            renderer.render(&appearance, [eye_projection(Vec3::new(0.3, 0.3, 2.0), 0.7, 0.7), None], Mat4::IDENTITY, 32).unwrap();
+            left_eye(&renderer.read().unwrap(), 32)
+        });
+        let whole = |pixels: &[u8]| -> Vec<bool> { pixels.chunks_exact(4).map(|texel| texel[3] == 255).collect() };
+        let (down_whole, up_whole) = (whole(&down), whole(&up));
+        assert!(down_whole.iter().filter(|whole| **whole).count() > 50, "the triangle is drawn");
+        let inside = (0..32 * 32).filter(|&at| down_whole[at] && up_whole[at]);
+        assert!(inside.clone().count() > 50 && inside.flat_map(|at| 4 * at..4 * at + 4).all(|at| down[at].abs_diff(up[at]) <= 1), "the same way up, its front drawn");
+        assert!(down != up, "its slanting edges cover other samples");
     }
 
     #[test]

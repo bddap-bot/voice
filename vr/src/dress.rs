@@ -411,7 +411,7 @@ fn replay_reference(recording: &Path, file: &str, out: &Path, meta: &mut serde_j
     let mut core = Core::new(&bytes, recording)?;
     let side = height.max(width);
     let gpu = std::rc::Rc::new(Gpu::new(None)?);
-    let mut renderer = Renderer::with_lights(gpu, [side; 2], 1.0, lights)?;
+    let mut renderer = Renderer::of_recording(gpu, [side; 2], 1.0, lights)?;
     let mut puppet = crate::worn(&bytes, file, &mut renderer)?;
     drop(bytes);
     // Poiyomi reflects the scene's cube where it holds two texels or more and the material is not forced to its own.
